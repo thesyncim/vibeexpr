@@ -1,0 +1,5 @@
+//go:build race
+
+package sqljson
+
+const raceEnabled = true

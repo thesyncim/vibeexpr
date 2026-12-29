@@ -11,6 +11,9 @@ verification, and compile-time differential oracle self-checks.
 - [API Reference](api.md) — core types, compilation & caching lifecycle, IR
   builders, wire framing, packed-column SIMD kernels, fused pipelines, and
   executable memory tracking.
+- [SQL Scalar Packages](sql-scalar-packages.md) — pure, zero-alloc scalar
+  evaluation packages added in `v0.2.0` (`sqldecimal`, `sqltext`,
+  `sqldatetime`, `sqlregex`, `sqlarray`, `sqlval`, `sqljson`).
 - [Testing & Verification](testing.md) — unit, race, emulator, formal
   verifier, adversarial attack matrix, fuzzing, cross-build, and benchmark
   commands.

@@ -76,10 +76,12 @@ func main() {
 | AMD64 Backend | `amd64_*.go`, `flush_amd64.go`, `call_amd64*.s` | Scalar, no-null, AVX2, F64, hash-group, packed-column emitters & static verifier |
 | W^X Runtime | `exec_native.go`, `exec_unix.go`, `exec_windows.go`, `exec_fallback*.go`, `memtrack.go` | LRU `CodeCache`, strict W^X page lifecycle, atomic memory stats, pure-Go fallback |
 | Wire & Pipelines | `ir_wire.go`, `pipeline_compiler.go`, `pipeline_wire.go`, `packed.go`, `jsonb_tin_bridge.go` | CRC32C IR framing, fused pipelines, direct PGv3 DataRow emission, JSONB/BM25 builders |
+| SQL Scalar Packages (`v0.2.0`) | `sqldecimal/`, `sqltext/`, `sqldatetime/`, `sqlregex/`, `sqlarray/`, `sqlval/`, `sqljson/` | Pure, zero-`unsafe`, zero-alloc SQL decimal, text, datetime, Pike-VM regex, array, cast/3VL, and JSON scalar kernels |
 
 See [docs/](docs/README.md) for full details:
 - [docs/architecture.md](docs/architecture.md)
 - [docs/api.md](docs/api.md)
+- [docs/sql-scalar-packages.md](docs/sql-scalar-packages.md)
 - [docs/testing.md](docs/testing.md)
 
 ## Benchmarks (Apple M4 Max, `darwin/arm64`, `GOMAXPROCS=2`)
