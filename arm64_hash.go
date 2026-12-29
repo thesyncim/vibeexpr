@@ -669,3 +669,487 @@ func VerifyARM64HashCode(words []uint32) error {
 	}
 	return nil
 }
+
+// emitGroupedAggSlot emits one aggregate update at slot index rGrp (X8..X15)
+// into HashAggVals[ai][rGrp] / HashAggCounts[ai][rGrp]. Preserves a64NullLo,
+// a64NullHi, and all registers X8..X15.
+func (a *a64Asm) emitGroupedAggSlot(ai int, agg AggSpec, rGrp uint32, checkNulls bool) error {
+	valOff := uint32(offHashAggValsPtr + ai*8)
+	cntOff := uint32(offHashAggCountsPtr + ai*8)
+	skipValNull := -1
+	if checkNulls && agg.ValueNode >= 0 {
+		a.getNull(a64TmpA, int(agg.ValueNode))
+		skipValNull = a.pos()
+		a.cbnz(a64TmpA, 0)
+	}
+	switch agg.Op {
+	case AggCount:
+		a.ldrOff(a64TmpB, a64Args, cntOff)
+		a.ldrIdx8(a64TmpA, a64TmpB, rGrp)
+		a.addImm(a64TmpA, a64TmpA, 1)
+		a.strIdx8(a64TmpA, a64TmpB, rGrp)
+	case AggSumI64:
+		a.spillLoadNode(a64TmpA, int(agg.ValueNode))
+		a.ldrOff(a64TmpB, a64Args, valOff)
+		a.ldrIdx8(a64TmpC, a64TmpB, rGrp)
+		a.add(a64TmpC, a64TmpC, a64TmpA)
+		a.strIdx8(a64TmpC, a64TmpB, rGrp)
+		a.ldrOff(a64TmpB, a64Args, cntOff)
+		a.ldrIdx8(a64TmpC, a64TmpB, rGrp)
+		a.addImm(a64TmpC, a64TmpC, 1)
+		a.strIdx8(a64TmpC, a64TmpB, rGrp)
+	case AggMinI64, AggMaxI64:
+		a.spillLoadNode(a64TmpA, int(agg.ValueNode))
+		a.ldrOff(a64TmpB, a64Args, cntOff)
+		a.ldrIdx8(a64TmpC, a64TmpB, rGrp)
+		hasInit := a.pos()
+		a.cbnz(a64TmpC, 0)
+		a.movZ(a64TmpC, 1, 0)
+		a.strIdx8(a64TmpC, a64TmpB, rGrp)
+		a.ldrOff(a64TmpB, a64Args, valOff)
+		a.strIdx8(a64TmpA, a64TmpB, rGrp)
+		doneMM := a.pos()
+		a.b(0)
+		a.patchCBNZ(hasInit, a64TmpC, a.pos())
+		a.addImm(a64TmpC, a64TmpC, 1)
+		a.strIdx8(a64TmpC, a64TmpB, rGrp)
+		a.ldrOff(a64TmpB, a64Args, valOff)
+		a.ldrIdx8(a64TmpC, a64TmpB, rGrp)
+		a.cmp(a64TmpA, a64TmpC)
+		cond := a64CondLT
+		if agg.Op == AggMaxI64 {
+			cond = a64CondGT
+		}
+		a.csel(a64TmpC, a64TmpA, a64TmpC, cond)
+		a.strIdx8(a64TmpC, a64TmpB, rGrp)
+		a.patchB(doneMM, a.pos())
+	case AggSumF64:
+		a.spillLoadNode(a64TmpA, int(agg.ValueNode))
+		a.fmovXtoD(1, a64TmpA)
+		a.ldrOff(a64TmpB, a64Args, cntOff)
+		a.ldrIdx8(a64TmpC, a64TmpB, rGrp)
+		hasInit := a.pos()
+		a.cbnz(a64TmpC, 0)
+		// Match EvalInterpreted: treat initial accumulator as +0.0 when count == 0.
+		a.movZ(a64TmpC, 0, 0)
+		a.fmovXtoD(0, a64TmpC)
+		a.faddD(0, 0, 1)
+		a.fmovDtoX(a64TmpA, 0)
+		a.movZ(a64TmpC, 1, 0)
+		a.strIdx8(a64TmpC, a64TmpB, rGrp)
+		a.ldrOff(a64TmpB, a64Args, valOff)
+		a.strIdx8(a64TmpA, a64TmpB, rGrp)
+		doneSum := a.pos()
+		a.b(0)
+		a.patchCBNZ(hasInit, a64TmpC, a.pos())
+		a.addImm(a64TmpC, a64TmpC, 1)
+		a.strIdx8(a64TmpC, a64TmpB, rGrp)
+		a.ldrOff(a64TmpB, a64Args, valOff)
+		a.ldrIdx8(a64TmpC, a64TmpB, rGrp)
+		a.fmovXtoD(0, a64TmpC)
+		a.faddD(0, 0, 1)
+		a.fmovDtoX(a64TmpA, 0)
+		a.strIdx8(a64TmpA, a64TmpB, rGrp)
+		a.patchB(doneSum, a.pos())
+	case AggMinF64, AggMaxF64:
+		a.spillLoadNode(a64TmpA, int(agg.ValueNode))
+		a.ldrOff(a64TmpB, a64Args, cntOff)
+		a.ldrIdx8(a64TmpC, a64TmpB, rGrp)
+		hasInit := a.pos()
+		a.cbnz(a64TmpC, 0)
+		a.movZ(a64TmpC, 1, 0)
+		a.strIdx8(a64TmpC, a64TmpB, rGrp)
+		a.ldrOff(a64TmpB, a64Args, valOff)
+		a.strIdx8(a64TmpA, a64TmpB, rGrp)
+		doneMM := a.pos()
+		a.b(0)
+		a.patchCBNZ(hasInit, a64TmpC, a.pos())
+		a.addImm(a64TmpC, a64TmpC, 1)
+		a.strIdx8(a64TmpC, a64TmpB, rGrp)
+		a.ldrOff(a64TmpB, a64Args, valOff)
+		a.ldrIdx8(a64TmpC, a64TmpB, rGrp)
+		a.fmovXtoD(0, a64TmpC)
+		a.fmovXtoD(1, a64TmpA)
+		a.fcmpD(1, 0)
+		// MI is strictly < (FALSE on NaN); GT is strictly > (FALSE on NaN).
+		cond := a64CondMI
+		if agg.Op == AggMaxF64 {
+			cond = a64CondGT
+		}
+		a.csel(a64TmpC, a64TmpA, a64TmpC, cond)
+		a.strIdx8(a64TmpC, a64TmpB, rGrp)
+		a.patchB(doneMM, a.pos())
+	default:
+		return ErrInvalidIR
+	}
+	if skipValNull >= 0 {
+		a.patchCBNZ(skipValNull, a64TmpA, a.pos())
+	}
+	return nil
+}
+
+// EmitARM64HashMultiAgg compiles a verified SinkHashGroupMultiAgg program
+// (1-col or 2-col composite GROUP BY, 1..MaxAggs mixed I64/F64 aggs, optional
+// FilterNode, PRFM PLDL1KEEP lookahead, HashTouched/HashGroups/HashOverflow)
+// into ARM64 machine code verified by VerifyARM64HashCode.
+// Returns (words, raw, noNullRaw, err).
+func (vp *VerifiedProgram) EmitARM64HashMultiAgg() ([]uint32, []byte, []byte, error) {
+	if vp == nil || vp.Program.Sink != SinkHashGroupMultiAgg || len(vp.Program.Aggs) == 0 || len(vp.Program.Aggs) > MaxAggs {
+		return nil, nil, nil, ErrInvalidIR
+	}
+	words, raw, err := vp.emitARM64HashMultiAggVariant(true)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	hasNullIf := false
+	for i := range vp.Program.Nodes {
+		if vp.Program.Nodes[i].Op == OpNullIf {
+			hasNullIf = true
+			break
+		}
+	}
+	var noNullRaw []byte
+	if !hasNullIf {
+		if _, nnRaw, nerr := vp.emitARM64HashMultiAggVariant(false); nerr == nil {
+			noNullRaw = nnRaw
+		}
+	}
+	return words, raw, noNullRaw, nil
+}
+
+func (vp *VerifiedProgram) emitARM64HashMultiAggVariant(checkNulls bool) ([]uint32, []byte, error) {
+	p := &vp.Program
+	gc := uint32(p.GroupCol)
+	hasCol2 := p.HasGroupCol2
+	gc2 := uint32(p.GroupCol2)
+
+	const (
+		rKey    uint32 = 6 // only used when !checkNulls (a64NullLo dead)
+		rKey2   uint32 = 7 // only used when !checkNulls (a64NullHi dead)
+		rOutCnt uint32 = 8
+		rCap    uint32 = 9 // MUST hold offHashCap for VerifyARM64HashCode
+		rMask   uint32 = 10
+		rKeys   uint32 = 11
+		rKeys2  uint32 = 12 // HashKeys2Ptr when hasCol2; Cols[gc] when !hasCol2
+		rCnts   uint32 = 13
+		rSlot   uint32 = 14
+		rStep   uint32 = 15 // MUST be probe step counter for VerifyARM64HashCode
+	)
+
+	var a a64Asm
+	a.ldrOff(a64Count, a64Args, offRowCount)
+	earlyRet := a.pos()
+	a.cbz(a64Count, 0)
+	a.ldrOff(rCap, a64Args, offHashCap)
+	a.subImm(rMask, rCap, 1)
+	a.ldrOff(rKeys, a64Args, offHashKeysPtr)
+	if hasCol2 {
+		a.ldrOff(rKeys2, a64Args, offHashKeys2Ptr)
+	} else {
+		a.ldrOff(rKeys2, a64Args, offCols+gc*8)
+	}
+	a.ldrOff(rCnts, a64Args, offHashCountsPtr)
+	a.ldrOff(rOutCnt, a64Args, offOutCount)
+	a.movZ(a64Row, 0, 0)
+	if !checkNulls {
+		a.movZ(a64NullLo, 0, 0)
+		a.movZ(a64NullHi, 0, 0)
+	}
+
+	loopHead := a.pos()
+	// PRFM PLDL1KEEP lookahead for row+8 hash bucket when row+8 < count.
+	a.addImm(a64TmpA, a64Row, 8)
+	a.cmp(a64TmpA, a64Count)
+	skipPref := a.pos()
+	a.bCond(a64CondHS, 0)
+	if hasCol2 {
+		a.ldrOff(a64TmpC, a64Args, offCols+gc2*8)
+		a.ldrIdx8(rSlot, a64TmpC, a64TmpA)
+		a.ldrOff(a64TmpC, a64Args, offCols+gc*8)
+		a.ldrIdx8(rStep, a64TmpC, a64TmpA)
+		a.emitSplitMix64(rSlot, rSlot, a64TmpA, a64TmpB)
+		a.eor(rSlot, rStep, rSlot)
+		a.emitSplitMix64(rSlot, rSlot, a64TmpA, a64TmpB)
+	} else {
+		a.ldrIdx8(rStep, rKeys2, a64TmpA)
+		a.emitSplitMix64(rSlot, rStep, a64TmpA, a64TmpB)
+	}
+	a.and(rSlot, rSlot, rMask)
+	a.prfmIdx8(rCnts, rSlot)
+	a.patchBCond(skipPref, a64CondHS, a.pos())
+
+	if checkNulls {
+		a.movZ(a64NullLo, 0, 0)
+		a.movZ(a64NullHi, 0, 0)
+	}
+	for i, n := range p.Nodes {
+		if err := a.spillEmitNode(i, n, checkNulls); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	skipFiltNull, skipFiltFalse, skipGrpNull, skipGrpNull2 := -1, -1, -1, -1
+	if p.FilterNode >= 0 {
+		if checkNulls {
+			a.getNull(a64TmpA, p.FilterNode)
+			skipFiltNull = a.pos()
+			a.cbnz(a64TmpA, 0)
+		}
+		a.spillLoadNode(a64TmpA, p.FilterNode)
+		skipFiltFalse = a.pos()
+		a.cbz(a64TmpA, 0)
+	}
+	if checkNulls {
+		skipGrpNull = a.spillEmitGroupNullCheck(gc)
+		if hasCol2 {
+			skipGrpNull2 = a.spillEmitGroupNullCheck(gc2)
+		}
+	}
+
+	// Compute hash slot (preserve X6/X7 when checkNulls is true for per-agg getNull).
+	if checkNulls {
+		if hasCol2 {
+			a.ldrOff(a64TmpB, a64Args, offCols+gc2*8)
+			a.ldrIdx8(rSlot, a64TmpB, a64Row)
+			a.emitSplitMix64(rSlot, rSlot, a64TmpA, a64TmpB)
+			a.ldrOff(a64TmpB, a64Args, offCols+gc*8)
+			a.ldrIdx8(rStep, a64TmpB, a64Row)
+			a.eor(rSlot, rStep, rSlot)
+			a.emitSplitMix64(rSlot, rSlot, a64TmpA, a64TmpB)
+		} else {
+			a.ldrIdx8(rSlot, rKeys2, a64Row)
+			a.emitSplitMix64(rSlot, rSlot, a64TmpA, a64TmpB)
+		}
+	} else {
+		if hasCol2 {
+			a.ldrOff(a64TmpB, a64Args, offCols+gc*8)
+			a.ldrIdx8(rKey, a64TmpB, a64Row)
+			a.ldrOff(a64TmpB, a64Args, offCols+gc2*8)
+			a.ldrIdx8(rKey2, a64TmpB, a64Row)
+			a.emitSplitMix64(rSlot, rKey2, a64TmpA, a64TmpB)
+			a.eor(rSlot, rKey, rSlot)
+			a.emitSplitMix64(rSlot, rSlot, a64TmpA, a64TmpB)
+		} else {
+			a.ldrIdx8(rKey, rKeys2, a64Row)
+			a.emitSplitMix64(rSlot, rKey, a64TmpA, a64TmpB)
+		}
+	}
+	a.and(rSlot, rSlot, rMask)
+	a.movZ(rStep, 0, 0)
+
+	// Bounded linear-probe loop (step < rCap).
+	probeHead := a.pos()
+	a.ldrIdx8(a64TmpA, rCnts, rSlot)
+	emptyBranch := a.pos()
+	a.cbz(a64TmpA, 0)
+	a.ldrIdx8(a64TmpB, rKeys, rSlot)
+	if checkNulls {
+		if hasCol2 {
+			a.ldrOff(a64TmpC, a64Args, offCols+gc*8)
+			a.ldrIdx8(a64TmpC, a64TmpC, a64Row)
+		} else {
+			a.ldrIdx8(a64TmpC, rKeys2, a64Row)
+		}
+		a.cmp(a64TmpB, a64TmpC)
+	} else {
+		a.cmp(a64TmpB, rKey)
+	}
+	var matchBranch int
+	if hasCol2 {
+		missKey1 := a.pos()
+		a.bCond(a64CondNE, 0)
+		a.ldrIdx8(a64TmpB, rKeys2, rSlot)
+		if checkNulls {
+			a.ldrOff(a64TmpC, a64Args, offCols+gc2*8)
+			a.ldrIdx8(a64TmpC, a64TmpC, a64Row)
+			a.cmp(a64TmpB, a64TmpC)
+		} else {
+			a.cmp(a64TmpB, rKey2)
+		}
+		matchBranch = a.pos()
+		a.bCond(a64CondEQ, 0)
+		a.patchBCond(missKey1, a64CondNE, a.pos())
+	} else {
+		matchBranch = a.pos()
+		a.bCond(a64CondEQ, 0)
+	}
+	a.addImm(rSlot, rSlot, 1)
+	a.and(rSlot, rSlot, rMask)
+	a.addImm(rStep, rStep, 1)
+	a.cmp(rStep, rCap)
+	a.bCond(a64CondCC, probeHead-a.pos())
+
+	// Overflow: table is completely full.
+	a.movZ(a64TmpA, 1, 0)
+	a.strOff(a64TmpA, a64Args, offHashOverflow)
+	jmpOverflow := a.pos()
+	a.b(0)
+
+	// Empty slot: insert key[, key2], count=1, bump HashGroups, record HashTouched.
+	a.patchCBZ(emptyBranch, a64TmpA, a.pos())
+	if checkNulls {
+		if hasCol2 {
+			a.ldrOff(a64TmpB, a64Args, offCols+gc*8)
+			a.ldrIdx8(a64TmpB, a64TmpB, a64Row)
+		} else {
+			a.ldrIdx8(a64TmpB, rKeys2, a64Row)
+		}
+		a.strIdx8(a64TmpB, rKeys, rSlot)
+		if hasCol2 {
+			a.ldrOff(a64TmpB, a64Args, offCols+gc2*8)
+			a.ldrIdx8(a64TmpB, a64TmpB, a64Row)
+			a.strIdx8(a64TmpB, rKeys2, rSlot)
+		}
+	} else {
+		a.strIdx8(rKey, rKeys, rSlot)
+		if hasCol2 {
+			a.strIdx8(rKey2, rKeys2, rSlot)
+		}
+	}
+	a.movZ(a64TmpA, 1, 0)
+	a.strIdx8(a64TmpA, rCnts, rSlot)
+	a.ldrOff(a64TmpA, a64Args, offHashGroups)
+	a.addImm(a64TmpA, a64TmpA, 1)
+	a.strOff(a64TmpA, a64Args, offHashGroups)
+	a.ldrOff(a64TmpA, a64Args, offHashTouchedLen)
+	a.ldrOff(a64TmpB, a64Args, offHashTouchedPtr)
+	skipTouchPtr := a.pos()
+	a.cbz(a64TmpB, 0)
+	a.ldrOff(a64TmpC, a64Args, offHashTouchedCap)
+	a.cmp(a64TmpA, a64TmpC)
+	skipTouchCap := a.pos()
+	a.bCond(a64CondHS, 0)
+	a.strWIdx4(rSlot, a64TmpB, a64TmpA)
+	skipTouchWrite := a.pos()
+	a.patchCBZ(skipTouchPtr, a64TmpB, skipTouchWrite)
+	a.patchBCond(skipTouchCap, a64CondHS, skipTouchWrite)
+	a.addImm(a64TmpA, a64TmpA, 1)
+	a.strOff(a64TmpA, a64Args, offHashTouchedLen)
+	jmpApplyEmpty := a.pos()
+	a.b(0)
+
+	// Matching key: increment HashCounts[slot].
+	a.patchBCond(matchBranch, a64CondEQ, a.pos())
+	a.addImm(a64TmpA, a64TmpA, 1)
+	a.strIdx8(a64TmpA, rCnts, rSlot)
+
+	// Shared aggregate update for both newly inserted and matched groups.
+	a.patchB(jmpApplyEmpty, a.pos())
+	for ai, agg := range p.Aggs {
+		if err := a.emitGroupedAggSlot(ai, agg, rSlot, checkNulls); err != nil {
+			return nil, nil, err
+		}
+	}
+	a.addImm(rOutCnt, rOutCnt, 1)
+
+	nextRow := a.pos()
+	a.patchB(jmpOverflow, nextRow)
+	if skipFiltNull >= 0 {
+		a.patchCBNZ(skipFiltNull, a64TmpA, nextRow)
+	}
+	if skipFiltFalse >= 0 {
+		a.patchCBZ(skipFiltFalse, a64TmpA, nextRow)
+	}
+	if skipGrpNull >= 0 {
+		a.patchCBNZ(skipGrpNull, a64TmpA, nextRow)
+	}
+	if skipGrpNull2 >= 0 {
+		a.patchCBNZ(skipGrpNull2, a64TmpA, nextRow)
+	}
+
+	a.addImm(a64Row, a64Row, 1)
+	a.cmp(a64Row, a64Count)
+	a.bCond(a64CondLT, loopHead-a.pos())
+
+	a.strOff(rOutCnt, a64Args, offOutCount)
+	a.patchCBZ(earlyRet, a64Count, a.pos())
+	a.emit(a64RET)
+
+	label := "hash-multiagg"
+	if !checkNulls {
+		label = "hash-multiagg-nonull"
+	}
+	return a.finalize(VerifyARM64HashCode, label)
+}
+
+// EmitARM64GroupMultiAgg compiles a verified direct-indexed SinkGroupMultiAgg
+// program (dense 0..MaxGroups-1, zero hashing, single unsigned bounds check,
+// optional FilterNode, 1..MaxAggs mixed I64/F64 aggs) into ARM64 machine code
+// verified by VerifyARM64Code.
+func (vp *VerifiedProgram) EmitARM64GroupMultiAgg() ([]uint32, []byte, error) {
+	if vp == nil || vp.Program.Sink != SinkGroupMultiAgg || len(vp.Program.Aggs) == 0 || len(vp.Program.Aggs) > MaxAggs {
+		return nil, nil, ErrInvalidIR
+	}
+	p := &vp.Program
+	gc := uint32(p.GroupCol)
+
+	const (
+		rGrp    uint32 = 8
+		rOutCnt uint32 = 9
+		rGrpCol uint32 = 10
+		rMaxGrp uint32 = 11
+	)
+
+	var a a64Asm
+	a.ldrOff(a64Count, a64Args, offRowCount)
+	earlyRet := a.pos()
+	a.cbz(a64Count, 0)
+	a.movZ(a64Row, 0, 0)
+	a.ldrOff(rOutCnt, a64Args, offOutCount)
+	a.ldrOff(rGrpCol, a64Args, offCols+gc*8)
+	a.ldrOff(rMaxGrp, a64Args, offMaxGroups)
+
+	loopHead := a.pos()
+	a.movZ(a64NullLo, 0, 0)
+	a.movZ(a64NullHi, 0, 0)
+
+	for i, n := range p.Nodes {
+		if err := a.spillEmitNode(i, n, true); err != nil {
+			return nil, nil, err
+		}
+	}
+
+	skipFiltNull, skipFiltFalse := -1, -1
+	if p.FilterNode >= 0 {
+		a.getNull(a64TmpA, p.FilterNode)
+		skipFiltNull = a.pos()
+		a.cbnz(a64TmpA, 0)
+		a.spillLoadNode(a64TmpA, p.FilterNode)
+		skipFiltFalse = a.pos()
+		a.cbz(a64TmpA, 0)
+	}
+	skipGrpNull := a.spillEmitGroupNullCheck(gc)
+
+	// Direct-indexed group lookup with single unsigned bounds check (0 <= g < MaxGroups).
+	a.ldrIdx8(rGrp, rGrpCol, a64Row)
+	a.cmp(rGrp, rMaxGrp)
+	skipGrpRange := a.pos()
+	a.bCond(a64CondHS, 0)
+
+	for ai, agg := range p.Aggs {
+		if err := a.emitGroupedAggSlot(ai, agg, rGrp, true); err != nil {
+			return nil, nil, err
+		}
+	}
+	a.addImm(rOutCnt, rOutCnt, 1)
+
+	nextRow := a.pos()
+	if skipFiltNull >= 0 {
+		a.patchCBNZ(skipFiltNull, a64TmpA, nextRow)
+	}
+	if skipFiltFalse >= 0 {
+		a.patchCBZ(skipFiltFalse, a64TmpA, nextRow)
+	}
+	a.patchCBNZ(skipGrpNull, a64TmpA, nextRow)
+	a.patchBCond(skipGrpRange, a64CondHS, nextRow)
+
+	a.addImm(a64Row, a64Row, 1)
+	a.cmp(a64Row, a64Count)
+	a.bCond(a64CondLT, loopHead-a.pos())
+
+	a.strOff(rOutCnt, a64Args, offOutCount)
+	a.patchCBZ(earlyRet, a64Count, a.pos())
+	a.emit(a64RET)
+
+	return a.finalize(VerifyARM64Code, "group-multiagg")
+}
