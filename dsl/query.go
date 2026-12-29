@@ -70,6 +70,7 @@ type Query struct {
 	hasGroupCol2 bool
 	groupCol2    string
 	projExpr     any
+	floatMode    exprjit.FloatMode
 }
 
 // NewQuery returns an empty Query accepting all rows.
@@ -110,6 +111,13 @@ func (q *Query) clone() *Query {
 		copy(c.aggs, q.aggs)
 	}
 	return &c
+}
+
+// WithFloatMode selects floating-point reduction semantics for the query.
+func (q *Query) WithFloatMode(mode exprjit.FloatMode) *Query {
+	c := q.clone()
+	c.floatMode = mode
+	return c
 }
 
 // Where adds a filter predicate. Calling Where multiple times combines
@@ -1177,6 +1185,7 @@ func compileQuery(q *Query) (compiledQuery, error) {
 		GroupCol2:    groupSlot2,
 		HasGroupCol2: q.hasGroupCol2,
 		Sink:         sink,
+		FloatMode:    q.floatMode,
 		Aggs:         aggSpecs,
 	}
 	out.colNames = c.colNames

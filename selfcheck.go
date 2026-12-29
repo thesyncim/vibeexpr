@@ -126,6 +126,7 @@ func (cp *CompiledProgram) VerifyAgainstOracle(vp *VerifiedProgram) error {
 		return ns
 	}
 
+	allowSumReassoc := p.FloatMode == FloatFast
 	f64Match := func(a, b float64, allowReassoc bool) bool {
 		if math.IsNaN(a) && math.IsNaN(b) {
 			return true
@@ -348,7 +349,7 @@ func (cp *CompiledProgram) VerifyAgainstOracle(vp *VerifiedProgram) error {
 		}
 		if got.Count != want.Count || got.Sum != want.Sum || got.Min != want.Min || got.Max != want.Max || got.HasMin != want.HasMin ||
 			got.HashOverflow != want.HashOverflow ||
-			!f64Match(got.SumF64, want.SumF64, vp.UsesF64) ||
+			!f64Match(got.SumF64, want.SumF64, allowSumReassoc) ||
 			!f64Match(got.MinF64, want.MinF64, false) ||
 			!f64Match(got.MaxF64, want.MaxF64, false) {
 			return fmt.Errorf("selfcheck %s: result mismatch got=%+v want=%+v", caseName(), got, want)
@@ -389,7 +390,7 @@ func (cp *CompiledProgram) VerifyAgainstOracle(vp *VerifiedProgram) error {
 					gv, wv := inGot.HashAggVals[ai][s], inWant.HashAggVals[ai][s]
 					switch a.Op {
 					case AggSumF64, AggMinF64, AggMaxF64:
-						if !f64Match(math.Float64frombits(uint64(gv)), math.Float64frombits(uint64(wv)), a.Op == AggSumF64) {
+						if !f64Match(math.Float64frombits(uint64(gv)), math.Float64frombits(uint64(wv)), allowSumReassoc && a.Op == AggSumF64) {
 							return fmt.Errorf("selfcheck %s: grouped agg[%d] slot %d f64 got=%v want=%v", caseName(), ai, s, math.Float64frombits(uint64(gv)), math.Float64frombits(uint64(wv)))
 						}
 					default:
@@ -420,7 +421,7 @@ func (cp *CompiledProgram) VerifyAgainstOracle(vp *VerifiedProgram) error {
 						return fmt.Errorf("selfcheck %s: agg[%d] MaxI64 got=%d want=%d", caseName(), ai, ga.MaxI64, wa.MaxI64)
 					}
 				case AggSumF64:
-					if !f64Match(ga.SumF64, wa.SumF64, true) {
+					if !f64Match(ga.SumF64, wa.SumF64, allowSumReassoc) {
 						return fmt.Errorf("selfcheck %s: agg[%d] SumF64 got=%g want=%g", caseName(), ai, ga.SumF64, wa.SumF64)
 					}
 				case AggMinF64:

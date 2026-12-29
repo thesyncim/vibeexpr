@@ -141,8 +141,19 @@ func evalNode(n *Node, i, r, wordIdx int, bitMask uint64, in *EvalInput, bitsetB
 		nulls[i] = nulls[n.A] || nulls[n.B]
 	case OpBetween:
 		v := vals[n.A]
-		vals[i] = b2i64(v >= vals[n.B] && v <= vals[n.C])
-		nulls[i] = nulls[n.A] || nulls[n.B] || nulls[n.C]
+		ge := v >= vals[n.B]
+		le := v <= vals[n.C]
+		gNull := nulls[n.A] || nulls[n.B]
+		lNull := nulls[n.A] || nulls[n.C]
+		gFalse := !gNull && !ge
+		lFalse := !lNull && !le
+		if gFalse || lFalse {
+			vals[i], nulls[i] = 0, false
+		} else if gNull || lNull {
+			vals[i], nulls[i] = 0, true
+		} else {
+			vals[i], nulls[i] = 1, false
+		}
 	case OpNot:
 		vals[i] = vals[n.A] ^ 1
 		nulls[i] = nulls[n.A]
@@ -278,8 +289,19 @@ func evalNode(n *Node, i, r, wordIdx int, bitMask uint64, in *EvalInput, bitsetB
 		nulls[i] = false
 	case OpF64Between:
 		a := f64bits(vals[n.A])
-		vals[i] = b2i64(a >= f64bits(vals[n.B]) && a <= f64bits(vals[n.C]))
-		nulls[i] = nulls[n.A] || nulls[n.B] || nulls[n.C]
+		ge := a >= f64bits(vals[n.B])
+		le := a <= f64bits(vals[n.C])
+		gNull := nulls[n.A] || nulls[n.B]
+		lNull := nulls[n.A] || nulls[n.C]
+		gFalse := !gNull && !ge
+		lFalse := !lNull && !le
+		if gFalse || lFalse {
+			vals[i], nulls[i] = 0, false
+		} else if gNull || lNull {
+			vals[i], nulls[i] = 0, true
+		} else {
+			vals[i], nulls[i] = 1, false
+		}
 	case OpF64Min2:
 		if f64bits(vals[n.A]) <= f64bits(vals[n.B]) {
 			vals[i] = vals[n.A]

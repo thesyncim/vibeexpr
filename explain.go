@@ -79,6 +79,7 @@ func (k KernelKind) String() string {
 // compile time with zero runtime overhead.
 type CompileInfo struct {
 	Sink             SinkKind
+	FloatMode        FloatMode
 	Arch             string
 	CPU              CPUFeatures
 	Native           bool
@@ -104,6 +105,7 @@ func (ci CompileInfo) Format() string {
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "Sink: %s\n", sinkName)
+	fmt.Fprintf(&b, "Float mode: %s\n", ci.FloatMode)
 	fmt.Fprintf(&b, "Arch: %s (native=%t)\n", ci.Arch, ci.Native)
 	if ci.CPU.Source != "" {
 		fmt.Fprintf(&b, "CPU: %s\n", ci.CPU.String())
@@ -129,6 +131,7 @@ func baseCompileInfo(vp *VerifiedProgram) CompileInfo {
 	}
 	return CompileInfo{
 		Sink:          vp.Program.Sink,
+		FloatMode:     vp.Program.FloatMode,
 		Arch:          runtime.GOARCH,
 		CPU:           HostCPUFeatures(),
 		PrimaryKernel: KernelInterpreted,

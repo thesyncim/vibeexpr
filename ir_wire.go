@@ -24,8 +24,11 @@ const (
 	irPresMask     uint8 = 1 << 5
 	irPresReserved uint8 = 0xC0
 
-	irFlagHasAggs      uint8 = 1 << 0
-	irFlagHasGroupCol2 uint8 = 1 << 1
+	irFlagHasAggs           uint8 = 1 << 0
+	irFlagHasGroupCol2      uint8 = 1 << 1
+	irFlagFloatFast         uint8 = 1 << 2
+	irFlagFloatReproducible uint8 = 1 << 3
+	irFlagsValid                  = irFlagHasAggs | irFlagHasGroupCol2 | irFlagFloatFast | irFlagFloatReproducible
 )
 
 var (
@@ -34,6 +37,8 @@ var (
 	ErrIRWireCorrupt = errors.New("exprjit: corrupt EJI1 IR frame")
 	// ErrIRWireBufferTooSmall reports a caller-provided node slice shorter than NodeCount.
 	ErrIRWireBufferTooSmall = errors.New("exprjit: EJI1 node buffer too small")
+	// ErrIRWireAggBufferTooSmall reports a caller-provided agg slice shorter than AggCount.
+	ErrIRWireAggBufferTooSmall = errors.New("exprjit: EJI1 agg buffer too small")
 )
 
 func irZigZagEncode(v int64) uint64 {
@@ -115,6 +120,15 @@ func EncodeIRFrame(dst []byte, prog *Program) ([]byte, error) {
 	}
 
 	var flags uint8
+	switch prog.FloatMode {
+	case FloatStrict:
+	case FloatFast:
+		flags |= irFlagFloatFast
+	case FloatReproducible:
+		flags |= irFlagFloatReproducible
+	default:
+		return dst[:0], ErrInvalidIR
+	}
 	if len(prog.Aggs) > 0 {
 		if len(prog.Aggs) > MaxAggs {
 			return dst[:0], ErrInvalidIR
@@ -152,10 +166,21 @@ func EncodeIRFrame(dst []byte, prog *Program) ([]byte, error) {
 // and ALWAYS runs full metadata-driven DAG/type verification fail-closed
 // before returning.
 //
-// Warm calls allocate 0 B/op, 0 allocs/op when len(nodes) >= NodeCount.
+// Warm calls allocate 0 B/op, 0 allocs/op when len(nodes) >= NodeCount and the
+// frame has no multi-aggregate spec. For zero-alloc decoding of multi-aggregate
+// frames, use DecodeIRFrameAllInto with a caller-owned AggSpec slice.
 // Callers executing native machine code via CodeCache.Compile receive a second
 // independent VerifyIR + instruction verifier gate before executable mmap.
 func DecodeIRFrameInto(raw []byte, nodes []Node) (VerifiedProgram, error) {
+	return DecodeIRFrameAllInto(raw, nodes, nil)
+}
+
+// DecodeIRFrameAllInto validates and decodes an EJI1 frame into caller-owned
+// nodes and aggs slices with 0 B/op, 0 allocs/op on warm paths.
+// If aggs is non-nil and shorter than the frame's aggregate count, it returns
+// ErrIRWireAggBufferTooSmall; if aggs is nil, a slice is allocated only when
+// the frame contains aggregates.
+func DecodeIRFrameAllInto(raw []byte, nodes []Node, aggs []AggSpec) (VerifiedProgram, error) {
 	if len(raw) < irWireHeaderLen+irWireCRCLen {
 		return VerifiedProgram{}, ErrIRWireCorrupt
 	}
@@ -163,8 +188,18 @@ func DecodeIRFrameInto(raw []byte, nodes []Node) (VerifiedProgram, error) {
 		return VerifiedProgram{}, ErrIRWireCorrupt
 	}
 	flags := raw[5]
-	if raw[4] != IRWireVersion || (flags&^(irFlagHasAggs|irFlagHasGroupCol2)) != 0 {
+	if raw[4] != IRWireVersion || (flags&^irFlagsValid) != 0 {
 		return VerifiedProgram{}, ErrIRWireCorrupt
+	}
+	fmBits := flags & (irFlagFloatFast | irFlagFloatReproducible)
+	if fmBits == (irFlagFloatFast | irFlagFloatReproducible) {
+		return VerifiedProgram{}, ErrIRWireCorrupt
+	}
+	floatMode := FloatStrict
+	if fmBits == irFlagFloatFast {
+		floatMode = FloatFast
+	} else if fmBits == irFlagFloatReproducible {
+		floatMode = FloatReproducible
 	}
 	crcOff := len(raw) - irWireCRCLen
 	if crc32c.Checksum(raw[:crcOff]) != binary.LittleEndian.Uint32(raw[crcOff:]) {
@@ -249,7 +284,7 @@ func DecodeIRFrameInto(raw []byte, nodes []Node) (VerifiedProgram, error) {
 		}
 		nodes[i] = n
 	}
-	var aggs []AggSpec
+	var outAggs []AggSpec
 	if flags&irFlagHasAggs != 0 {
 		if pos >= len(body) {
 			return VerifiedProgram{}, ErrIRWireCorrupt
@@ -259,9 +294,16 @@ func DecodeIRFrameInto(raw []byte, nodes []Node) (VerifiedProgram, error) {
 		if aggCount <= 0 || aggCount > MaxAggs || pos+aggCount*2 > len(body) {
 			return VerifiedProgram{}, ErrIRWireCorrupt
 		}
-		aggs = make([]AggSpec, aggCount)
+		if aggs != nil {
+			if len(aggs) < aggCount {
+				return VerifiedProgram{}, ErrIRWireAggBufferTooSmall
+			}
+			outAggs = aggs[:aggCount]
+		} else {
+			outAggs = make([]AggSpec, aggCount)
+		}
 		for i := range aggCount {
-			aggs[i] = AggSpec{
+			outAggs[i] = AggSpec{
 				Op:        AggOp(body[pos]),
 				ValueNode: int32(int8(body[pos+1])),
 			}
@@ -292,7 +334,8 @@ func DecodeIRFrameInto(raw []byte, nodes []Node) (VerifiedProgram, error) {
 		HasGroupCol2: hasGroupCol2,
 		MaxGroups:    int(maxGroupsU),
 		Sink:         sink,
-		Aggs:         aggs,
+		FloatMode:    floatMode,
+		Aggs:         outAggs,
 	}
 	var vp VerifiedProgram
 	if err := prog.verify(&vp, false); err != nil {

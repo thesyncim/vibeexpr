@@ -62,6 +62,7 @@ func (p *Program) clone() Program {
 		HasGroupCol2: p.HasGroupCol2,
 		MaxGroups:    p.MaxGroups,
 		Sink:         p.Sink,
+		FloatMode:    p.FloatMode,
 	}
 	copy(out.Nodes, p.Nodes)
 	if len(p.Aggs) > 0 {
@@ -99,6 +100,12 @@ func (p *Program) verify(vp *VerifiedProgram, detailed bool) error {
 			return ErrInvalidIR
 		}
 		return fmt.Errorf("%w: invalid sink %d", ErrInvalidIR, p.Sink)
+	}
+	if p.FloatMode > FloatReproducible {
+		if !detailed {
+			return ErrInvalidIR
+		}
+		return fmt.Errorf("%w: invalid float mode %d", ErrInvalidIR, p.FloatMode)
 	}
 
 	var types [MaxOps]ValueType

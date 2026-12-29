@@ -42,6 +42,34 @@ var (
 	ErrCacheClosed = errors.New("exprjit: code cache is closed")
 )
 
+// FloatMode specifies floating-point reduction semantics for float64 sums.
+type FloatMode uint8
+
+const (
+	// FloatStrict (default) preserves sequential interpreter evaluation order,
+	// requiring exact IEEE-754 bit-for-bit parity on non-NaN results.
+	FloatStrict FloatMode = iota
+	// FloatFast permits documented SIMD lane reassociation for float64 sums.
+	FloatFast
+	// FloatReproducible enforces deterministic cross-architecture reduction
+	// (sequential IEEE-754 order across ARM64, AMD64, and portable backends).
+	FloatReproducible
+)
+
+// String returns a concise name for m.
+func (m FloatMode) String() string {
+	switch m {
+	case FloatStrict:
+		return "strict"
+	case FloatFast:
+		return "fast"
+	case FloatReproducible:
+		return "reproducible"
+	default:
+		return "invalid"
+	}
+}
+
 // ValueType is the static type of an SSA node in a Program.
 type ValueType uint8
 
@@ -109,7 +137,7 @@ const (
 	OpHashMix64      // SplitMix64 bijective 64-bit hash mix
 	OpNullIf         // NULLIF(A, B): NULL if both non-null and A == B, else A
 	OpIsDistinctFrom // A IS DISTINCT FROM B (NULL-safe, always non-null bool)
-	OpF64Between     // float64 A >= B && A <= C (IEEE-754 ordered, strict 3VL)
+	OpF64Between     // float64 (A >= B) AND (A <= C) (IEEE-754 ordered, exact SQL 3VL)
 	OpF64Min2        // float64 min(A, B): if A <= B { A } else { B }
 	OpF64Max2        // float64 max(A, B): if A >= B { A } else { B }
 	OpF64Sqrt        // float64 hardware sqrt(A) (IEEE-754)
@@ -204,7 +232,7 @@ var opMeta = [opMax]OpMeta{
 	OpLe:             {Name: "Le", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeBool, Pure: true, NullRule: NullStrict, SIMDEligible: true},
 	OpGt:             {Name: "Gt", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeBool, Pure: true, NullRule: NullStrict, SIMDEligible: true},
 	OpGe:             {Name: "Ge", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeBool, Pure: true, NullRule: NullStrict, SIMDEligible: true},
-	OpBetween:        {Name: "Between", Arity: 3, ArgTypes: [3]ValueType{TypeInt64, TypeInt64, TypeInt64}, RetType: TypeBool, Pure: true, NullRule: NullStrict, SIMDEligible: true},
+	OpBetween:        {Name: "Between", Arity: 3, ArgTypes: [3]ValueType{TypeInt64, TypeInt64, TypeInt64}, RetType: TypeBool, Pure: true, NullRule: NullSpecial, SIMDEligible: true},
 	OpAnd:            {Name: "And", Arity: 2, ArgTypes: [3]ValueType{TypeBool, TypeBool}, RetType: TypeBool, Pure: true, Commutative: true, NullRule: NullSpecial, SIMDEligible: true},
 	OpOr:             {Name: "Or", Arity: 2, ArgTypes: [3]ValueType{TypeBool, TypeBool}, RetType: TypeBool, Pure: true, Commutative: true, NullRule: NullSpecial, SIMDEligible: true},
 	OpNot:            {Name: "Not", Arity: 1, ArgTypes: [3]ValueType{TypeBool}, RetType: TypeBool, Pure: true, NullRule: NullStrict, SIMDEligible: true},
@@ -238,7 +266,7 @@ var opMeta = [opMax]OpMeta{
 	OpHashMix64:      {Name: "HashMix64", Arity: 1, ArgTypes: [3]ValueType{TypeInt64}, RetType: TypeInt64, Pure: true, NullRule: NullStrict},
 	OpNullIf:         {Name: "NullIf", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeInt64, Pure: true, NullRule: NullSpecial},
 	OpIsDistinctFrom: {Name: "IsDistinctFrom", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeBool, Pure: true, Commutative: true, NullRule: NullNever},
-	OpF64Between:     {Name: "F64Between", Arity: 3, ArgTypes: [3]ValueType{TypeFloat64, TypeFloat64, TypeFloat64}, RetType: TypeBool, Pure: true, NullRule: NullStrict, FPEligible: true},
+	OpF64Between:     {Name: "F64Between", Arity: 3, ArgTypes: [3]ValueType{TypeFloat64, TypeFloat64, TypeFloat64}, RetType: TypeBool, Pure: true, NullRule: NullSpecial, FPEligible: true},
 	OpF64Min2:        {Name: "F64Min2", Arity: 2, ArgTypes: [3]ValueType{TypeFloat64, TypeFloat64}, RetType: TypeFloat64, Pure: true, NullRule: NullStrict, FPEligible: true},
 	OpF64Max2:        {Name: "F64Max2", Arity: 2, ArgTypes: [3]ValueType{TypeFloat64, TypeFloat64}, RetType: TypeFloat64, Pure: true, NullRule: NullStrict, FPEligible: true},
 	OpF64Sqrt:        {Name: "F64Sqrt", Arity: 1, ArgTypes: [3]ValueType{TypeFloat64}, RetType: TypeFloat64, Pure: true, NullRule: NullStrict, FPEligible: true},
@@ -346,6 +374,7 @@ type Program struct {
 	HasGroupCol2 bool      // enables 2-column composite key on hash-group sinks
 	MaxGroups    int       // 1..MaxGroups for SinkGroupCodeSum
 	Sink         SinkKind  // reduction or output sink
+	FloatMode    FloatMode // floating-point reduction semantics (default FloatStrict)
 	Aggs         []AggSpec // required (1..MaxAggs) for SinkMultiAgg
 }
 
@@ -517,7 +546,8 @@ func (p *Program) Fingerprint() uint64 {
 		buf[23] = byte(p.GroupCol2)
 	}
 	binary.LittleEndian.PutUint32(buf[24:28], uint32(len(p.Nodes)))
-	_, _ = d.Write(buf[:28])
+	buf[28] = byte(p.FloatMode)
+	_, _ = d.Write(buf[:29])
 	for i := range p.Nodes {
 		n := &p.Nodes[i]
 		buf[0] = byte(n.Op)
@@ -535,6 +565,41 @@ func (p *Program) Fingerprint() uint64 {
 		_, _ = d.Write(buf[:8])
 	}
 	return d.Sum64()
+}
+
+// Equal reports exact canonical structural equality between p and other with
+// zero allocations. Used to eliminate probabilistic fingerprint collisions.
+func (p *Program) Equal(other *Program) bool {
+	if p == other {
+		return true
+	}
+	if p == nil || other == nil {
+		return false
+	}
+	if p.NumCols != other.NumCols ||
+		p.FilterNode != other.FilterNode ||
+		p.ValueNode != other.ValueNode ||
+		p.GroupCol != other.GroupCol ||
+		p.GroupCol2 != other.GroupCol2 ||
+		p.HasGroupCol2 != other.HasGroupCol2 ||
+		p.MaxGroups != other.MaxGroups ||
+		p.Sink != other.Sink ||
+		p.FloatMode != other.FloatMode ||
+		len(p.Nodes) != len(other.Nodes) ||
+		len(p.Aggs) != len(other.Aggs) {
+		return false
+	}
+	for i := range p.Nodes {
+		if p.Nodes[i] != other.Nodes[i] {
+			return false
+		}
+	}
+	for i := range p.Aggs {
+		if p.Aggs[i] != other.Aggs[i] {
+			return false
+		}
+	}
+	return true
 }
 
 // CheckBounds validates caller-owned slices against the program before execution.

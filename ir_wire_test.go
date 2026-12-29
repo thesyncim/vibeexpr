@@ -321,3 +321,96 @@ func BenchmarkIRWireEncodeDecode(b *testing.B) {
 		}
 	})
 }
+
+func TestIRWireFloatModeAndZeroAllocMultiAgg(t *testing.T) {
+	var nodes [MaxOps]Node
+	var aggs [MaxAggs]AggSpec
+
+	base := Program{
+		NumCols:    2,
+		Nodes:      []Node{F64ColRef(0), F64ColRef(1), Binary(OpF64Add, 0, 1)},
+		FilterNode: -1,
+		ValueNode:  2,
+		GroupCol:   -1,
+		Sink:       SinkSumF64,
+	}
+	var strictFrame []byte
+	for _, fm := range []FloatMode{FloatStrict, FloatFast, FloatReproducible} {
+		p := base
+		p.FloatMode = fm
+		frame, err := EncodeIRFrame(nil, &p)
+		if err != nil {
+			t.Fatalf("EncodeIRFrame(%s): %v", fm, err)
+		}
+		if fm == FloatStrict {
+			strictFrame = frame
+			if frame[5]&(irFlagFloatFast|irFlagFloatReproducible) != 0 {
+				t.Fatalf("FloatStrict must keep float mode flag bits zero, got flags=%#x", frame[5])
+			}
+		}
+		vp, err := DecodeIRFrameAllInto(frame, nodes[:], aggs[:])
+		if err != nil {
+			t.Fatalf("DecodeIRFrameAllInto(%s): %v", fm, err)
+		}
+		if vp.Program.FloatMode != fm {
+			t.Fatalf("FloatMode mismatch: got=%v want=%v", vp.Program.FloatMode, fm)
+		}
+		if !vp.Program.Equal(&p) {
+			t.Fatalf("Program.Equal returned false for round-tripped %s program", fm)
+		}
+	}
+	// Reject invalid both-bits FloatMode combination even with valid CRC32C.
+	badFM := bytes.Clone(strictFrame)
+	badFM[5] |= irFlagFloatFast | irFlagFloatReproducible
+	if _, err := DecodeIRFrameAllInto(resignIRWire(badFM), nodes[:], aggs[:]); !errors.Is(err, ErrIRWireCorrupt) {
+		t.Fatalf("expected ErrIRWireCorrupt for both float mode flags set, got %v", err)
+	}
+	// Program.Fingerprint and Program.Equal distinguish FloatMode.
+	pFast := base
+	pFast.FloatMode = FloatFast
+	if base.Equal(&pFast) {
+		t.Fatal("Program.Equal ignored FloatMode")
+	}
+	if base.Fingerprint() == pFast.Fingerprint() {
+		t.Fatal("Program.Fingerprint ignored FloatMode")
+	}
+
+	// Multi-aggregate zero-alloc wire decode using caller-owned agg buffer.
+	maProg := Program{
+		NumCols:    2,
+		Nodes:      []Node{ColRef(0), ColRef(1), ConstI64(0), Binary(OpGt, 0, 2)},
+		FilterNode: 3,
+		ValueNode:  -1,
+		GroupCol:   -1,
+		Sink:       SinkMultiAgg,
+		FloatMode:  FloatReproducible,
+		Aggs: []AggSpec{
+			{Op: AggCount, ValueNode: -1},
+			{Op: AggSumI64, ValueNode: 1},
+			{Op: AggMinI64, ValueNode: 1},
+			{Op: AggMaxI64, ValueNode: 1},
+		},
+	}
+	maFrame, err := EncodeIRFrame(nil, &maProg)
+	if err != nil {
+		t.Fatalf("EncodeIRFrame(MultiAgg): %v", err)
+	}
+	vp, err := DecodeIRFrameAllInto(maFrame, nodes[:], aggs[:])
+	if err != nil {
+		t.Fatalf("DecodeIRFrameAllInto(MultiAgg): %v", err)
+	}
+	if !vp.Program.Equal(&maProg) {
+		t.Fatalf("MultiAgg round-trip Program.Equal failed")
+	}
+	var tinyAggs [2]AggSpec
+	if _, err := DecodeIRFrameAllInto(maFrame, nodes[:], tinyAggs[:]); !errors.Is(err, ErrIRWireAggBufferTooSmall) {
+		t.Fatalf("expected ErrIRWireAggBufferTooSmall, got %v", err)
+	}
+	if a := testing.AllocsPerRun(100, func() {
+		if _, e := DecodeIRFrameAllInto(maFrame, nodes[:], aggs[:]); e != nil {
+			panic(e)
+		}
+	}); a != 0 {
+		t.Fatalf("DecodeIRFrameAllInto(MultiAgg) warm allocs: got %.2f, want 0", a)
+	}
+}
