@@ -11,6 +11,8 @@ func makeStencilTestInput(rowCount int, withNulls bool) *EvalInput {
 	words := (rowCount + 63) >> 6
 	col0 := make([]int64, rowCount)
 	col1 := make([]int64, rowCount)
+	col2 := make([]int64, rowCount)
+	col3 := make([]int64, rowCount)
 	fcol0 := make([]float64, rowCount)
 	fcol1 := make([]float64, rowCount)
 	outIdx := make([]uint32, rowCount)
@@ -28,6 +30,8 @@ func makeStencilTestInput(rowCount int, withNulls bool) *EvalInput {
 	for i := range rowCount {
 		col0[i] = i64Edges[i%len(i64Edges)]
 		col1[i] = i64Edges[(i*5+3)%len(i64Edges)]
+		col2[i] = i64Edges[(i*3+1)%len(i64Edges)]
+		col3[i] = i64Edges[(i*7+5)%len(i64Edges)]
 		fcol0[i] = f64Edges[i%len(f64Edges)]
 		fcol1[i] = f64Edges[(i*7+2)%len(f64Edges)]
 		// Keep float sums finite for bit-exact parity unless testing NaN filter rows.
@@ -36,20 +40,32 @@ func makeStencilTestInput(rowCount int, withNulls bool) *EvalInput {
 		}
 	}
 
+	// Deterministic bitsets covering both in-range hits/misses and out-of-range keys.
+	bitset := []uint64{0xAAAAAAAAAAAAAAAA, 0x5555555555555555}
+	slot0 := []uint64{0x0F0F0F0F0F0F0F0F, 0xF0F0F0F0F0F0F0F0}
+
 	in := &EvalInput{
 		RowCount:   rowCount,
 		RowBase:    11,
 		OutIndices: outIdx,
 		OutBitmask: outMask,
+		Bitset:     bitset,
+		BitsetBits: 128,
 	}
+	in.Bitsets[0] = slot0
+	in.BitsetSlotsBits[0] = 128
 	in.Cols[0] = col0
 	in.Cols[1] = col1
+	in.Cols[2] = col2
+	in.Cols[3] = col3
 	in.F64Cols[0] = fcol0
 	in.F64Cols[1] = fcol1
 
 	if withNulls && rowCount > 0 {
 		null0 := make([]uint64, words)
 		null1 := make([]uint64, words)
+		null2 := make([]uint64, words)
+		null3 := make([]uint64, words)
 		for i := range rowCount {
 			if i%7 == 0 {
 				null0[i>>6] |= uint64(1) << uint(i&63)
@@ -57,9 +73,17 @@ func makeStencilTestInput(rowCount int, withNulls bool) *EvalInput {
 			if i%11 == 0 {
 				null1[i>>6] |= uint64(1) << uint(i&63)
 			}
+			if i%5 == 0 {
+				null2[i>>6] |= uint64(1) << uint(i&63)
+			}
+			if i%13 == 0 {
+				null3[i>>6] |= uint64(1) << uint(i&63)
+			}
 		}
 		in.ColNulls[0] = null0
 		in.ColNulls[1] = null1
+		in.ColNulls[2] = null2
+		in.ColNulls[3] = null3
 	}
 	return in
 }
@@ -143,14 +167,7 @@ func checkStencilParity(t *testing.T, bank *StencilBank, label string, p *Progra
 		t.Fatalf("%s: bank.Match returned ok=%v", label, ok)
 	}
 	manIn := cloneOutputBuffers(baseIn)
-	if p.Nodes[p.FilterNode].Op != OpAnd && p.Nodes[p.FilterNode].Op != OpBetween {
-		flt := p.Nodes[p.FilterNode]
-		if p.Nodes[flt.A].Op == OpConstI64 || p.Nodes[flt.B].Op == OpConstI64 ||
-			p.Nodes[flt.A].Op == OpF64Const || p.Nodes[flt.B].Op == OpF64Const {
-			manIn.ParamsI64 = pi
-			manIn.ParamsF64 = pf
-		}
-	} else if hasLiteralChild(p) {
+	if hasLiteralChild(p) {
 		manIn.ParamsI64 = pi
 		manIn.ParamsF64 = pf
 	}
@@ -288,7 +305,69 @@ func TestStencilBankParityAllStencils(t *testing.T) {
 			}
 		}
 
-		// 4. 1-col float64 comparisons (5 ops x 2 sinks)
+		// 4. 3-way and 4-way OLTP conjunctions (4 kinds x 3 sinks)
+		for ki := range stencilConjMultiCount {
+			for _, sink := range stencilConjSinks {
+				p := makeI64ConjMultiStencil(ki, sink)
+				pIn := cloneOutputBuffers(in)
+				pIn.ParamsI64[0] = 10
+				pIn.ParamsI64[1] = 20
+				pIn.ParamsI64[2] = -1
+				pIn.ParamsI64[3] = 0
+				checkStencilParity(t, bank, fmt.Sprintf("%s/conjMulti%d/%d/param", tag, ki, sink), p, pIn)
+				checkStencilParity(t, bank, fmt.Sprintf("%s/conjMulti%d/%d/lit", tag, ki, sink),
+					makeI64ConjMultiLiteral(ki, sink, 10, 20, -1, 0, false), in)
+				checkStencilParity(t, bank, fmt.Sprintf("%s/conjMulti%d/%d/reassoc", tag, ki, sink),
+					makeI64ConjMultiLiteral(ki, sink, 10, 20, -1, 0, true), in)
+			}
+		}
+
+		// 5. IS NULL / IS NOT NULL single & compound (4 kinds x 3 sinks)
+		for ki := range stencilNullKindCount {
+			for _, sink := range stencilConjSinks {
+				p := makeI64NullStencil(ki, sink)
+				pIn := cloneOutputBuffers(in)
+				pIn.ParamsI64[0] = 10
+				checkStencilParity(t, bank, fmt.Sprintf("%s/null%d/%d/param", tag, ki, sink), p, pIn)
+				if ki >= 2 {
+					checkStencilParity(t, bank, fmt.Sprintf("%s/null%d/%d/lit", tag, ki, sink),
+						makeI64NullConjLiteral(ki, sink, 10, false), in)
+					checkStencilParity(t, bank, fmt.Sprintf("%s/null%d/%d/swap", tag, ki, sink),
+						makeI64NullConjLiteral(ki, sink, 10, true), in)
+				}
+			}
+		}
+
+		// 6. Bitset + scalar fused predicates (2 kinds x 3 sinks)
+		for ki := range stencilBitsetKindCount {
+			for _, sink := range stencilConjSinks {
+				p := makeI64BitsetConjStencil(ki, sink)
+				pIn := cloneOutputBuffers(in)
+				pIn.ParamsI64[0] = 10
+				checkStencilParity(t, bank, fmt.Sprintf("%s/bitset%d/%d/param", tag, ki, sink), p, pIn)
+				checkStencilParity(t, bank, fmt.Sprintf("%s/bitset%d/%d/lit", tag, ki, sink),
+					makeI64BitsetConjLiteral(ki, sink, 10, false), in)
+				checkStencilParity(t, bank, fmt.Sprintf("%s/bitset%d/%d/swap", tag, ki, sink),
+					makeI64BitsetConjLiteral(ki, sink, 10, true), in)
+			}
+		}
+
+		// 7. Arithmetic + compare (2 kinds x 3 sinks)
+		for ki := range stencilArithKindCount {
+			for _, sink := range stencilArithSinks {
+				p := makeI64ArithCmpStencil(ki, sink)
+				pIn := cloneOutputBuffers(in)
+				pIn.ParamsI64[0] = 3
+				pIn.ParamsI64[1] = 25
+				checkStencilParity(t, bank, fmt.Sprintf("%s/arith%d/%d/param", tag, ki, sink), p, pIn)
+				checkStencilParity(t, bank, fmt.Sprintf("%s/arith%d/%d/lit", tag, ki, sink),
+					makeI64ArithCmpLiteral(ki, sink, 3, 25, false), in)
+				checkStencilParity(t, bank, fmt.Sprintf("%s/arith%d/%d/flip", tag, ki, sink),
+					makeI64ArithCmpLiteral(ki, sink, 3, 25, true), in)
+			}
+		}
+
+		// 8. 1-col float64 comparisons (5 ops x 2 sinks)
 		for _, op := range stencilF64CmpOps {
 			for _, sink := range stencilF64Sinks {
 				for _, thr := range f64Thresholds {
@@ -361,6 +440,177 @@ func makeI64ConjLiteral(kind int, sink SinkKind, v0, v1 int64, swap bool) *Progr
 	return &Program{Nodes: nodes, NumCols: 2, FilterNode: 6, ValueNode: -1, GroupCol: -1, Sink: sink}
 }
 
+func makeI64ConjMultiLiteral(kind int, sink SinkKind, v0, v1, v2, v3 int64, reassoc bool) *Program {
+	var nodes []Node
+	numCols := 3
+	switch kind {
+	case 0:
+		if reassoc {
+			nodes = []Node{
+				ColRef(2), ConstI64(v2), Binary(OpGt, 0, 1),
+				ColRef(1), ConstI64(v1), Binary(OpEq, 3, 4),
+				ConstI64(v0), ColRef(0), Binary(OpEq, 6, 7),
+				Binary(OpAnd, 5, 2),
+				Binary(OpAnd, 8, 9),
+			}
+		} else {
+			nodes = []Node{
+				ColRef(0), ConstI64(v0), Binary(OpEq, 0, 1),
+				ColRef(1), ConstI64(v1), Binary(OpEq, 3, 4),
+				ColRef(2), ConstI64(v2), Binary(OpGt, 6, 7),
+				Binary(OpAnd, 2, 5),
+				Binary(OpAnd, 9, 8),
+			}
+		}
+	case 1:
+		if reassoc {
+			nodes = []Node{
+				ColRef(2), Unary(OpIsNull, 0),
+				ColRef(1), ConstI64(v1), Binary(OpEq, 2, 3),
+				ColRef(0), ConstI64(v0), Binary(OpEq, 5, 6),
+				Binary(OpAnd, 1, 4),
+				Binary(OpAnd, 7, 8),
+			}
+		} else {
+			nodes = []Node{
+				ColRef(0), ConstI64(v0), Binary(OpEq, 0, 1),
+				ColRef(1), ConstI64(v1), Binary(OpEq, 3, 4),
+				ColRef(2), Unary(OpIsNull, 6),
+				Binary(OpAnd, 2, 5),
+				Binary(OpAnd, 8, 7),
+			}
+		}
+	case 2:
+		if reassoc {
+			nodes = []Node{
+				ColRef(1), ConstI64(v1), Binary(OpGt, 0, 1),
+				ConstI64(v2), ColRef(2), Binary(OpGt, 3, 4),
+				ColRef(0), ConstI64(v0), Binary(OpEq, 6, 7),
+				Binary(OpAnd, 2, 5),
+				Binary(OpAnd, 8, 9),
+			}
+		} else {
+			nodes = []Node{
+				ColRef(0), ConstI64(v0), Binary(OpEq, 0, 1),
+				ColRef(1), ConstI64(v1), Binary(OpGt, 3, 4),
+				ColRef(2), ConstI64(v2), Binary(OpLt, 6, 7),
+				Binary(OpAnd, 2, 5),
+				Binary(OpAnd, 9, 8),
+			}
+		}
+	default:
+		numCols = 4
+		if reassoc {
+			nodes = []Node{
+				ColRef(3), ConstI64(v3), Binary(OpGt, 0, 1),
+				ColRef(2), ConstI64(v2), Binary(OpEq, 3, 4),
+				ColRef(1), ConstI64(v1), Binary(OpEq, 6, 7),
+				ColRef(0), ConstI64(v0), Binary(OpEq, 9, 10),
+				Binary(OpAnd, 5, 2),
+				Binary(OpAnd, 11, 8),
+				Binary(OpAnd, 12, 13),
+			}
+		} else {
+			nodes = []Node{
+				ColRef(0), ConstI64(v0), Binary(OpEq, 0, 1),
+				ColRef(1), ConstI64(v1), Binary(OpEq, 3, 4),
+				ColRef(2), ConstI64(v2), Binary(OpEq, 6, 7),
+				ColRef(3), ConstI64(v3), Binary(OpGt, 9, 10),
+				Binary(OpAnd, 2, 5),
+				Binary(OpAnd, 12, 8),
+				Binary(OpAnd, 13, 11),
+			}
+		}
+	}
+	return &Program{Nodes: nodes, NumCols: numCols, FilterNode: len(nodes) - 1, ValueNode: -1, GroupCol: -1, Sink: sink}
+}
+
+func makeI64NullConjLiteral(kind int, sink SinkKind, v0 int64, swap bool) *Program {
+	op := OpIsNull
+	if kind == 3 {
+		op = OpIsNotNull
+	}
+	var nodes []Node
+	if swap {
+		nodes = []Node{
+			ColRef(1), Unary(op, 0),
+			ConstI64(v0), ColRef(0), Binary(OpEq, 2, 3),
+			Binary(OpAnd, 1, 4),
+		}
+	} else {
+		nodes = []Node{
+			ColRef(0), ConstI64(v0), Binary(OpEq, 0, 1),
+			ColRef(1), Unary(op, 3),
+			Binary(OpAnd, 2, 4),
+		}
+	}
+	return &Program{Nodes: nodes, NumCols: 2, FilterNode: 5, ValueNode: -1, GroupCol: -1, Sink: sink}
+}
+
+func makeI64BitsetConjLiteral(kind int, sink SinkKind, v0 int64, swap bool) *Program {
+	var nodes []Node
+	mkProbe := func(ref int32) Node {
+		if kind == 0 {
+			return BitsetLookup(ref)
+		}
+		return BitsetSlot(0, ref)
+	}
+	if swap {
+		nodes = []Node{
+			ColRef(1), mkProbe(0),
+			ConstI64(v0), ColRef(0), Binary(OpEq, 2, 3),
+			Binary(OpAnd, 1, 4),
+		}
+	} else {
+		nodes = []Node{
+			ColRef(0), ConstI64(v0), Binary(OpEq, 0, 1),
+			ColRef(1), mkProbe(3),
+			Binary(OpAnd, 2, 4),
+		}
+	}
+	return &Program{Nodes: nodes, NumCols: 2, FilterNode: 5, ValueNode: -1, GroupCol: -1, Sink: sink}
+}
+
+func makeI64ArithCmpLiteral(kind int, sink SinkKind, v0, v1 int64, flip bool) *Program {
+	var nodes []Node
+	var fltIdx int
+	if kind == 0 {
+		if flip {
+			nodes = []Node{
+				ColRef(1), ColRef(0), Binary(OpAdd, 0, 1),
+				ConstI64(v0), Binary(OpLt, 3, 2),
+			}
+		} else {
+			nodes = []Node{
+				ColRef(0), ColRef(1), Binary(OpAdd, 0, 1),
+				ConstI64(v0), Binary(OpGt, 2, 3),
+			}
+		}
+		fltIdx = 4
+	} else {
+		if flip {
+			nodes = []Node{
+				ConstI64(v0), ColRef(0), Binary(OpMul, 0, 1),
+				ColRef(1), Binary(OpAdd, 3, 2),
+				ConstI64(v1), Binary(OpLt, 5, 4),
+			}
+		} else {
+			nodes = []Node{
+				ColRef(0), ConstI64(v0), Binary(OpMul, 0, 1),
+				ColRef(1), Binary(OpAdd, 2, 3),
+				ConstI64(v1), Binary(OpGt, 4, 5),
+			}
+		}
+		fltIdx = 6
+	}
+	valNode := -1
+	if sink == SinkSumI64 || sink == SinkMinMaxSumCount {
+		nodes = append(nodes, ColRef(1))
+		valNode = len(nodes) - 1
+	}
+	return &Program{Nodes: nodes, NumCols: 2, FilterNode: fltIdx, ValueNode: valNode, GroupCol: -1, Sink: sink}
+}
+
 func makeF64CmpLiteral(op Op, sink SinkKind, thr float64, flip bool) *Program {
 	var nodes []Node
 	if flip {
@@ -401,6 +651,22 @@ func TestStencilBankNonMatching(t *testing.T) {
 		{Nodes: []Node{ColRef(0), ConstI64(1), Binary(OpGt, 0, 1)}, NumCols: 1, FilterNode: 2, ValueNode: -1, Sink: SinkCount, Aggs: []AggSpec{{Op: AggCount, ValueNode: -1}}},
 		{Nodes: []Node{ColRefBitPacked(0, 8), ConstI64(1), Binary(OpGt, 0, 1)}, NumCols: 1, FilterNode: 2, ValueNode: -1, Sink: SinkCount},
 		{Nodes: []Node{ColRef(0), ConstI64(1), Binary(OpGt, 9, 1)}, NumCols: 1, FilterNode: 2, ValueNode: -1, Sink: SinkCount},
+		// Wrong BitsetSlot index (1 instead of 0)
+		{Nodes: []Node{ColRef(0), ConstI64(1), Binary(OpEq, 0, 1), ColRef(1), BitsetSlot(1, 3), Binary(OpAnd, 2, 4)}, NumCols: 2, FilterNode: 5, ValueNode: -1, Sink: SinkCount},
+		// Mixed lit/param in 3-way AND
+		{Nodes: []Node{ColRef(0), ConstI64(1), Binary(OpEq, 0, 1), ColRef(1), ParamI64(1), Binary(OpEq, 3, 4), ColRef(2), ConstI64(2), Binary(OpGt, 6, 7), Binary(OpAnd, 2, 5), Binary(OpAnd, 9, 8)}, NumCols: 3, FilterNode: 10, ValueNode: -1, Sink: SinkCount},
+		// 5-way AND exceeds 4-leaf stencil cap
+		{Nodes: []Node{ColRef(0), ConstI64(1), Binary(OpEq, 0, 1), ColRef(1), ConstI64(2), Binary(OpEq, 3, 4), ColRef(2), ConstI64(3), Binary(OpEq, 6, 7), ColRef(3), ConstI64(4), Binary(OpEq, 9, 10), ColRef(0), ConstI64(5), Binary(OpGt, 12, 13), Binary(OpAnd, 2, 5), Binary(OpAnd, 15, 8), Binary(OpAnd, 16, 11), Binary(OpAnd, 17, 14)}, NumCols: 4, FilterNode: 18, ValueNode: -1, Sink: SinkCount},
+		// Wrong sink on conj3
+		makeI64ConjMultiLiteral(0, SinkSumI64, 1, 2, 3, 0, false),
+		// Arithmetic sub instead of add
+		{Nodes: []Node{ColRef(0), ColRef(1), Binary(OpSub, 0, 1), ConstI64(5), Binary(OpGt, 2, 3)}, NumCols: 2, FilterNode: 4, ValueNode: -1, Sink: SinkCount},
+		// Arithmetic with mismatched ValueNode (col0 * col1)
+		{Nodes: []Node{ColRef(0), ColRef(1), Binary(OpAdd, 0, 1), ConstI64(5), Binary(OpGt, 2, 3), Binary(OpMul, 0, 1)}, NumCols: 2, FilterNode: 4, ValueNode: 5, Sink: SinkMinMaxSumCount},
+		// Mixed lit/param in (col0 * $0 + col1) > $1
+		{Nodes: []Node{ColRef(0), ConstI64(3), Binary(OpMul, 0, 1), ColRef(1), Binary(OpAdd, 2, 3), ParamI64(1), Binary(OpGt, 4, 5)}, NumCols: 2, FilterNode: 6, ValueNode: -1, Sink: SinkCount},
+		// IS NULL on col1 (not col0)
+		{Nodes: []Node{ColRef(1), Unary(OpIsNull, 0)}, NumCols: 2, FilterNode: 1, ValueNode: -1, Sink: SinkCount},
 	}
 
 	var res EvalResult
@@ -439,6 +705,15 @@ func TestStencilBankMatchZeroAlloc(t *testing.T) {
 		makeI64CmpStencil(OpEq, SinkSumI64),
 		makeI64BetweenLiteral(SinkFilterBitmask, -100, 100),
 		makeI64ConjLiteral(0, SinkFilterIndices, 5, 50, false),
+		makeI64ConjMultiLiteral(0, SinkCount, 10, 20, -1, 0, true),
+		makeI64ConjMultiLiteral(1, SinkFilterBitmask, 10, 20, 0, 0, false),
+		makeI64ConjMultiLiteral(3, SinkFilterIndices, 10, 20, 1, 0, true),
+		makeI64NullStencil(0, SinkCount),
+		makeI64NullConjLiteral(3, SinkFilterBitmask, 10, true),
+		makeI64BitsetConjLiteral(0, SinkCount, 10, true),
+		makeI64BitsetConjLiteral(1, SinkFilterIndices, 10, false),
+		makeI64ArithCmpLiteral(0, SinkSumI64, 10, 0, false),
+		makeI64ArithCmpLiteral(1, SinkMinMaxSumCount, 3, 25, true),
 		makeF64CmpLiteral(OpF64Ge, SinkSumF64, 3.14, false),
 	}
 	for i, p := range progs {

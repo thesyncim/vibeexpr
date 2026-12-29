@@ -521,10 +521,10 @@ func TestFastCompilerCollisionSafety(t *testing.T) {
 		t.Fatalf("Compile pGt failed: %v", err)
 	}
 	fpLt, _, _ := fastTemplateHash(&pLt, nil)
-	idxLt := fpLt & (fastCacheSlots - 1)
+	setLt := fpLt & (fastCacheSets - 1)
 
-	// Poison L1 slot with matching fingerprint but WRONG template (pGt).
-	fc.slots[idxLt].Store(&fastCacheSlot{
+	// Poison L1 way 0 with matching fingerprint but WRONG template (pGt).
+	fc.sets[setLt][0].Store(&fastCacheSlot{
 		fp:   fpLt,
 		tmpl: pGt.clone(),
 		cp:   planGt.cp,
@@ -542,8 +542,8 @@ func TestFastCompilerCollisionSafety(t *testing.T) {
 		t.Fatalf("Program.Equal failed to catch fp collision: got count=%d, want 4", res.Count)
 	}
 
-	// Eviction / overwrite across > fastCacheSlots distinct structural templates.
-	for i := range fastCacheSlots + 32 {
+	// Eviction / overwrite across > fastCacheSets*fastCacheWays distinct structural templates.
+	for i := range fastCacheSets + 32 {
 		nodes := []Node{ColRef(0)}
 		prev := int32(0)
 		// Vary DAG shape using harmless zero-add chains so templates are distinct.
@@ -581,6 +581,123 @@ func TestFastCompilerCollisionSafety(t *testing.T) {
 		}
 		if got.Count != want.Count {
 			t.Fatalf("template %d mismatch: got=%d want=%d", i, got.Count, want.Count)
+		}
+	}
+}
+
+func makeDistinctTemplate(id int) Program {
+	nodes := []Node{ColRef(0)}
+	prev := int32(0)
+	// Encode id bits into distinct Add/Sub DAG shapes using ParamI64(0) == 0.
+	for k := range 14 {
+		nodes = append(nodes, ParamI64(0))
+		op := OpAdd
+		if (id>>uint(k))&1 != 0 {
+			op = OpSub
+		}
+		nodes = append(nodes, Binary(op, prev, int32(len(nodes)-1)))
+		prev = int32(len(nodes) - 1)
+	}
+	litIdx := int32(len(nodes))
+	return Program{
+		NumCols: 1,
+		Nodes: append(nodes,
+			ConstI64(5),
+			Binary(OpGt, prev, litIdx),
+		),
+		FilterNode: int(litIdx) + 1,
+		ValueNode:  -1,
+		Sink:       SinkCount,
+	}
+}
+
+func TestFastCompilerSetAssociativeNoThrash(t *testing.T) {
+	// Find 2 distinct templates hashing to the exact same 512-way set.
+	seen := make(map[uint64]Program, fastCacheSets)
+	var pA, pB Program
+	var targetSet uint64
+	found := false
+	for id := range 1 << 14 {
+		p := makeDistinctTemplate(id)
+		fp, _, _ := fastTemplateHash(&p, nil)
+		setIdx := fp & (fastCacheSets - 1)
+		if prev, ok := seen[setIdx]; ok {
+			pA, pB = prev, p
+			targetSet = setIdx
+			found = true
+			break
+		}
+		seen[setIdx] = p
+	}
+	if !found {
+		t.Fatal("failed to find two templates colliding in the same set")
+	}
+
+	col := []int64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10}
+	in := EvalInput{RowCount: len(col)}
+	in.Cols[0] = col
+
+	fc := NewFastCompiler(nil)
+	defer fc.Close()
+
+	// Warm both colliding templates into the same set (way 0 and way 1).
+	if _, err := fc.Compile(&pA); err != nil {
+		t.Fatalf("warm pA: %v", err)
+	}
+	if _, err := fc.Compile(&pB); err != nil {
+		t.Fatalf("warm pB: %v", err)
+	}
+	if fc.sets[targetSet][0].Load() == nil || fc.sets[targetSet][1].Load() == nil {
+		t.Fatalf("expected both ways of set %d occupied", targetSet)
+	}
+
+	before := fc.Stats()
+	const pairs = 100
+	var res EvalResult
+	for range pairs {
+		for _, p := range []*Program{&pA, &pB} {
+			pl, err := fc.Compile(p)
+			if err != nil {
+				t.Fatalf("Compile: %v", err)
+			}
+			res = EvalResult{}
+			if err := pl.Eval(&in, &res); err != nil {
+				t.Fatalf("Eval: %v", err)
+			}
+			if res.Count != 5 { // 6,7,8,9,10 > 5
+				t.Fatalf("Count=%d want 5", res.Count)
+			}
+		}
+	}
+	after := fc.Stats()
+	if after.L1Misses != before.L1Misses {
+		t.Fatalf("expected 0 thrashing misses on 2 colliding templates, got %d", after.L1Misses-before.L1Misses)
+	}
+	if got := after.L1Hits - before.L1Hits; got != pairs*2 {
+		t.Fatalf("expected %d L1 hits, got %d", pairs*2, got)
+	}
+
+	if !raceEnabled {
+		allocs := testing.AllocsPerRun(100, func() {
+			plA, err := fc.Compile(&pA)
+			if err != nil {
+				t.Fatal(err)
+			}
+			res = EvalResult{}
+			if err := plA.Eval(&in, &res); err != nil {
+				t.Fatal(err)
+			}
+			plB, err := fc.Compile(&pB)
+			if err != nil {
+				t.Fatal(err)
+			}
+			res = EvalResult{}
+			if err := plB.Eval(&in, &res); err != nil {
+				t.Fatal(err)
+			}
+		})
+		if allocs != 0 {
+			t.Fatalf("expected 0 allocs/op on alternating colliding templates, got %.2f", allocs)
 		}
 	}
 }

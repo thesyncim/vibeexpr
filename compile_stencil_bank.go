@@ -8,17 +8,26 @@ import (
 )
 
 const (
-	stencilI64CmpOpCount = 6 // Eq, Ne, Lt, Le, Gt, Ge
-	stencilI64SinkCount  = 5 // Count, SumI64, MinMaxSumCount, FilterIndices, FilterBitmask
-	stencilConjKindCount = 2 // (col0 > $0 AND col1 < $1), (col0 == $0 AND col1 >= $1)
-	stencilConjSinkCount = 3 // Count, FilterIndices, FilterBitmask
-	stencilF64CmpOpCount = 5 // F64Gt, F64Ge, F64Lt, F64Le, F64Eq
-	stencilF64SinkCount  = 2 // Count, SumF64
+	stencilI64CmpOpCount   = 6 // Eq, Ne, Lt, Le, Gt, Ge
+	stencilI64SinkCount    = 5 // Count, SumI64, MinMaxSumCount, FilterIndices, FilterBitmask
+	stencilConjKindCount   = 2 // (col0 > $0 AND col1 < $1), (col0 == $0 AND col1 >= $1)
+	stencilConjMultiCount  = 4 // 3-way and 4-way OLTP conjunctions
+	stencilNullKindCount   = 4 // IS NULL / IS NOT NULL single & compound with col0 == $0
+	stencilBitsetKindCount = 2 // col0 == $0 AND BitsetLookup(col1), col0 == $0 AND BitsetSlot(0, col1)
+	stencilArithKindCount  = 2 // (col0 + col1) > $0, (col0 * $0 + col1) > $1
+	stencilConjSinkCount   = 3 // Count, FilterIndices, FilterBitmask
+	stencilArithSinkCount  = 3 // Count, SumI64, MinMaxSumCount
+	stencilF64CmpOpCount   = 5 // F64Gt, F64Ge, F64Lt, F64Le, F64Eq
+	stencilF64SinkCount    = 2 // Count, SumF64
 
 	// TotalStencilBankCount is the exact number of pre-verified stencils in StencilBank.
 	TotalStencilBankCount = stencilI64CmpOpCount*stencilI64SinkCount +
 		stencilI64SinkCount +
 		stencilConjKindCount*stencilConjSinkCount +
+		stencilConjMultiCount*stencilConjSinkCount +
+		stencilNullKindCount*stencilConjSinkCount +
+		stencilBitsetKindCount*stencilConjSinkCount +
+		stencilArithKindCount*stencilArithSinkCount +
 		stencilF64CmpOpCount*stencilF64SinkCount
 )
 
@@ -29,6 +38,9 @@ var (
 	}
 	stencilConjSinks = [stencilConjSinkCount]SinkKind{
 		SinkCount, SinkFilterIndices, SinkFilterBitmask,
+	}
+	stencilArithSinks = [stencilArithSinkCount]SinkKind{
+		SinkCount, SinkSumI64, SinkMinMaxSumCount,
 	}
 	stencilF64CmpOps = [stencilF64CmpOpCount]Op{OpF64Gt, OpF64Ge, OpF64Lt, OpF64Le, OpF64Eq}
 	stencilF64Sinks  = [stencilF64SinkCount]SinkKind{SinkCount, SinkSumF64}
@@ -98,10 +110,14 @@ type StencilBank struct {
 	ownsCache bool
 	closed    atomic.Bool
 
-	i64Cmp     [stencilI64CmpOpCount][stencilI64SinkCount]*CompiledProgram
-	i64Between [stencilI64SinkCount]*CompiledProgram
-	i64Conj    [stencilConjKindCount][stencilConjSinkCount]*CompiledProgram
-	f64Cmp     [stencilF64CmpOpCount][stencilF64SinkCount]*CompiledProgram
+	i64Cmp        [stencilI64CmpOpCount][stencilI64SinkCount]*CompiledProgram
+	i64Between    [stencilI64SinkCount]*CompiledProgram
+	i64Conj       [stencilConjKindCount][stencilConjSinkCount]*CompiledProgram
+	i64ConjMulti  [stencilConjMultiCount][stencilConjSinkCount]*CompiledProgram
+	i64Null       [stencilNullKindCount][stencilConjSinkCount]*CompiledProgram
+	i64BitsetConj [stencilBitsetKindCount][stencilConjSinkCount]*CompiledProgram
+	i64ArithCmp   [stencilArithKindCount][stencilArithSinkCount]*CompiledProgram
+	f64Cmp        [stencilF64CmpOpCount][stencilF64SinkCount]*CompiledProgram
 
 	all         [TotalStencilBankCount]*CompiledProgram
 	count       int
@@ -162,6 +178,30 @@ func NewStencilBank(cache *CodeCache) (*StencilBank, error) {
 			idx++
 		}
 	}
+	for ki := range stencilConjMultiCount {
+		for si := range stencilConjSinkCount {
+			b.i64ConjMulti[ki][si] = handles[idx]
+			idx++
+		}
+	}
+	for ki := range stencilNullKindCount {
+		for si := range stencilConjSinkCount {
+			b.i64Null[ki][si] = handles[idx]
+			idx++
+		}
+	}
+	for ki := range stencilBitsetKindCount {
+		for si := range stencilConjSinkCount {
+			b.i64BitsetConj[ki][si] = handles[idx]
+			idx++
+		}
+	}
+	for ki := range stencilArithKindCount {
+		for si := range stencilArithSinkCount {
+			b.i64ArithCmp[ki][si] = handles[idx]
+			idx++
+		}
+	}
 	for oi := range stencilF64CmpOpCount {
 		for si := range stencilF64SinkCount {
 			b.f64Cmp[oi][si] = handles[idx]
@@ -190,6 +230,26 @@ func buildStencilPrograms() []*Program {
 	for ki := range stencilConjKindCount {
 		for _, sink := range stencilConjSinks {
 			progs = append(progs, makeI64ConjStencil(ki, sink))
+		}
+	}
+	for ki := range stencilConjMultiCount {
+		for _, sink := range stencilConjSinks {
+			progs = append(progs, makeI64ConjMultiStencil(ki, sink))
+		}
+	}
+	for ki := range stencilNullKindCount {
+		for _, sink := range stencilConjSinks {
+			progs = append(progs, makeI64NullStencil(ki, sink))
+		}
+	}
+	for ki := range stencilBitsetKindCount {
+		for _, sink := range stencilConjSinks {
+			progs = append(progs, makeI64BitsetConjStencil(ki, sink))
+		}
+	}
+	for ki := range stencilArithKindCount {
+		for _, sink := range stencilArithSinks {
+			progs = append(progs, makeI64ArithCmpStencil(ki, sink))
 		}
 	}
 	for _, op := range stencilF64CmpOps {
@@ -257,6 +317,143 @@ func makeI64ConjStencil(kind int, sink SinkKind) *Program {
 		NumCols:    2,
 		FilterNode: 6,
 		ValueNode:  -1,
+		GroupCol:   -1,
+		Sink:       sink,
+	}
+}
+
+func makeI64ConjMultiStencil(kind int, sink SinkKind) *Program {
+	var nodes []Node
+	numCols := 3
+	switch kind {
+	case 0: // col0 == $0 AND col1 == $1 AND col2 > $2
+		nodes = []Node{
+			ColRef(0), ParamI64(0), Binary(OpEq, 0, 1),
+			ColRef(1), ParamI64(1), Binary(OpEq, 3, 4),
+			ColRef(2), ParamI64(2), Binary(OpGt, 6, 7),
+			Binary(OpAnd, 2, 5),
+			Binary(OpAnd, 9, 8),
+		}
+	case 1: // col0 == $0 AND col1 == $1 AND col2 IS NULL
+		nodes = []Node{
+			ColRef(0), ParamI64(0), Binary(OpEq, 0, 1),
+			ColRef(1), ParamI64(1), Binary(OpEq, 3, 4),
+			ColRef(2), Unary(OpIsNull, 6),
+			Binary(OpAnd, 2, 5),
+			Binary(OpAnd, 8, 7),
+		}
+	case 2: // col0 == $0 AND col1 > $1 AND col2 < $2
+		nodes = []Node{
+			ColRef(0), ParamI64(0), Binary(OpEq, 0, 1),
+			ColRef(1), ParamI64(1), Binary(OpGt, 3, 4),
+			ColRef(2), ParamI64(2), Binary(OpLt, 6, 7),
+			Binary(OpAnd, 2, 5),
+			Binary(OpAnd, 9, 8),
+		}
+	default: // col0 == $0 AND col1 == $1 AND col2 == $2 AND col3 > $3
+		numCols = 4
+		nodes = []Node{
+			ColRef(0), ParamI64(0), Binary(OpEq, 0, 1),
+			ColRef(1), ParamI64(1), Binary(OpEq, 3, 4),
+			ColRef(2), ParamI64(2), Binary(OpEq, 6, 7),
+			ColRef(3), ParamI64(3), Binary(OpGt, 9, 10),
+			Binary(OpAnd, 2, 5),
+			Binary(OpAnd, 12, 8),
+			Binary(OpAnd, 13, 11),
+		}
+	}
+	return &Program{
+		Nodes:      nodes,
+		NumCols:    numCols,
+		FilterNode: len(nodes) - 1,
+		ValueNode:  -1,
+		GroupCol:   -1,
+		Sink:       sink,
+	}
+}
+
+func makeI64NullStencil(kind int, sink SinkKind) *Program {
+	var nodes []Node
+	numCols := 1
+	switch kind {
+	case 0: // col0 IS NULL
+		nodes = []Node{ColRef(0), Unary(OpIsNull, 0)}
+	case 1: // col0 IS NOT NULL
+		nodes = []Node{ColRef(0), Unary(OpIsNotNull, 0)}
+	case 2: // col0 == $0 AND col1 IS NULL
+		numCols = 2
+		nodes = []Node{
+			ColRef(0), ParamI64(0), Binary(OpEq, 0, 1),
+			ColRef(1), Unary(OpIsNull, 3),
+			Binary(OpAnd, 2, 4),
+		}
+	default: // col0 == $0 AND col1 IS NOT NULL
+		numCols = 2
+		nodes = []Node{
+			ColRef(0), ParamI64(0), Binary(OpEq, 0, 1),
+			ColRef(1), Unary(OpIsNotNull, 3),
+			Binary(OpAnd, 2, 4),
+		}
+	}
+	return &Program{
+		Nodes:      nodes,
+		NumCols:    numCols,
+		FilterNode: len(nodes) - 1,
+		ValueNode:  -1,
+		GroupCol:   -1,
+		Sink:       sink,
+	}
+}
+
+func makeI64BitsetConjStencil(kind int, sink SinkKind) *Program {
+	var probe Node
+	if kind == 0 {
+		probe = BitsetLookup(3)
+	} else {
+		probe = BitsetSlot(0, 3)
+	}
+	nodes := []Node{
+		ColRef(0), ParamI64(0), Binary(OpEq, 0, 1),
+		ColRef(1), probe,
+		Binary(OpAnd, 2, 4),
+	}
+	return &Program{
+		Nodes:      nodes,
+		NumCols:    2,
+		FilterNode: 5,
+		ValueNode:  -1,
+		GroupCol:   -1,
+		Sink:       sink,
+	}
+}
+
+func makeI64ArithCmpStencil(kind int, sink SinkKind) *Program {
+	var nodes []Node
+	var fltIdx int
+	if kind == 0 { // (col0 + col1) > $0
+		nodes = []Node{
+			ColRef(0), ColRef(1), Binary(OpAdd, 0, 1),
+			ParamI64(0), Binary(OpGt, 2, 3),
+		}
+		fltIdx = 4
+	} else { // (col0 * $0 + col1) > $1
+		nodes = []Node{
+			ColRef(0), ParamI64(0), Binary(OpMul, 0, 1),
+			ColRef(1), Binary(OpAdd, 2, 3),
+			ParamI64(1), Binary(OpGt, 4, 5),
+		}
+		fltIdx = 6
+	}
+	valNode := -1
+	if sink == SinkSumI64 || sink == SinkMinMaxSumCount {
+		nodes = append(nodes, ColRef(1))
+		valNode = len(nodes) - 1
+	}
+	return &Program{
+		Nodes:      nodes,
+		NumCols:    2,
+		FilterNode: fltIdx,
+		ValueNode:  valNode,
 		GroupCol:   -1,
 		Sink:       sink,
 	}
@@ -377,20 +574,36 @@ func (b *StencilBank) matchInternal(p *Program) (cp *CompiledProgram, paramsI64 
 	switch flt.Op {
 	case OpEq, OpNe, OpLt, OpLe, OpGt, OpGe:
 		si, needVal := matchI64Sink(p.Sink)
-		if si < 0 || !matchValueNode(p, needVal, OpColRef, 1) {
+		if si >= 0 && matchValueNode(p, needVal, OpColRef, 1) && (!needVal || p.NumCols >= 2) {
+			if oi, val, lit, matched := matchI64CmpCol0(nodes, p.FilterNode, flt); matched {
+				if lit {
+					paramsI64[0] = val
+				}
+				return b.i64Cmp[oi][si], paramsI64, paramsF64, lit, true
+			}
+		}
+		asi, aNeedVal := matchArithSink(p.Sink)
+		if asi >= 0 && p.NumCols >= 2 && matchValueNode(p, aNeedVal, OpColRef, 1) {
+			if kind, v0, v1, lit, matched := matchI64ArithCmp(nodes, p.FilterNode, flt); matched {
+				if lit {
+					paramsI64[0] = v0
+					paramsI64[1] = v1
+				}
+				return b.i64ArithCmp[kind][asi], paramsI64, paramsF64, lit, true
+			}
+		}
+		return nil, paramsI64, paramsF64, false, false
+
+	case OpIsNull, OpIsNotNull:
+		si := matchConjSink(p.Sink)
+		if si < 0 || p.ValueNode != -1 || !isColRef(nodes, int(flt.A), p.FilterNode, OpColRef, 0) {
 			return nil, paramsI64, paramsF64, false, false
 		}
-		if needVal && p.NumCols < 2 {
-			return nil, paramsI64, paramsF64, false, false
+		kind := 0
+		if flt.Op == OpIsNotNull {
+			kind = 1
 		}
-		oi, val, lit, matched := matchI64CmpCol0(nodes, p.FilterNode, flt)
-		if !matched {
-			return nil, paramsI64, paramsF64, false, false
-		}
-		if lit {
-			paramsI64[0] = val
-		}
-		return b.i64Cmp[oi][si], paramsI64, paramsF64, lit, true
+		return b.i64Null[kind][si], paramsI64, paramsF64, false, true
 
 	case OpBetween:
 		si, needVal := matchI64Sink(p.Sink)
@@ -411,19 +624,7 @@ func (b *StencilBank) matchInternal(p *Program) (cp *CompiledProgram, paramsI64 
 		return b.i64Between[si], paramsI64, paramsF64, lit, true
 
 	case OpAnd:
-		si := matchConjSink(p.Sink)
-		if si < 0 || p.ValueNode != -1 || p.NumCols < 2 {
-			return nil, paramsI64, paramsF64, false, false
-		}
-		kind, v0, v1, lit, matched := matchI64Conj(nodes, p.FilterNode, flt)
-		if !matched {
-			return nil, paramsI64, paramsF64, false, false
-		}
-		if lit {
-			paramsI64[0] = v0
-			paramsI64[1] = v1
-		}
-		return b.i64Conj[kind][si], paramsI64, paramsF64, lit, true
+		return b.matchAndFilter(p, nodes, siOrNeg(p), paramsI64, paramsF64)
 
 	case OpF64Gt, OpF64Ge, OpF64Lt, OpF64Le, OpF64Eq:
 		si, needVal := matchF64Sink(p.Sink)
@@ -475,6 +676,123 @@ func matchConjSink(sink SinkKind) int {
 	default:
 		return -1
 	}
+}
+
+func matchArithSink(sink SinkKind) (idx int, needVal bool) {
+	switch sink {
+	case SinkCount:
+		return 0, false
+	case SinkSumI64:
+		return 1, true
+	case SinkMinMaxSumCount:
+		return 2, true
+	default:
+		return -1, false
+	}
+}
+
+func siOrNeg(p *Program) int {
+	if p.ValueNode != -1 || p.NumCols < 2 {
+		return -1
+	}
+	return matchConjSink(p.Sink)
+}
+
+func (b *StencilBank) matchAndFilter(p *Program, nodes []Node, si int, paramsI64 [MaxParams]int64, paramsF64 [MaxParams]float64) (cp *CompiledProgram, outI64 [MaxParams]int64, outF64 [MaxParams]float64, isLit, ok bool) {
+	if si < 0 {
+		return nil, outI64, outF64, false, false
+	}
+	var leaves [4]int
+	nLeaves := flattenAndLeaves(nodes, p.FilterNode, &leaves)
+	switch nLeaves {
+	case 2:
+		l0, l1 := leaves[0], leaves[1]
+		if kind, v0, v1, lit, matched := matchI64ConjPair(nodes, l0, l1); matched {
+			if lit {
+				paramsI64[0] = v0
+				paramsI64[1] = v1
+			}
+			return b.i64Conj[kind][si], paramsI64, paramsF64, lit, true
+		}
+		if kind, v0, v1, lit, matched := matchI64ConjPair(nodes, l1, l0); matched {
+			if lit {
+				paramsI64[0] = v0
+				paramsI64[1] = v1
+			}
+			return b.i64Conj[kind][si], paramsI64, paramsF64, lit, true
+		}
+		if kind, v0, lit, matched := matchI64NullConj(nodes, l0, l1); matched {
+			if lit {
+				paramsI64[0] = v0
+			}
+			return b.i64Null[2+kind][si], paramsI64, paramsF64, lit, true
+		}
+		if kind, v0, lit, matched := matchI64BitsetConj(nodes, l0, l1); matched {
+			if lit {
+				paramsI64[0] = v0
+			}
+			return b.i64BitsetConj[kind][si], paramsI64, paramsF64, lit, true
+		}
+	case 3:
+		if p.NumCols < 3 {
+			return nil, outI64, outF64, false, false
+		}
+		if kind, vals, lit, matched := matchI64Conj3(nodes, leaves[:3]); matched {
+			if lit {
+				paramsI64[0] = vals[0]
+				paramsI64[1] = vals[1]
+				paramsI64[2] = vals[2]
+			}
+			return b.i64ConjMulti[kind][si], paramsI64, paramsF64, lit, true
+		}
+	case 4:
+		if p.NumCols < 4 {
+			return nil, outI64, outF64, false, false
+		}
+		if vals, lit, matched := matchI64Conj4(nodes, leaves[:4]); matched {
+			if lit {
+				paramsI64[0] = vals[0]
+				paramsI64[1] = vals[1]
+				paramsI64[2] = vals[2]
+				paramsI64[3] = vals[3]
+			}
+			return b.i64ConjMulti[3][si], paramsI64, paramsF64, lit, true
+		}
+	}
+	return nil, outI64, outF64, false, false
+}
+
+// flattenAndLeaves iteratively flattens an OpAnd tree of at most 4 leaves
+// without recursion or heap allocation. Returns 0 if malformed or > 4 leaves.
+func flattenAndLeaves(nodes []Node, root int, out *[4]int) int {
+	type frame struct{ idx, limit int }
+	var stack [4]frame
+	sp := 1
+	stack[0] = frame{idx: root, limit: len(nodes)}
+	count := 0
+	for sp > 0 {
+		sp--
+		f := stack[sp]
+		if f.idx < 0 || f.idx >= f.limit {
+			return 0
+		}
+		n := &nodes[f.idx]
+		if n.Op == OpAnd {
+			if count+sp+2 > 4 {
+				return 0
+			}
+			stack[sp] = frame{idx: int(n.B), limit: f.idx}
+			stack[sp+1] = frame{idx: int(n.A), limit: f.idx}
+			sp += 2
+			continue
+		}
+		if count >= 4 {
+			return 0
+		}
+		out[count] = f.idx
+		count++
+	}
+	return count
 }
 
 func matchF64Sink(sink SinkKind) (idx int, needVal bool) {
@@ -676,6 +994,210 @@ func matchI64ConjPair(nodes []Node, leftIdx, rightIdx int) (kind int, v0, v1 int
 	default:
 		return -1, 0, 0, false, false
 	}
+}
+
+func matchI64NullConj(nodes []Node, l0, l1 int) (kind int, v0 int64, isLit, ok bool) {
+	if kind, v0, isLit, ok = matchI64NullConjPair(nodes, l0, l1); ok {
+		return kind, v0, isLit, true
+	}
+	return matchI64NullConjPair(nodes, l1, l0)
+}
+
+func matchI64NullConjPair(nodes []Node, cmpIdx, nullIdx int) (kind int, v0 int64, isLit, ok bool) {
+	op0, val0, lit0, ok0 := matchI64CmpCol(nodes, cmpIdx, &nodes[cmpIdx], 0, 0)
+	if !ok0 || op0 != OpEq {
+		return -1, 0, false, false
+	}
+	nn := &nodes[nullIdx]
+	switch nn.Op {
+	case OpIsNull:
+		if isColRef(nodes, int(nn.A), nullIdx, OpColRef, 1) {
+			return 0, val0, lit0, true
+		}
+	case OpIsNotNull:
+		if isColRef(nodes, int(nn.A), nullIdx, OpColRef, 1) {
+			return 1, val0, lit0, true
+		}
+	}
+	return -1, 0, false, false
+}
+
+func matchI64BitsetConj(nodes []Node, l0, l1 int) (kind int, v0 int64, isLit, ok bool) {
+	if kind, v0, isLit, ok = matchI64BitsetConjPair(nodes, l0, l1); ok {
+		return kind, v0, isLit, true
+	}
+	return matchI64BitsetConjPair(nodes, l1, l0)
+}
+
+func matchI64BitsetConjPair(nodes []Node, cmpIdx, bsIdx int) (kind int, v0 int64, isLit, ok bool) {
+	op0, val0, lit0, ok0 := matchI64CmpCol(nodes, cmpIdx, &nodes[cmpIdx], 0, 0)
+	if !ok0 || op0 != OpEq {
+		return -1, 0, false, false
+	}
+	bs := &nodes[bsIdx]
+	switch bs.Op {
+	case OpBitsetLookup:
+		if isColRef(nodes, int(bs.A), bsIdx, OpColRef, 1) {
+			return 0, val0, lit0, true
+		}
+	case OpBitsetSlot:
+		if bs.Imm == 0 && isColRef(nodes, int(bs.A), bsIdx, OpColRef, 1) {
+			return 1, val0, lit0, true
+		}
+	}
+	return -1, 0, false, false
+}
+
+func matchI64Conj3(nodes []Node, leaves []int) (kind int, vals [3]int64, isLit, ok bool) {
+	// Kind 0: col0 == $0 AND col1 == $1 AND col2 > $2
+	// Kind 1: col0 == $0 AND col1 == $1 AND col2 IS NULL
+	// Kind 2: col0 == $0 AND col1 > $1 AND col2 < $2
+	var seen uint8
+	var ops [3]Op
+	var lits [3]bool
+	var isNull2 bool
+	for _, li := range leaves {
+		n := &nodes[li]
+		if n.Op == OpIsNull {
+			if seen&4 != 0 || !isColRef(nodes, int(n.A), li, OpColRef, 2) {
+				return -1, vals, false, false
+			}
+			seen |= 4
+			isNull2 = true
+			continue
+		}
+		matched := false
+		for col := range 3 {
+			bit := uint8(1) << uint(col)
+			if seen&bit != 0 {
+				continue
+			}
+			op, v, lit, okC := matchI64CmpCol(nodes, li, n, uint8(col), int64(col))
+			if okC {
+				seen |= bit
+				ops[col] = op
+				vals[col] = v
+				lits[col] = lit
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return -1, vals, false, false
+		}
+	}
+	if seen != 0b111 || ops[0] != OpEq {
+		return -1, vals, false, false
+	}
+	if isNull2 {
+		if ops[1] == OpEq && lits[0] == lits[1] {
+			return 1, vals, lits[0], true
+		}
+		return -1, vals, false, false
+	}
+	if lits[0] != lits[1] || lits[1] != lits[2] {
+		return -1, vals, false, false
+	}
+	switch {
+	case ops[1] == OpEq && ops[2] == OpGt:
+		return 0, vals, lits[0], true
+	case ops[1] == OpGt && ops[2] == OpLt:
+		return 2, vals, lits[0], true
+	default:
+		return -1, vals, false, false
+	}
+}
+
+func matchI64Conj4(nodes []Node, leaves []int) (vals [4]int64, isLit, ok bool) {
+	// col0 == $0 AND col1 == $1 AND col2 == $2 AND col3 > $3
+	var seen uint8
+	var ops [4]Op
+	var lits [4]bool
+	for _, li := range leaves {
+		n := &nodes[li]
+		matched := false
+		for col := range 4 {
+			bit := uint8(1) << uint(col)
+			if seen&bit != 0 {
+				continue
+			}
+			op, v, lit, okC := matchI64CmpCol(nodes, li, n, uint8(col), int64(col))
+			if okC {
+				seen |= bit
+				ops[col] = op
+				vals[col] = v
+				lits[col] = lit
+				matched = true
+				break
+			}
+		}
+		if !matched {
+			return vals, false, false
+		}
+	}
+	if seen != 0b1111 || ops[0] != OpEq || ops[1] != OpEq || ops[2] != OpEq || ops[3] != OpGt {
+		return vals, false, false
+	}
+	if lits[0] != lits[1] || lits[1] != lits[2] || lits[2] != lits[3] {
+		return vals, false, false
+	}
+	return vals, lits[0], true
+}
+
+func matchI64ArithCmp(nodes []Node, cmpIdx int, cmp *Node) (kind int, v0, v1 int64, isLit, ok bool) {
+	a, b := int(cmp.A), int(cmp.B)
+	if kind, v0, v1, isLit, ok = matchI64ArithCmpDir(nodes, cmpIdx, cmp.Op, a, b); ok {
+		return kind, v0, v1, isLit, true
+	}
+	return matchI64ArithCmpDir(nodes, cmpIdx, flipCmpOp(cmp.Op), b, a)
+}
+
+func matchI64ArithCmpDir(nodes []Node, cmpIdx int, op Op, exprIdx, rhsIdx int) (kind int, v0, v1 int64, isLit, ok bool) {
+	if op != OpGt || exprIdx < 0 || exprIdx >= cmpIdx {
+		return -1, 0, 0, false, false
+	}
+	expr := &nodes[exprIdx]
+	if expr.Op != OpAdd {
+		return -1, 0, 0, false, false
+	}
+	ea, eb := int(expr.A), int(expr.B)
+	// Kind 0: (col0 + col1) > $0
+	if (isColRef(nodes, ea, exprIdx, OpColRef, 0) && isColRef(nodes, eb, exprIdx, OpColRef, 1)) ||
+		(isColRef(nodes, eb, exprIdx, OpColRef, 0) && isColRef(nodes, ea, exprIdx, OpColRef, 1)) {
+		rhsVal, rhsLit, okR := matchI64Atom(nodes, rhsIdx, cmpIdx, 0)
+		if !okR {
+			return -1, 0, 0, false, false
+		}
+		return 0, rhsVal, 0, rhsLit, true
+	}
+	// Kind 1: (col0 * $0 + col1) > $1
+	var mulIdx int
+	if isColRef(nodes, eb, exprIdx, OpColRef, 1) && ea >= 0 && ea < exprIdx {
+		mulIdx = ea
+	} else if isColRef(nodes, ea, exprIdx, OpColRef, 1) && eb >= 0 && eb < exprIdx {
+		mulIdx = eb
+	} else {
+		return -1, 0, 0, false, false
+	}
+	mul := &nodes[mulIdx]
+	if mul.Op != OpMul {
+		return -1, 0, 0, false, false
+	}
+	var mulVal int64
+	var mulLit, okM bool
+	if isColRef(nodes, int(mul.A), mulIdx, OpColRef, 0) {
+		mulVal, mulLit, okM = matchI64Atom(nodes, int(mul.B), mulIdx, 0)
+	} else if isColRef(nodes, int(mul.B), mulIdx, OpColRef, 0) {
+		mulVal, mulLit, okM = matchI64Atom(nodes, int(mul.A), mulIdx, 0)
+	}
+	if !okM {
+		return -1, 0, 0, false, false
+	}
+	rhsVal, rhsLit, okR := matchI64Atom(nodes, rhsIdx, cmpIdx, 1)
+	if !okR || mulLit != rhsLit {
+		return -1, 0, 0, false, false
+	}
+	return 1, mulVal, rhsVal, rhsLit, true
 }
 
 func matchF64CmpCol0(nodes []Node, cmpIdx int, cmp *Node) (opIdx int, val float64, isLit, ok bool) {

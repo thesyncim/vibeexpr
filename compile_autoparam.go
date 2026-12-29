@@ -7,7 +7,10 @@ import (
 	"sync/atomic"
 )
 
-const fastCacheSlots = 128
+const (
+	fastCacheSets = 512
+	fastCacheWays = 2
+)
 
 // BoundParams holds literal values lifted into runtime parameter slots.
 type BoundParams struct {
@@ -31,12 +34,13 @@ type fastCacheSlot struct {
 }
 
 // FastCompiler wraps a CodeCache with automatic structural literal lifting and
-// a lock-free direct-mapped 128-slot L1 hit cache verified by exact structural
-// template equality (Program.Equal semantics).
+// a lock-free 512-set x 2-way (1,024-slot) set-associative L1 hit cache
+// verified by exact structural template equality (Program.Equal semantics).
 type FastCompiler struct {
 	cache       *CodeCache
 	ownsCache   bool
-	slots       [fastCacheSlots]atomic.Pointer[fastCacheSlot]
+	sets        [fastCacheSets][fastCacheWays]atomic.Pointer[fastCacheSlot]
+	replaceWay  [fastCacheSets]uint8 // guarded by missMu; alternating victim way
 	hits        atomic.Uint64
 	misses      atomic.Uint64
 	liftedCount atomic.Uint64
@@ -263,6 +267,17 @@ func (fc *FastCompiler) Eval(p *Program, in *EvalInput, res *EvalResult) error {
 	return err
 }
 
+func (fc *FastCompiler) lookupL1(setIdx, fp uint64, p *Program, usedMask uint16) *fastCacheSlot {
+	set := &fc.sets[setIdx]
+	if sl := set[0].Load(); sl != nil && sl.fp == fp && templateEqual(p, &sl.tmpl, usedMask) {
+		return sl
+	}
+	if sl := set[1].Load(); sl != nil && sl.fp == fp && templateEqual(p, &sl.tmpl, usedMask) {
+		return sl
+	}
+	return nil
+}
+
 func (fc *FastCompiler) evalTracked(p *Program, in *EvalInput, res *EvalResult) (hit bool, err error) {
 	if fc == nil || fc.closed.Load() {
 		return false, ErrCacheClosed
@@ -272,8 +287,8 @@ func (fc *FastCompiler) evalTracked(p *Program, in *EvalInput, res *EvalResult) 
 	}
 	var plan FastCompiledPlan
 	fp, usedMask, lifted := fastTemplateHash(p, &plan.bound)
-	idx := fp & (fastCacheSlots - 1)
-	if sl := fc.slots[idx].Load(); sl != nil && sl.fp == fp && templateEqual(p, &sl.tmpl, usedMask) {
+	setIdx := fp & (fastCacheSets - 1)
+	if sl := fc.lookupL1(setIdx, fp, p, usedMask); sl != nil {
 		fc.hits.Add(1)
 		if lifted {
 			fc.liftedCount.Add(1)
@@ -282,14 +297,14 @@ func (fc *FastCompiler) evalTracked(p *Program, in *EvalInput, res *EvalResult) 
 		plan.lifted = lifted
 		return true, plan.Eval(in, res)
 	}
-	if err = fc.compileMissInto(p, fp, idx, &plan); err != nil {
+	if err = fc.compileMissInto(p, fp, setIdx, &plan); err != nil {
 		return false, err
 	}
 	return false, plan.Eval(in, res)
 }
 
 // Compile lifts standalone literals in p into runtime parameters and probes the
-// lock-free direct-mapped L1 cache. On a cache hit, no mutex, mmap, mprotect,
+// lock-free 512-set x 2-way L1 cache. On a cache hit, no mutex, mmap, mprotect,
 // or oracle self-check executes. On a miss, the template is compiled through
 // the underlying CodeCache (preserving VerifyIR, static verification, W^X, and
 // oracle self-check) and published atomically.
@@ -309,8 +324,8 @@ func (fc *FastCompiler) compileInto(p *Program, dst *FastCompiledPlan) error {
 		return ErrInvalidIR
 	}
 	fp, usedMask, lifted := fastTemplateHash(p, &dst.bound)
-	idx := fp & (fastCacheSlots - 1)
-	if sl := fc.slots[idx].Load(); sl != nil && sl.fp == fp && templateEqual(p, &sl.tmpl, usedMask) {
+	setIdx := fp & (fastCacheSets - 1)
+	if sl := fc.lookupL1(setIdx, fp, p, usedMask); sl != nil {
 		fc.hits.Add(1)
 		if lifted {
 			fc.liftedCount.Add(1)
@@ -319,10 +334,10 @@ func (fc *FastCompiler) compileInto(p *Program, dst *FastCompiledPlan) error {
 		dst.lifted = lifted
 		return nil
 	}
-	return fc.compileMissInto(p, fp, idx, dst)
+	return fc.compileMissInto(p, fp, setIdx, dst)
 }
 
-func (fc *FastCompiler) compileMissInto(p *Program, fp, idx uint64, dst *FastCompiledPlan) error {
+func (fc *FastCompiler) compileMissInto(p *Program, fp, setIdx uint64, dst *FastCompiledPlan) error {
 	var nodes [MaxOps]Node
 	tmpl, bound, lifted := LiftLiteralsToParams(p, nodes[:0])
 
@@ -331,15 +346,18 @@ func (fc *FastCompiler) compileMissInto(p *Program, fp, idx uint64, dst *FastCom
 	if fc.closed.Load() {
 		return ErrCacheClosed
 	}
-	if sl := fc.slots[idx].Load(); sl != nil && sl.fp == fp && sl.tmpl.Equal(&tmpl) {
-		fc.hits.Add(1)
-		if lifted {
-			fc.liftedCount.Add(1)
+	set := &fc.sets[setIdx]
+	for w := range fastCacheWays {
+		if sl := set[w].Load(); sl != nil && sl.fp == fp && sl.tmpl.Equal(&tmpl) {
+			fc.hits.Add(1)
+			if lifted {
+				fc.liftedCount.Add(1)
+			}
+			dst.cp = sl.cp
+			dst.bound = bound
+			dst.lifted = lifted
+			return nil
 		}
-		dst.cp = sl.cp
-		dst.bound = bound
-		dst.lifted = lifted
-		return nil
 	}
 	fc.misses.Add(1)
 	cp, err := fc.cache.Compile(&tmpl)
@@ -351,7 +369,22 @@ func (fc *FastCompiler) compileMissInto(p *Program, fp, idx uint64, dst *FastCom
 		tmpl: tmpl.clone(),
 		cp:   cp,
 	}
-	fc.slots[idx].Store(sl)
+	// Fill an empty way first; when full, replace the alternating victim way.
+	// Any evicted CompiledProgram handle is reclaimed safely by its
+	// runtime.AddCleanup hook once all lock-free readers and returned
+	// FastCompiledPlan handles release their references to it.
+	victim := -1
+	for w := range fastCacheWays {
+		if set[w].Load() == nil {
+			victim = w
+			break
+		}
+	}
+	if victim < 0 {
+		victim = int(fc.replaceWay[setIdx] & 1)
+		fc.replaceWay[setIdx] ^= 1
+	}
+	set[victim].Store(sl)
 	if lifted {
 		fc.liftedCount.Add(1)
 	}
@@ -385,9 +418,11 @@ func (fc *FastCompiler) Close() error {
 	if fc.closed.Swap(true) {
 		return nil
 	}
-	for i := range fc.slots {
-		if sl := fc.slots[i].Swap(nil); sl != nil && sl.cp != nil {
-			sl.cp.Release()
+	for si := range fc.sets {
+		for w := range fastCacheWays {
+			if sl := fc.sets[si][w].Swap(nil); sl != nil && sl.cp != nil {
+				sl.cp.Release()
+			}
 		}
 	}
 	if fc.ownsCache && fc.cache != nil {
