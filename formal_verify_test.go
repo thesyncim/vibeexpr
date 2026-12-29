@@ -3,9 +3,9 @@ package exprjit
 import (
 	"go/parser"
 	"go/token"
+	"io/fs"
 	"math"
 	"math/rand/v2"
-	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -399,33 +399,56 @@ func TestAdversarialMachineCodeAttackMatrix(t *testing.T) {
 	t.Logf("all %d adversarial machine-code attack payloads rejected pre-mprotect", total)
 }
 
-// TestUnsafeStrictlyIsolated enforces via Go AST parsing that ONLY exec_unix.go
-// and exec_windows.go may import "unsafe" inside package exprjit.
+// TestUnsafeStrictlyIsolated enforces via Go AST parsing across the entire
+// module (excluding .git and proofs) that:
+//  1. ONLY root exec_unix.go and exec_windows.go may import "unsafe".
+//  2. ZERO files use cgo ("C" import).
+//  3. At least 100 .go files are scanned so the walk cannot silently skip files.
 func TestUnsafeStrictlyIsolated(t *testing.T) {
-	entries, err := os.ReadDir(".")
-	if err != nil {
-		t.Fatal(err)
-	}
 	fset := token.NewFileSet()
 	allowed := map[string]bool{
 		"exec_unix.go":    true,
 		"exec_windows.go": true,
 	}
-	for _, ent := range entries {
-		name := ent.Name()
-		if ent.IsDir() || !strings.HasSuffix(name, ".go") {
-			continue
-		}
-		f, err := parser.ParseFile(fset, filepath.Clean(name), nil, parser.ImportsOnly)
+	scannedFiles := 0
+	err := filepath.WalkDir(".", func(path string, d fs.DirEntry, err error) error {
 		if err != nil {
-			t.Fatalf("parse %s: %v", name, err)
+			return err
+		}
+		if d.IsDir() {
+			name := d.Name()
+			if name == ".git" || name == "proofs" {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(d.Name(), ".go") {
+			return nil
+		}
+		scannedFiles++
+		norm := filepath.ToSlash(filepath.Clean(path))
+		f, err := parser.ParseFile(fset, path, nil, parser.ImportsOnly)
+		if err != nil {
+			t.Fatalf("parse %s: %v", norm, err)
 		}
 		for _, imp := range f.Imports {
-			if imp.Path.Value == `"unsafe"` && !allowed[name] {
-				t.Errorf("forbidden import \"unsafe\" in %s (strictly confined to exec_unix.go and exec_windows.go)", name)
+			impPath := strings.Trim(imp.Path.Value, "\"`")
+			if impPath == "unsafe" && !allowed[norm] {
+				t.Errorf("forbidden import \"unsafe\" in %s (strictly confined to exec_unix.go and exec_windows.go)", norm)
+			}
+			if impPath == "C" {
+				t.Errorf("forbidden cgo import \"C\" in %s", norm)
 			}
 		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
 	}
+	if scannedFiles < 100 {
+		t.Fatalf("expected >= 100 scanned .go files, got %d", scannedFiles)
+	}
+	t.Logf("AST import isolation scan checked %d .go files", scannedFiles)
 }
 
 // TestSelfCheckCatchesCorruption confirms VerifyAgainstOracle fails
