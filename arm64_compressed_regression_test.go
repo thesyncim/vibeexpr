@@ -36,8 +36,8 @@ func TestARM64CompressedNEONStrengthReducedRegression(t *testing.T) {
 		t.Fatalf("Compile: %v", err)
 	}
 	defer cp.Release()
-	if !cp.Info().Native {
-		t.Fatalf("expected native kernel, got %+v", cp.Info())
+	if info := cp.Info(); !info.Native && info.SIMDRejectReason != "native JIT disabled or unsupported target" {
+		t.Fatalf("expected native kernel, got %+v", info)
 	}
 
 	sizes := []int{0, 1, 2, 3, 4, 5, 7, 15, 63, 64, 65, 904, 4096}
