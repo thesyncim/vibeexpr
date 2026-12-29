@@ -1,22 +1,29 @@
 # vibeexpr
 
-Formally verified, strict W^X, zero-allocation expression JIT compiler for Go.
+A statically verified ARM64 and AMD64 expression JIT compiler for Go, featuring strict W^X, SMT-verified optimizer & 3VL proofs, symbolic translation validation, differential execution checks, SIMD acceleration, and zero-allocation warm evaluation for supported workloads.
 
 `module github.com/thesyncim/vibeexpr` exports root package **`exprjit`** — drop-in compatible with `import exprjit "github.com/thesyncim/vibeexpr"`. Zero CGO. Minimal dependencies: `golang.org/x/sys`, `github.com/cespare/xxhash/v2`, `github.com/thesyncim/vibekit` (`cpufeatures`), `github.com/thesyncim/vibemem` (off-heap scratch), and `github.com/thesyncim/vibejson` (zero-dep).
 
 ## Highlights
 
 - **Multi-architecture native backends**: ARM64 (NEON 2×`int64`/2×`float64`, 16×`uint8`/8×`uint16`) and AMD64 (AVX2 4×`int64`/4×`float64`, 32×`uint8`/16×`uint16`, SysV and Windows x64), plus a 4×-unrolled pure-Go fallback for non-JIT targets and `-tags nojit`.
-- **Exact SQL 3-valued logic (3VL)**: bit-for-bit parity with `EvalInterpreted` on NULLs, three-valued `AND`/`OR`, `NULLIF`, `IS DISTINCT FROM`, and IEEE-754 edge values (`NaN`, `-0.0`, `±Inf`, subnormals).
-- **Strict W^X + static verification + oracle self-check**:
+- **Exact SQL 3-valued logic (3VL) & explicit `FloatMode` contract**:
+  - Three-valued `AND`/`OR`, `NULLIF`, `IS DISTINCT FROM`, and exact SQL 3VL `OpBetween` / `OpF64Between` semantics defined as `(x >= lo) AND (x <= hi)` (for example, `5 BETWEEN 10 AND NULL` evaluates to `FALSE`, and `NOT (5 BETWEEN 10 AND NULL)` evaluates to `TRUE`).
+  - `FloatStrict` (default): exact sequential interpreter order with bit-for-bit IEEE-754 parity on non-NaN results and zero tolerance.
+  - `FloatFast`: explicitly opts into SIMD lane reassociation for float64 sums.
+  - `FloatReproducible`: enforces deterministic cross-architecture sequential reduction across ARM64, AMD64, and portable backends.
+- **Strict W^X + static verification + SMT proofs + oracle self-check**:
   1. `VerifyIR` enforces DAG ordering, type soundness, bounds, and non-zero divisors.
   2. Architecture verifiers (`VerifyARM64*`, `VerifyAMD64*`) enforce opcode/register allowlists, CFG instruction-boundary targets, bounded backward branches, and pointer-provenance taint proofs before mapping pages RX.
-  3. Compile-time differential oracle self-checks every newly compiled entry against unoptimized `EvalInterpreted` and fails closed to the interpreter on any mismatch.
-  4. `import "unsafe"` is strictly confined to `exec_unix.go` and `exec_windows.go` (enforced by `TestUnsafeStrictlyIsolated`).
-- **Zero allocations warm**: `Eval` runs in `MorselRows` (16,384) chunks over caller-owned buffers with `0 B/op` and `0 allocs/op`.
+  3. Z3 SMT-LIB2 proofs (`proofs/` via `bash proofs/verify.sh`) and independent straight-line symbolic translation validation (`tv_smt_test.go`) verify optimizer rewrites, 3VL semantics, and straight-line lowering.
+  4. Compile-time differential oracle self-checks every newly compiled entry against unoptimized `EvalInterpreted` and fails closed to the interpreter on any mismatch.
+  5. `import "unsafe"` is strictly confined to `exec_unix.go` and `exec_windows.go` (enforced by `TestUnsafeStrictlyIsolated`).
+  - *Verification scope*: static instruction verification, SMT optimizer proofs, straight-line translation validation, and differential testing do **not** constitute a machine-checked end-to-end proof of the entire compiler or runtime (such as Rocq or Lean 4).
+- **Zero allocations warm (supported workloads)**: `Eval` runs in `MorselRows` (16,384) chunks over caller-owned buffers with `0 B/op` and `0 allocs/op` for supported warm evaluation paths, and collision-safe `CodeCache` / `TieredExecutor` lookups confirm `Fingerprint()` hits via canonical `Program.Equal`.
+- **Off-heap scratch pooling**: `vibemem`'s pure-Go jemalloc-style allocator paired with standard `sync.Pool` scratch pooling (`DefaultOffHeapAllocator`, `OffHeapScratchPool`, `dsl.NewOffHeapScratchPool`), with zero `vibemem/memlife.NewPool` usage.
 - **Fused query pipelines**: compiles predicates/expressions directly into counts, sums, hash groups, Top-K float64, or PostgreSQL v3 DataRow (`'D'`) wire frames.
 - **Zero-decompression packed-column SIMD**: evaluates uint8/uint16 FOR/dictionary predicates and sums directly over compressed bytes.
-- **Zero-copy CRC32C IR wire framing**: `EncodeIRFrame` / `DecodeIRFrameInto` with caller-owned node buffers.
+- **Zero-copy CRC32C IR wire framing**: `EncodeIRFrame`, `DecodeIRFrameInto`, and zero-alloc multi-aggregate `DecodeIRFrameAllInto` with caller-owned node and `AggSpec` buffers.
 
 ## Quickstart
 
@@ -75,9 +82,9 @@ func main() {
 | ARM64 Backend | `arm64_*.go`, `flush_arm64.go`, `call_arm64*.s` | Scalar, no-null, NEON, F64, hash-group, packed-column emitters & static verifier |
 | AMD64 Backend | `amd64_*.go`, `flush_amd64.go`, `call_amd64*.s` | Scalar, no-null, AVX2, F64, hash-group, packed-column emitters & static verifier |
 | W^X Runtime | `exec_native.go`, `exec_unix.go`, `exec_windows.go`, `exec_fallback*.go`, `memtrack.go` | LRU `CodeCache`, strict W^X page lifecycle, atomic memory stats, pure-Go fallback |
-| Wire & Pipelines | `ir_wire.go`, `pipeline_compiler.go`, `pipeline_wire.go`, `packed.go`, `jsonb_tin_bridge.go` | CRC32C IR framing, fused pipelines, direct PGv3 DataRow emission, JSONB/BM25 builders |
-| Runtime & Ergonomics (`v0.3.0`) | `null_scan.go`, `explain.go`, `tiered.go`, `builder.go`, `arm64_multiagg.go`, `amd64_multiagg.go`, `dsl/` | Runtime `OpParamI64`/`OpParamF64`, adaptive per-sub-block NULL dispatch, 16-shard singleflight CLOCK `CodeCache`, `TieredExecutor`, `Explain()`, NEON `SinkMultiAgg`, `SinkHashGroupMinMaxSumCount` + `HashGroups`/`HashTouched`, 24-reg ARM64 NEON (`V0..V7,V16..V31`), NEON/AVX2 `MinMaxSumCount`/`FilterBitmask`/`FilterIndices`, stack `Builder`, typed `dsl` package |
-| SOTA JIT & New Types (`v0.4.0`) | `arm64_{neon,neon_null,f64_neon,multiagg,hash}.go`, `amd64_{avx2,avx2_null,f64,multiagg,hash}.go`, `opt*.go`, `exec_avx512_simd.go`, `int128.go`, `strview16.go`, `offheap_scratch.go`, `formal_sota_test.go` | `MaxCols=32`/`MaxParams=16`/`MaxAggs=16`, 2-wide NEON & 4-wide AVX2 `OpMul`/`OpInBitset64`/exact `magicdiv` `OpDivConst`+`OpModConst`, branchless `SinkFilterIndices`, nullable validity-mask SIMD, `SinkHashGroupMultiAgg` (1/2-col) & dense `SinkGroupMultiAgg`, IEEE-754 Float64 CSE/DCE/zone-map optimizer, 8-wide AVX-512 `simd/archsimd`, native **`Int128`/`DECIMAL(38,s)`/`UUID`**, native **`StringView16` German strings**, `CompileBatch` W^X slabs, `runtime.AddCleanup`, `vibemem` off-heap scratch, shared `vibekit/cpufeatures` |
+| Wire & Pipelines | `ir_wire.go`, `pipeline_compiler.go`, `pipeline_wire.go`, `packed.go`, `jsonb_tin_bridge.go` | CRC32C IR framing (`DecodeIRFrameAllInto`), fused pipelines, direct PGv3 DataRow emission, JSONB/BM25 builders |
+| Runtime & Ergonomics (`v0.3.0`) | `null_scan.go`, `explain.go`, `tiered.go`, `builder.go`, `arm64_multiagg.go`, `amd64_multiagg.go`, `dsl/` | Runtime `OpParamI64`/`OpParamF64`, adaptive per-sub-block NULL dispatch, 16-shard singleflight CLOCK `CodeCache`, lock-free fast-slot `TieredExecutor`, `Explain()`, NEON `SinkMultiAgg`, `SinkHashGroupMinMaxSumCount` + `HashGroups`/`HashTouched`, 24-reg ARM64 NEON (`V0..V7,V16..V31`), NEON/AVX2 `MinMaxSumCount`/`FilterBitmask`/`FilterIndices`, stack `Builder`, typed `dsl` package |
+| SOTA JIT & New Types (`v0.4.0`) | `arm64_{neon,neon_null,f64_neon,multiagg,hash}.go`, `amd64_{avx2,avx2_null,f64,multiagg,hash}.go`, `opt*.go`, `exec_avx512_simd.go`, `int128.go`, `strview16.go`, `offheap_scratch.go`, `proofs/`, `tv_smt_test.go`, `formal_sota_test.go` | `MaxCols=32`/`MaxParams=16`/`MaxAggs=16`, `FloatMode` (`FloatStrict`/`FloatFast`/`FloatReproducible`), collision-safe `Program.Equal` cache lookup, 2-wide NEON & 4-wide AVX2 `OpMul`/`OpInBitset64`/exact `magicdiv` `OpDivConst`+`OpModConst`, branchless `SinkFilterIndices`, nullable validity-mask SIMD, `SinkHashGroupMultiAgg` (1/2-col) & dense `SinkGroupMultiAgg`, IEEE-754 Float64 CSE/DCE/zone-map optimizer, 8-wide AVX-512 `simd/archsimd`, native **`Int128`/`DECIMAL(38,s)`/`UUID`**, native **`StringView16` German strings**, `CompileBatch` W^X slabs, `runtime.AddCleanup`, `vibemem` off-heap scratch pooling (`DefaultOffHeapAllocator`, `OffHeapScratchPool`, `dsl.NewOffHeapScratchPool`), Z3 SMT-LIB2 proofs & straight-line translation validation, shared `vibekit/cpufeatures` |
 | SQL Scalar Packages (`v0.2.0`) | `sqldecimal/`, `sqltext/`, `sqldatetime/`, `sqlregex/`, `sqlarray/`, `sqlval/`, `sqljson/` | Pure, zero-`unsafe`, zero-alloc SQL decimal, text, datetime, Pike-VM regex, array, cast/3VL, and JSON scalar kernels |
 | Extracted Packages (`v0.3.0`) | `jsonb/`, `pginput/`, `sqlfunc/` | Pure, zero-`unsafe`, zero-CGO PostgreSQL 16 binary `jsonb`, textual input grammars/formatters, and SQL/PLpgSQL function compiler & VM |
 

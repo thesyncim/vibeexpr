@@ -1,9 +1,15 @@
 # vibeexpr Documentation
 
-Package `exprjit` (`module github.com/thesyncim/vibeexpr`) compiles verified,
-pure, branch-bounded SQL expression DAGs into native ARM64 (NEON) and AMD64
-(AVX2) machine code with strict W^X memory protection, static instruction
-verification, and compile-time differential oracle self-checks.
+Package `exprjit` (`module github.com/thesyncim/vibeexpr`) is a statically
+verified ARM64 and AMD64 expression JIT compiler for Go, featuring strict W^X,
+SMT-verified optimizer & 3VL proofs, symbolic translation validation,
+differential execution checks, SIMD acceleration, and zero-allocation warm
+evaluation for supported workloads.
+
+Static instruction verification, SMT optimizer proofs, straight-line
+translation validation, and differential testing do not constitute a
+machine-checked end-to-end proof of the entire compiler or runtime (e.g. Rocq
+or Lean 4).
 
 - [v0.4.0 SOTA Engine, Int128 & StringView16](v0.4.0-sota.md) — wide 32-col
   IR, NEON/AVX2/AVX-512 SOTA kernels, IEEE-754 Float64 optimizer, grouped

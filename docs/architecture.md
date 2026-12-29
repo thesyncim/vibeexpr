@@ -2,9 +2,12 @@
 
 [Documentation](README.md) / Architecture
 
-`vibeexpr` (root package `exprjit`) is a formally verified, strict W^X,
-zero-allocation expression compiler for pure relational predicates, projections,
-aggregations, hash grouping, and zero-decompression packed-column scans.
+`vibeexpr` (root package `exprjit`) is a statically verified ARM64 and AMD64
+expression JIT compiler for Go, featuring strict W^X, SMT-verified optimizer &
+3VL proofs, symbolic translation validation, differential execution checks, SIMD
+acceleration, and zero-allocation warm evaluation for supported workloads
+(pure relational predicates, projections, aggregations, hash grouping, and
+zero-decompression packed-column scans).
 
 ## 1. Execution Targets
 
@@ -35,7 +38,7 @@ into verified RX pages while preserving ABI invariants (including saving
 ## 3. SSA IR & Declarative Metadata (`opMeta`, `sinkMeta`)
 
 - Programs contain `1..MaxOps` (`128`) nodes in strictly topological order
-  (`A, B, C < node index`), referencing `0..MaxCols` (`8`) typed columns.
+  (`A, B, C < node index`), referencing `0..MaxCols` (`32`) typed columns.
 - `opMeta[opMax]` (`ir.go`) is the single source of truth for each opcode's
   `Name`, `Arity`, `ArgTypes`, `RetType`, `Pure`, `Commutative`, `NullRule`,
   `SIMDEligible`, and `FPEligible`.
@@ -67,7 +70,20 @@ into verified RX pages while preserving ABI invariants (including saving
 | `Coalesce` / `F64Coalesce` | If `!null(A)` return `(A, false)`; else `(B, null(B))`. |
 | `NullIf(A, B)` | If `!null(A) && !null(B) && A == B` return `(0, true)`; else `(A, null(A))`. |
 | `IsDistinctFrom(A, B)` | If both NULL → `0`; if exactly one NULL → `1`; else `b2i(A != B)`. Always non-NULL. |
-| `F64ToI64Trunc(x)` | `NaN` → `0`, `x >= 2^63` → `MaxInt64`, `x <= -2^63` → `MinInt64`, else truncate toward zero. Matches ARM64 `FCVTZS` and guarded AMD64 bit-for-bit. |
+| `OpBetween` / `OpF64Between` | Exact SQL 3VL semantics `(x >= lo) AND (x <= hi)`. Example: `5 BETWEEN 10 AND NULL` is `FALSE`, and `NOT (5 BETWEEN 10 AND NULL)` is `TRUE`. |
+| `F64ToI64Trunc(x)` | `NaN` → `0`, `x >= 2^63` → `MaxInt64`, `x <= -2^63` → `MinInt64`, else truncate toward zero. Matches ARM64 `FCVTZS` and guarded AMD64 under exact integer conversion rules. |
+
+### `FloatMode` Contract
+
+Floating-point sum reduction behavior is explicitly controlled by
+`Program.FloatMode` (encoded in EJI1 wire header flags and included in
+`Program.Fingerprint()` and `Program.Equal`):
+
+| Mode | Reduction Semantics |
+| --- | --- |
+| `FloatStrict` (default) | Exact sequential interpreter order, bit-for-bit IEEE-754 parity on non-NaN results, zero tolerance. |
+| `FloatFast` | Explicitly opts into SIMD lane reassociation for float64 sums. |
+| `FloatReproducible` | Deterministic cross-architecture sequential reduction across ARM64, AMD64, and portable backends. |
 
 ## 5. Register Contracts
 
@@ -80,13 +96,20 @@ into verified RX pages while preserving ABI invariants (including saving
   `XMM0..XMM7` / `YMM0..YMM7` only; mandatory `VZEROUPPER` before final `RET`
   whenever VEX/AVX2 is used.
 
-## 6. Formal Verification & Security Pipeline
+## 6. Static Verification, SMT Proofs & Security Pipeline
+
+> **Scope note:** Static instruction verification, SMT optimizer proofs,
+> straight-line symbolic translation validation, and differential testing do
+> **not** constitute a machine-checked end-to-end proof of the entire compiler
+> or runtime (for example, in Rocq or Lean 4).
 
 1. **IR Verification (`VerifyIR`):** DAG order, type soundness, column/group
    bounds, non-zero divisors, metadata lookup.
 2. **Optional Optimization (`Optimize`):** 3VL-exact constant folding, strength
    reduction, CSE, DCE (preserving `sinkMeta.NeedsValue` roots), and zone-map
-   partial evaluation (`BlockSkip`, `BlockAllMatch`, `BlockPartial`).
+   partial evaluation (`BlockSkip`, `BlockAllMatch`, `BlockPartial`). Optimizer
+   rewrites and 3VL semantics are checked by Z3 SMT-LIB2 proofs in `proofs/`
+   (`bash proofs/verify.sh`).
 3. **Static Machine-Code Verification (`VerifyARM64Code`, `VerifyAMD64Code`,
    `VerifyARM64HashCode`, `VerifyAMD64HashCode`, `VerifyARM64PackedCode`,
    `VerifyAMD64PackedCode`):**
@@ -97,14 +120,17 @@ into verified RX pages while preserving ABI invariants (including saving
      `*HashCode`, chunk/tail loops in `*PackedCode`).
    - Forward abstract pointer-provenance taint proof verifying every dereferenced
      base derives solely from a valid pointer field offset in `batchArgs`.
-4. **Strict W^X Mapping:** writable → verify → executable (`PROT_READ|PROT_EXEC`
+4. **Symbolic Translation Validation (`tv_smt_test.go`):** independent
+   straight-line SMT translation validation checks emitted straight-line
+   lowering against the IR semantics when Z3 is available (`REQUIRE_Z3=1`).
+5. **Strict W^X Mapping:** writable → verify → executable (`PROT_READ|PROT_EXEC`
    / `PAGE_EXECUTE_READ`), never RWX simultaneously.
-5. **Compile-Time Differential Oracle (`selfcheck.go`):** every newly compiled
+6. **Compile-Time Differential Oracle (`selfcheck.go`):** every newly compiled
    native entry is executed on edge cases (`0..65` rows, NULL word boundaries,
    `NaN`/`-0.0`/`±Inf`/subnormals, `MinInt64`/`MaxInt64`, collisions) against
-   the **unoptimized** `EvalInterpreted` oracle. Any mismatch fails closed to
-   the pure-Go interpreter.
-6. **Memory Lifecycle Tracking (`memtrack.go`):** cache-line-padded atomic
+   the **unoptimized** `EvalInterpreted` oracle (honoring `Program.FloatMode`).
+   Any mismatch fails closed to the pure-Go interpreter.
+7. **Memory Lifecycle Tracking (`memtrack.go`):** cache-line-padded atomic
    counters track live bytes, live allocations, peak bytes, total allocs/frees,
    and use-after-close attempts via `ExecMemoryStats()` with zero allocations.
 
@@ -113,4 +139,4 @@ into verified RX pages while preserving ABI invariants (including saving
 - **ARM64 caller-saved vector pool**: Expanded from `V0..V7` to `V0..V7` and `V16..V31` (24 caller-saved registers). AAPCS64 callee-saved `V8..V15` remain strictly rejected by `VerifyARM64Code`.
 - **Append-only `batchArgs` ABI (656 bytes)**: Existing offsets `0..535` remain unchanged. Appended `Params` (`536`), `HashGroups` (`600`), `HashTouchedPtr` (`608`), `HashTouchedLen` (`616`), `HashTouchedCap` (`624`), `HashMinsPtr` (`632`), `HashMaxsPtr` (`640`), and `MultiAggOutPtr` (`648`), verified in `exec_unix.go` `init()`.
 - **Sharded singleflight CLOCK cache**: 16 open-addressed shards with `RLock` warm hits, per-fingerprint singleflight compilation, and approximate CLOCK eviction.
-- **EJI1 backward compatibility**: Header flag bit `0x01` indicates an appended `Program.Aggs` block; frames with `flags == 0` decode identically to `v0.1.0`/`v0.2.0`.
+- **Collision-safe caching & EJI1 backward compatibility**: `CodeCache` and `TieredExecutor` confirm `Fingerprint()` lookups with canonical `Program.Equal`. Header flag bit `0x01` indicates an appended `Program.Aggs` block, `0x02` indicates `HasGroupCol2`, `0x04` indicates `FloatFast`, and `0x08` indicates `FloatReproducible` (both float bits set is rejected as corrupt); frames with `flags == 0` decode identically to `v0.1.0`/`v0.2.0`.

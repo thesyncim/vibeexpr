@@ -19,6 +19,8 @@ jobs:
         with:
           go-version-file: go.mod
           cache: true
+      - name: check sqlite3 oracle
+        run: sqlite3 --version || echo "sqlite3 not available"
       - name: go vet
         run: go vet ./...
       - name: test -race
@@ -34,8 +36,45 @@ jobs:
         env:
           GOMAXPROCS: "2"
         run: go test -tags nojit -count=1 ./...
+      - name: test -tags memguard
+        env:
+          GOMAXPROCS: "2"
+        run: go test -tags memguard -count=1 -run 'TestOffHeap|TestCompileBatch' . ./dsl
       - name: fuzz smoke
-        run: go test -fuzz=FuzzDecodeIRFrame -fuzztime=5s .
+        run: go test -fuzz=FuzzDecodeIRFrame -fuzztime=15s .
+
+  smt-proofs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Install Z3
+        run: |
+          sudo apt-get update && sudo apt-get install -y z3
+          z3 --version
+      - name: Verify SMT-LIB2 proofs
+        run: bash proofs/verify.sh
+      - name: Run Z3 SMT optimizer & translation validation tests
+        env:
+          GOMAXPROCS: "2"
+          REQUIRE_Z3: "1"
+        run: go test -v -count=1 -run 'TestSMTOptimizerAndSemanticsProofs|TestTranslationValidation' .
+
+  test-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+      - name: Native Windows x64 JIT tests
+        env:
+          GOMAXPROCS: "2"
+        run: go test -count=1 .
 
   cross-build:
     runs-on: ubuntu-latest
