@@ -113,7 +113,8 @@ func (o *optimizer) foldPredicate(n Node) int32 {
 	ns, afn := nsMaybe, false
 	switch n.Op {
 	case OpBetween:
-		if o.nState[n.A] == nsNever && o.nState[n.B] == nsNever && o.nState[n.C] == nsNever {
+		nsA, nsB, nsC := o.nState[n.A], o.nState[n.B], o.nState[n.C]
+		if nsA == nsNever && nsB == nsNever && nsC == nsNever {
 			ns = nsNever
 		}
 		if o.isConst[n.A] && o.isConst[n.B] && o.isConst[n.C] && ns == nsNever {
@@ -124,13 +125,29 @@ func (o *optimizer) foldPredicate(n Node) int32 {
 			return o.emitBoolConst(0)
 		}
 		rA, rB, rC := o.ivs[n.A], o.ivs[n.B], o.ivs[n.C]
-		if rA.hi < rB.lo || rA.lo > rC.hi || rB.lo > rC.hi {
-			if ns == nsNever {
+		// SQL 3VL: BETWEEN is (A >= B) AND (A <= C). A known-false half yields
+		// FALSE even when the other bound is NULL (FALSE AND NULL == FALSE).
+		if rA.hi < rB.lo {
+			if nsA == nsNever && nsB == nsNever {
 				return o.emitBoolConst(0)
 			}
 			afn = true
-		} else if rA.lo >= rB.hi && rA.hi <= rC.lo && ns == nsNever {
-			return o.emitBoolConst(1)
+		}
+		if rA.lo > rC.hi {
+			if nsA == nsNever && nsC == nsNever {
+				return o.emitBoolConst(0)
+			}
+			afn = true
+		}
+		if !afn {
+			if rB.lo > rC.hi {
+				if ns == nsNever {
+					return o.emitBoolConst(0)
+				}
+				afn = true
+			} else if rA.lo >= rB.hi && rA.hi <= rC.lo && ns == nsNever {
+				return o.emitBoolConst(1)
+			}
 		}
 
 	case OpInBitset64:
@@ -247,7 +264,8 @@ func (o *optimizer) foldF64Predicate(n Node) int32 {
 	ns, afn := nsMaybe, false
 	switch n.Op {
 	case OpF64Between:
-		if o.nState[n.A] == nsNever && o.nState[n.B] == nsNever && o.nState[n.C] == nsNever {
+		nsA, nsB, nsC := o.nState[n.A], o.nState[n.B], o.nState[n.C]
+		if nsA == nsNever && nsB == nsNever && nsC == nsNever {
 			ns = nsNever
 		}
 		if o.isConst[n.A] && o.isConst[n.B] && o.isConst[n.C] && ns == nsNever {
@@ -262,13 +280,30 @@ func (o *optimizer) foldF64Predicate(n Node) int32 {
 			!math.IsNaN(rB.lo) && !math.IsNaN(rB.hi) &&
 			!math.IsNaN(rC.lo) && !math.IsNaN(rC.hi)
 		if boundsOK {
-			if rA.hi < rB.lo || rA.lo > rC.hi || rB.lo > rC.hi {
-				if ns == nsNever {
+			// IEEE-754 + SQL 3VL: NaN makes ordered comparisons false, so a
+			// known-false half with non-null endpoints is FALSE even if the
+			// remaining bound is nullable or may be NaN.
+			if rA.hi < rB.lo {
+				if nsA == nsNever && nsB == nsNever {
 					return o.emitBoolConst(0)
 				}
 				afn = true
-			} else if !mayNaN && rA.lo >= rB.hi && rA.hi <= rC.lo && ns == nsNever {
-				return o.emitBoolConst(1)
+			}
+			if rA.lo > rC.hi {
+				if nsA == nsNever && nsC == nsNever {
+					return o.emitBoolConst(0)
+				}
+				afn = true
+			}
+			if !afn {
+				if rB.lo > rC.hi {
+					if ns == nsNever {
+						return o.emitBoolConst(0)
+					}
+					afn = true
+				} else if !mayNaN && rA.lo >= rB.hi && rA.hi <= rC.lo && ns == nsNever {
+					return o.emitBoolConst(1)
+				}
 			}
 		}
 	case OpF64IsNull, OpF64IsNotNull:
