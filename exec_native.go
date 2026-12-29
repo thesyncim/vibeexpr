@@ -365,7 +365,7 @@ func (c *CodeCache) compileVerified(vp *VerifiedProgram) (*CompiledProgram, erro
 
 	// Approximate CLOCK eviction bounded by shardMaxByte.
 	needed := entry.size()
-	for sh.used+needed > sh.shardMaxByte && sh.count > 0 && len(sh.entries) > 0 {
+	for sh.used+needed > c.shardMaxByte && sh.count > 0 && len(sh.entries) > 0 {
 		victimIdx := -1
 		n := len(sh.entries)
 		for steps := 0; steps < n*2; steps++ {
