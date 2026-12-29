@@ -4,9 +4,14 @@ import "fmt"
 
 func avx2NullOpRejectReason(nodes []Node, n Node) string {
 	switch n.Op {
-	case OpColRef, OpConstI64, OpNeg, OpAdd, OpSub, OpBitAnd, OpBitOr, OpBitXor,
+	case OpColRef, OpConstI64, OpNeg, OpAdd, OpSub, OpMul, OpBitAnd, OpBitOr, OpBitXor,
 		OpEq, OpNe, OpLt, OpLe, OpGt, OpGe, OpAnd, OpOr, OpNot, OpSelect,
-		OpIsNull, OpIsNotNull, OpIsDistinctFrom, OpCoalesce:
+		OpIsNull, OpIsNotNull, OpIsDistinctFrom, OpCoalesce, OpInBitset64:
+		return ""
+	case OpDivConst, OpModConst:
+		if n.Imm == 0 {
+			return "division by zero"
+		}
 		return ""
 	case OpParamI64:
 		if n.Imm < 0 || n.Imm >= MaxParams {
@@ -32,7 +37,7 @@ func computeMayNull(nodes []Node) []bool {
 			mayNull[i] = false
 		case OpColRef:
 			mayNull[i] = true
-		case OpNeg, OpNot:
+		case OpNeg, OpNot, OpInBitset64, OpDivConst, OpModConst:
 			mayNull[i] = mayNull[n.A]
 		case OpShl:
 			mayNull[i] = mayNull[n.A] || mayNull[n.B]
@@ -59,14 +64,16 @@ type avx2NullPlan struct {
 	pinnedVal []bool
 	poolSize  int
 	yScr      uint8
+	yTmp1     uint8
+	yTmp2     uint8
 	ySum      uint8
 	hasYSum   bool
 }
 
 func avx2NullCanReuseDead(op Op) bool {
 	switch op {
-	case OpNeg, OpNot, OpShl, OpAdd, OpSub, OpBitAnd, OpBitOr, OpBitXor,
-		OpEq, OpNe, OpLt, OpLe, OpGt, OpGe, OpSelect:
+	case OpNeg, OpNot, OpShl, OpAdd, OpSub, OpMul, OpBitAnd, OpBitOr, OpBitXor,
+		OpEq, OpNe, OpLt, OpLe, OpGt, OpGe, OpSelect, OpInBitset64, OpDivConst, OpModConst:
 		return true
 	}
 	return false
@@ -79,11 +86,11 @@ func allocAVX2NullRegs(p *Program, poolSize int, mayNull []bool, pinConsts bool)
 	for i, nd := range nodes {
 		nullRoot[i] = i
 		switch nd.Op {
-		case OpNeg, OpNot, OpShl:
+		case OpNeg, OpNot, OpShl, OpInBitset64, OpDivConst, OpModConst:
 			if mayNull[nd.A] {
 				nullRoot[i] = nullRoot[nd.A]
 			}
-		case OpAdd, OpSub, OpBitAnd, OpBitOr, OpBitXor, OpEq, OpNe, OpLt, OpLe, OpGt, OpGe:
+		case OpAdd, OpSub, OpMul, OpBitAnd, OpBitOr, OpBitXor, OpEq, OpNe, OpLt, OpLe, OpGt, OpGe:
 			if mayNull[nd.A] && !mayNull[nd.B] {
 				nullRoot[i] = nullRoot[nd.A]
 			} else if !mayNull[nd.A] && mayNull[nd.B] {
@@ -156,7 +163,7 @@ func allocAVX2NullRegs(p *Program, poolSize int, mayNull []bool, pinConsts bool)
 		case OpColRef, OpConstI64, OpParamI64:
 		case OpIsNull, OpIsNotNull:
 			markNull(nd.A, i)
-		case OpNeg, OpNot, OpShl:
+		case OpNeg, OpNot, OpShl, OpInBitset64, OpDivConst, OpModConst:
 			if valLive[i] {
 				markVal(nd.A, i)
 			}
@@ -253,7 +260,10 @@ func allocAVX2NullRegs(p *Program, poolSize int, mayNull []bool, pinConsts bool)
 		if avx2NullCanReuseDead(nd.Op) {
 			ops := [3]int32{nd.A, nd.B, nd.C}
 			nOps := 2
-			if nd.Op == OpSelect {
+			switch nd.Op {
+			case OpNeg, OpNot, OpShl, OpInBitset64, OpDivConst, OpModConst:
+				nOps = 1
+			case OpSelect:
 				nOps = 3
 			}
 			if valLive[i] && !pinnedVal[i] {
@@ -339,15 +349,26 @@ func (vp *VerifiedProgram) amd64AVX2NullablePlan() (avx2NullPlan, string) {
 			return avx2NullPlan{}, "AMD64 AVX2 nullable: " + r
 		}
 	}
+	extra := avx2NeedsExtraScratch(p.Nodes)
+	poolSize -= extra
+	if poolSize < 1 {
+		return avx2NullPlan{}, "AMD64 AVX2 nullable: insufficient YMM registers for op scratch"
+	}
+	yTmp1 := uint8(poolSize)
+	yTmp2 := uint8(poolSize + 1)
 	mayNull := computeMayNull(p.Nodes)
 	if plan, ok := allocAVX2NullRegs(p, poolSize, mayNull, true); ok {
 		plan.yScr = 7
+		plan.yTmp1 = yTmp1
+		plan.yTmp2 = yTmp2
 		plan.ySum = 6
 		plan.hasYSum = hasYSum
 		return plan, ""
 	}
 	if plan, ok := allocAVX2NullRegs(p, poolSize, mayNull, false); ok {
 		plan.yScr = 7
+		plan.yTmp1 = yTmp1
+		plan.yTmp2 = yTmp2
 		plan.ySum = 6
 		plan.hasYSum = hasYSum
 		return plan, ""
@@ -525,6 +546,22 @@ func (vp *VerifiedProgram) EmitAMD64AVX2Nullable() ([]byte, error) {
 				a.vpsubq(yV, uint8(plan.valReg[n.A]), uint8(plan.valReg[n.B]))
 			}
 			emitStrictNull()
+
+		case OpMul:
+			if plan.valLive[i] {
+				a.emitAVX2Mul(yV, uint8(plan.valReg[n.A]), uint8(plan.valReg[n.B]), yScr, plan.yTmp1)
+			}
+			emitStrictNull()
+
+		case OpInBitset64:
+			if plan.valLive[i] {
+				a.emitAVX2InBitset64(yV, uint8(plan.valReg[n.A]), yScr, plan.yTmp1, n.Imm, n.Mask)
+			}
+
+		case OpDivConst, OpModConst:
+			if plan.valLive[i] {
+				a.emitAVX2DivModConst(yV, uint8(plan.valReg[n.A]), yScr, plan.yTmp1, plan.yTmp2, n.Imm, n.Op == OpModConst)
+			}
 
 		case OpBitAnd:
 			if plan.valLive[i] {
@@ -909,6 +946,24 @@ func (vp *VerifiedProgram) EmitAMD64AVX2Nullable() ([]byte, error) {
 			a.loadDisp32(x64R9, x64RDI, offOutIndices)
 			a.loadDisp32(x64RCX, x64RDI, offRowBase)
 			a.addRR(x64RCX, x64RSI)
+			// Branchless speculative store when rCnt + 3 < RowCount (always true when
+			// OutCount == 0 and len(OutIndices) >= RowCount); guarded fallback otherwise.
+			a.movRR(x64R11, rCnt)
+			a.addImm8(x64R11, 3)
+			a.cmpRR(x64R11, x64R8)
+			needGuard := a.jccRel32(x64CondGE)
+			for lane := range 4 {
+				a.storeWIdx4(x64R9, rCnt, x64RCX)
+				a.movImm64(x64R11, 1)
+				a.andRR(x64R11, x64RDX)
+				a.addRR(rCnt, x64R11)
+				if lane < 3 {
+					a.shrImm(x64RDX, 1)
+					a.addImm1(x64RCX)
+				}
+			}
+			doneEmit := a.jmpRel32()
+			a.patchRel32(needGuard, len(a.b))
 			for lane := range 4 {
 				a.movImm64(x64R11, 1)
 				a.andRR(x64R11, x64RDX)
@@ -921,6 +976,7 @@ func (vp *VerifiedProgram) EmitAMD64AVX2Nullable() ([]byte, error) {
 					a.addImm1(x64RCX)
 				}
 			}
+			a.patchRel32(doneEmit, len(a.b))
 			a.patchRel32(skipEmit, len(a.b))
 		} else {
 			a.loadDisp32(x64R9, x64RDI, offOutIndices)

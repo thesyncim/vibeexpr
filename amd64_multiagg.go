@@ -225,7 +225,13 @@ func (vp *VerifiedProgram) EmitAMD64MultiAggAVX2() ([]byte, error) {
 			return nil, fmt.Errorf("%w: AMD64 AVX2 multiagg: unsupported agg op %d", ErrUnsupported, agg.Op)
 		}
 	}
-	nodePool := nextAcc + 1
+	extra := avx2NeedsExtraScratch(p.Nodes)
+	nodePool := nextAcc + 1 - extra
+	if nodePool < 1 {
+		return nil, fmt.Errorf("%w: AMD64 AVX2 multiagg: insufficient YMM registers for %d agg accumulators and %d scratch", ErrUnsupported, 6-nextAcc, extra)
+	}
+	yTmp1 := uint8(nodePool)
+	yTmp2 := uint8(nodePool + 1)
 	var sinkRefs []int
 	if p.FilterNode >= 0 {
 		sinkRefs = append(sinkRefs, p.FilterNode)
@@ -333,6 +339,12 @@ func (vp *VerifiedProgram) EmitAMD64MultiAggAVX2() ([]byte, error) {
 			a.vpaddq(yd, uint8(nodeReg[n.A]), uint8(nodeReg[n.B]))
 		case OpSub:
 			a.vpsubq(yd, uint8(nodeReg[n.A]), uint8(nodeReg[n.B]))
+		case OpMul:
+			a.emitAVX2Mul(yd, uint8(nodeReg[n.A]), uint8(nodeReg[n.B]), yScr, yTmp1)
+		case OpInBitset64:
+			a.emitAVX2InBitset64(yd, uint8(nodeReg[n.A]), yScr, yTmp1, n.Imm, n.Mask)
+		case OpDivConst, OpModConst:
+			a.emitAVX2DivModConst(yd, uint8(nodeReg[n.A]), yScr, yTmp1, yTmp2, n.Imm, n.Op == OpModConst)
 		case OpBitAnd, OpAnd:
 			a.vpand(yd, uint8(nodeReg[n.A]), uint8(nodeReg[n.B]))
 		case OpBitOr, OpOr:
