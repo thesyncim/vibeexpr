@@ -9,6 +9,8 @@ func (a *a64Scalar) emitNode(i int, n Node) error {
 	switch n.Op {
 	case OpColRef:
 		a.emitColumn(i, n, dst)
+	case OpColRefBitPacked, OpColRefZigZagW, OpColRefFOR:
+		return a.emitCompressedColumn(i, n, dst)
 	case OpConstI64:
 		a.loadImm64(dst, n.Imm)
 		a.spill(a.loc[i], dst)
@@ -31,15 +33,13 @@ func (a *a64Scalar) emitNode(i int, n Node) error {
 		a.emitNullOp(i, n, dst)
 	case OpBitsetLookup, OpBitsetSlot:
 		return a.emitProbe(i, n, dst)
+	case OpHashProbeExists, OpHashProbeI64:
+		return a.emitHashProbe(i, n, dst)
 	}
 	return nil
 }
 
-func (a *a64Scalar) emitColumn(i int, n Node, dst uint32) {
-	c := uint32(n.Col)
-	a.ldrOff(a64TmpB, a64Args, offCols+c*8)
-	a.ldrIdx8(dst, a64TmpB, a64Row)
-	a.spill(a.loc[i], dst)
+func (a *a64Scalar) emitColNullCheck(i int, c uint32) {
 	// Test optional column null bitmap word (bit c of ColHasNull == 1).
 	a.ldrOff(a64TmpB, a64Args, offColNulls+c*8)
 	skipNull := a.pos()
@@ -51,6 +51,67 @@ func (a *a64Scalar) emitColumn(i int, n Node, dst uint32) {
 	a.and(a64TmpB, a64TmpB, a64TmpC)
 	a.setNull(i, a64TmpB)
 	a.patchCBZ(skipNull, a64TmpB, a.pos())
+}
+
+func (a *a64Scalar) emitColumn(i int, n Node, dst uint32) {
+	c := uint32(n.Col)
+	a.ldrOff(a64TmpB, a64Args, offCols+c*8)
+	a.ldrIdx8(dst, a64TmpB, a64Row)
+	a.spill(a.loc[i], dst)
+	a.emitColNullCheck(i, c)
+}
+
+func (a *a64Scalar) emitCompressedColumn(i int, n Node, dst uint32) error {
+	c := uint32(n.Col)
+	a.ldrOff(a64TmpB, a64Args, offCompressedCols+c*8)
+	switch n.Mask {
+	case 2:
+		// byte = data[r >> 2]; val = (byte >> ((r & 3) * 2)) & 3
+		a.lsrImm(a64TmpC, a64Row, 2)
+		a.ldrbIdx(dst, a64TmpB, a64TmpC)
+		a.movZ(a64TmpC, 3, 0)
+		a.and(a64TmpC, a64Row, a64TmpC)
+		a.add(a64TmpC, a64TmpC, a64TmpC)
+		a.lsrv(dst, dst, a64TmpC)
+		a.movZ(a64TmpC, 3, 0)
+		a.and(dst, dst, a64TmpC)
+	case 4:
+		// byte = data[r >> 1]; val = (byte >> ((r & 1) * 4)) & 15
+		a.lsrImm(a64TmpC, a64Row, 1)
+		a.ldrbIdx(dst, a64TmpB, a64TmpC)
+		a.movZ(a64TmpC, 1, 0)
+		a.and(a64TmpC, a64Row, a64TmpC)
+		a.add(a64TmpC, a64TmpC, a64TmpC)
+		a.add(a64TmpC, a64TmpC, a64TmpC)
+		a.lsrv(dst, dst, a64TmpC)
+		a.movZ(a64TmpC, 0xF, 0)
+		a.and(dst, dst, a64TmpC)
+	case 8:
+		a.ldrbIdx(dst, a64TmpB, a64Row)
+	case 16:
+		a.ldrhIdx(dst, a64TmpB, a64Row)
+	case 32:
+		a.ldrwIdx(dst, a64TmpB, a64Row)
+	default:
+		return ErrInvalidIR
+	}
+	switch n.Op {
+	case OpColRefZigZagW:
+		// (u >> 1) ^ -(u & 1)
+		a.movZ(a64TmpC, 1, 0)
+		a.and(a64TmpB, dst, a64TmpC)
+		a.sub(a64TmpB, a64XZR, a64TmpB)
+		a.lsrImm(dst, dst, 1)
+		a.eor(dst, dst, a64TmpB)
+	case OpColRefFOR:
+		if n.Imm != 0 {
+			a.loadImm64(a64TmpB, n.Imm)
+			a.add(dst, dst, a64TmpB)
+		}
+	}
+	a.spill(a.loc[i], dst)
+	a.emitColNullCheck(i, c)
+	return nil
 }
 
 func (a *a64Scalar) emitUnary(i int, n Node, dst uint32) {
@@ -366,5 +427,134 @@ func (a *a64Scalar) emitProbe(i int, n Node, dst uint32) error {
 	a.spill(a.loc[i], dst)
 	a.getNull(a64TmpA, int(n.A))
 	a.setNull(i, a64TmpA)
+	return nil
+}
+
+func (a *a64Scalar) emitHashProbe(i int, n Node, dst uint32) error {
+	// Key NULL -> result is (0, NULL) for both OpHashProbeExists and OpHashProbeI64.
+	a.getNull(a64TmpA, int(n.A))
+	isKeyNull := a.pos()
+	a.cbnz(a64TmpA, 0)
+
+	// Load ProbeCap into X4 (a64TmpB); required by VerifyARM64Code for probe loop bound.
+	a.ldrOff(a64TmpB, a64Args, offProbeCap)
+	emptyTab := a.pos()
+	a.cbz(a64TmpB, 0)
+
+	// Load probe key into a64TmpA (preserves X4 = ProbeCap; spill load uses X5).
+	ra := a.loadVal(int(n.A), a64TmpA)
+
+	// Preserve X6 (nullLo) and X7 (nullHi) in reserved tail spill slots
+	// (a64Scalar uses at most MaxOps-8 spill slots).
+	const (
+		saveNullLoOff = uint32((MaxOps - 2) * 8)
+		saveNullHiOff = uint32((MaxOps - 1) * 8)
+	)
+	a.ldrOff(a64TmpC, a64Args, offSpill)
+	a.strOff(a64NullLo, a64TmpC, saveNullLoOff)
+	a.strOff(a64NullHi, a64TmpC, saveNullHiOff)
+
+	// Stash key in X7 (a64NullHi) and compute slot = HashMix64(key) & (cap - 1) in X6.
+	a.orr(a64NullHi, a64XZR, ra)
+	a.emitSplitMix64Regs(a64NullLo, a64NullHi, a64TmpA, a64TmpC, -1, -1)
+	a.movZ(a64TmpA, 1, 0)
+	a.sub(a64TmpA, a64TmpB, a64TmpA)
+	a.and(a64NullLo, a64NullLo, a64TmpA)
+
+	// Prefetch initial probe slot from ProbeKeys.
+	a.ldrOff(a64TmpA, a64Args, offProbeKeysPtr)
+	a.prfmIdx(a64TmpA, a64NullLo)
+
+	// Linear-probing loop: X5 = iter (0..cap-1), X6 = slot, X7 = key.
+	// X3/X4 are scratch inside the loop; X4 is reloaded from offProbeCap before CMP X5, X4.
+	a.movZ(a64TmpC, 0, 0)
+	probeHead := a.pos()
+	a.ldrOff(a64TmpA, a64Args, offProbeOccupiedPtr)
+	a.lsrImm(a64TmpB, a64NullLo, 6)
+	a.ldrIdx8(a64TmpA, a64TmpA, a64TmpB)
+	a.lsrv(a64TmpA, a64TmpA, a64NullLo)
+	a.movZ(a64TmpB, 1, 0)
+	a.and(a64TmpA, a64TmpA, a64TmpB)
+	missOccupied := a.pos()
+	a.cbz(a64TmpA, 0)
+
+	a.ldrOff(a64TmpA, a64Args, offProbeKeysPtr)
+	a.ldrIdx8(a64TmpA, a64TmpA, a64NullLo)
+	a.cmp(a64TmpA, a64NullHi)
+	hitBranch := a.pos()
+	a.bCond(a64CondEQ, 0)
+
+	a.ldrOff(a64TmpB, a64Args, offProbeCap)
+	a.movZ(a64TmpA, 1, 0)
+	a.sub(a64TmpA, a64TmpB, a64TmpA)
+	a.addImm(a64NullLo, a64NullLo, 1)
+	a.and(a64NullLo, a64NullLo, a64TmpA)
+	// Exact bounded probe loop tail required by VerifyARM64Code:
+	// ADD X5, X5, #1; CMP X5, X4; B.LT probeHead
+	a.addImm(a64TmpC, a64TmpC, 1)
+	a.cmp(a64TmpC, a64TmpB)
+	a.bCond(a64CondLT, probeHead-a.pos())
+
+	// Probe miss (empty occupancy slot or full-table exhaustion).
+	probeMiss := a.pos()
+	a.patchCBZ(missOccupied, a64TmpA, probeMiss)
+	a.ldrOff(a64TmpC, a64Args, offSpill)
+	a.ldrOff(a64NullLo, a64TmpC, saveNullLoOff)
+	a.ldrOff(a64NullHi, a64TmpC, saveNullHiOff)
+	a.movZ(dst, 0, 0)
+	a.spill(a.loc[i], dst)
+	if n.Op == OpHashProbeI64 {
+		a.movZ(a64TmpA, 1, 0)
+	} else {
+		a.movZ(a64TmpA, 0, 0)
+	}
+	a.setNull(i, a64TmpA)
+	doneFromMiss := a.pos()
+	a.b(0)
+
+	// Probe hit.
+	probeHit := a.pos()
+	a.patchBCond(hitBranch, a64CondEQ, probeHit)
+	if n.Op == OpHashProbeI64 {
+		a.ldrOff(a64TmpA, a64Args, offProbeValsPtr)
+		a.ldrIdx8(dst, a64TmpA, a64NullLo)
+	} else {
+		a.movZ(dst, 1, 0)
+	}
+	a.spill(a.loc[i], dst)
+	a.ldrOff(a64TmpC, a64Args, offSpill)
+	a.ldrOff(a64NullLo, a64TmpC, saveNullLoOff)
+	a.ldrOff(a64NullHi, a64TmpC, saveNullHiOff)
+	a.movZ(a64TmpA, 0, 0)
+	a.setNull(i, a64TmpA)
+	doneFromHit := a.pos()
+	a.b(0)
+
+	// Early empty-table return (X6/X7 were never clobbered).
+	emptyPos := a.pos()
+	a.patchCBZ(emptyTab, a64TmpB, emptyPos)
+	a.movZ(dst, 0, 0)
+	a.spill(a.loc[i], dst)
+	if n.Op == OpHashProbeI64 {
+		a.movZ(a64TmpA, 1, 0)
+	} else {
+		a.movZ(a64TmpA, 0, 0)
+	}
+	a.setNull(i, a64TmpA)
+	doneFromEmpty := a.pos()
+	a.b(0)
+
+	// Early NULL-key return (X6/X7 were never clobbered).
+	keyNullPos := a.pos()
+	a.patchCBNZ(isKeyNull, a64TmpA, keyNullPos)
+	a.movZ(dst, 0, 0)
+	a.spill(a.loc[i], dst)
+	a.movZ(a64TmpA, 1, 0)
+	a.setNull(i, a64TmpA)
+
+	probeDone := a.pos()
+	a.patchB(doneFromMiss, probeDone)
+	a.patchB(doneFromHit, probeDone)
+	a.patchB(doneFromEmpty, probeDone)
 	return nil
 }
