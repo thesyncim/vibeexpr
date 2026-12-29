@@ -208,7 +208,7 @@ func (a *a64Asm) emitMagicDivMod(dst, ra uint32, d int64, isMod bool) {
 	}
 	md := ComputeMagicDiv64(d)
 	src := ra
-	if isMod {
+	if isMod || (ra == a64TmpA && md.AddSub == 1) {
 		if ra != a64TmpC {
 			a.orr(a64TmpC, a64XZR, ra)
 		}

@@ -261,6 +261,65 @@ func init() {
 		unsafe.Sizeof(a) != batchArgsSize {
 		panic("exprjit: batchArgs ABI offset mismatch")
 	}
+	var i128 int128Args
+	if uint32(unsafe.Offsetof(i128.RowCount)) != offI128RowCount ||
+		uint32(unsafe.Offsetof(i128.RowBase)) != offI128RowBase ||
+		uint32(unsafe.Offsetof(i128.ColPtr)) != offI128ColPtr ||
+		uint32(unsafe.Offsetof(i128.NullsPtr)) != offI128NullsPtr ||
+		uint32(unsafe.Offsetof(i128.HasNull)) != offI128HasNull ||
+		uint32(unsafe.Offsetof(i128.ParamALo)) != offI128ParamALo ||
+		uint32(unsafe.Offsetof(i128.ParamAHi)) != offI128ParamAHi ||
+		uint32(unsafe.Offsetof(i128.ParamBLo)) != offI128ParamBLo ||
+		uint32(unsafe.Offsetof(i128.ParamBHi)) != offI128ParamBHi ||
+		uint32(unsafe.Offsetof(i128.OutCount)) != offI128OutCount ||
+		uint32(unsafe.Offsetof(i128.OutSumLo)) != offI128OutSumLo ||
+		uint32(unsafe.Offsetof(i128.OutSumHi)) != offI128OutSumHi ||
+		uint32(unsafe.Offsetof(i128.OutMinLo)) != offI128OutMinLo ||
+		uint32(unsafe.Offsetof(i128.OutMinHi)) != offI128OutMinHi ||
+		uint32(unsafe.Offsetof(i128.OutMaxLo)) != offI128OutMaxLo ||
+		uint32(unsafe.Offsetof(i128.OutMaxHi)) != offI128OutMaxHi ||
+		uint32(unsafe.Offsetof(i128.HasMin)) != offI128HasMin ||
+		uint32(unsafe.Offsetof(i128.OutIndicesPtr)) != offI128OutIndicesPtr ||
+		uint32(unsafe.Offsetof(i128.OutBitmaskPtr)) != offI128OutBitmaskPtr ||
+		uint32(unsafe.Offsetof(i128.HashKeysPtr)) != offI128HashKeysPtr ||
+		uint32(unsafe.Offsetof(i128.HashSumsPtr)) != offI128HashSumsPtr ||
+		uint32(unsafe.Offsetof(i128.HashCountsPtr)) != offI128HashCountsPtr ||
+		uint32(unsafe.Offsetof(i128.HashCap)) != offI128HashCap ||
+		uint32(unsafe.Offsetof(i128.HashGroups)) != offI128HashGroups ||
+		uint32(unsafe.Offsetof(i128.HashTouchedPtr)) != offI128HashTouchedPtr ||
+		uint32(unsafe.Offsetof(i128.HashTouchedLen)) != offI128HashTouchedLen ||
+		uint32(unsafe.Offsetof(i128.HashTouchedCap)) != offI128HashTouchedCap ||
+		uint32(unsafe.Offsetof(i128.HashOverflow)) != offI128HashOverflow ||
+		uint32(unsafe.Sizeof(i128)) != int128ArgsSize {
+		panic("exprjit: int128Args ABI offset mismatch")
+	}
+	var s16 strView16Args
+	if unsafe.Offsetof(s16.RowCount) != offStr16RowCount ||
+		unsafe.Offsetof(s16.RowBase) != offStr16RowBase ||
+		unsafe.Offsetof(s16.ColPtr) != offStr16ColPtr ||
+		unsafe.Offsetof(s16.ArenaPtr) != offStr16ArenaPtr ||
+		unsafe.Offsetof(s16.ArenaLen) != offStr16ArenaLen ||
+		unsafe.Offsetof(s16.NullsPtr) != offStr16NullsPtr ||
+		unsafe.Offsetof(s16.HasNull) != offStr16HasNull ||
+		unsafe.Offsetof(s16.TargetPtr) != offStr16TargetPtr ||
+		unsafe.Offsetof(s16.TargetLen) != offStr16TargetLen ||
+		unsafe.Offsetof(s16.TargetPrefix) != offStr16TargetPrefix ||
+		unsafe.Offsetof(s16.TargetTail) != offStr16TargetTail ||
+		unsafe.Offsetof(s16.OutCount) != offStr16OutCount ||
+		unsafe.Offsetof(s16.OutIndicesPtr) != offStr16OutIndicesPtr ||
+		unsafe.Offsetof(s16.OutBitmaskPtr) != offStr16OutBitmaskPtr ||
+		unsafe.Offsetof(s16.OOBFlag) != offStr16OOBFlag ||
+		unsafe.Sizeof(s16) != strView16ArgsSize {
+		panic("exprjit: strView16Args ABI offset mismatch")
+	}
+	var sv StringView16
+	if unsafe.Sizeof(sv) != 16 || unsafe.Offsetof(sv.Len) != 0 || unsafe.Offsetof(sv.Prefix) != 4 || unsafe.Offsetof(sv.Tail) != 8 {
+		panic("exprjit: StringView16 layout mismatch")
+	}
+	var iv Int128
+	if unsafe.Sizeof(iv) != 16 || unsafe.Offsetof(iv.Lo) != 0 || unsafe.Offsetof(iv.Hi) != 8 {
+		panic("exprjit: Int128 layout mismatch")
+	}
 }
 
 // evalExecEntry executes a pinned execEntry without allocating a CompiledProgram
@@ -441,11 +500,11 @@ func evalNativeCore(entry *execEntry, vp *VerifiedProgram, in *EvalInput, res *E
 	codePtr := entry.codePtr
 	noNullPtr := entry.codeNoNullPtr
 	// Branchless SinkFilterIndices writes outIndices[outCount] before incrementing;
-	// only select it when res.Count + RowCount is guaranteed <= len(OutIndices).
-	allowNoNull := noNullPtr != 0
+	// fail safe to interpreter when res.Count + RowCount exceeds len(OutIndices).
 	if p.Sink == SinkFilterIndices && int(res.Count)+in.RowCount > len(in.OutIndices) {
-		allowNoNull = false
+		return EvalInterpreted(p, in, res)
 	}
+	allowNoNull := noNullPtr != 0
 	usedCol := vp.UsedCol
 	f64Col := vp.F64ColMask
 	noNullMask := in.ColNoNullMask
@@ -702,6 +761,249 @@ func (cp *CompiledPacked) Eval(col PackedCol, rowCount, rowBase int, outIndices 
 	runtime.KeepAlive(cp)
 	runtime.KeepAlive(col.Data)
 	runtime.KeepAlive(outIndices)
+	runtime.KeepAlive(&args)
+	return nil
+}
+
+// CompiledInt128 holds a verified native 128-bit integer (DECIMAL(38,s) / UUID)
+// kernel (or safe pure-Go fallback) with strict W^X lifecycle.
+type CompiledInt128 struct {
+	q        Int128Query
+	slab     *execSlab
+	codePtr  uintptr
+	cleanup  runtime.Cleanup
+	native   bool
+	released atomic.Bool
+}
+
+// IsNative reports whether cp executes verified native machine code.
+func (cp *CompiledInt128) IsNative() bool { return cp != nil && cp.native }
+
+func (cp *CompiledInt128) mapCode(code []byte) error {
+	mem, ptr, _, err := mapWXExecutablePair(code, nil, nativePageSize())
+	if err != nil {
+		return err
+	}
+	slab := &execSlab{mem: mem}
+	slab.refs.Store(1)
+	cp.slab = slab
+	cp.codePtr = ptr
+	return nil
+}
+
+// Release unmaps the executable page backing cp.
+func (cp *CompiledInt128) Release() {
+	if cp != nil && cp.released.CompareAndSwap(false, true) {
+		cp.cleanup.Stop()
+		if cp.slab != nil {
+			s := cp.slab
+			cp.slab = nil
+			cp.codePtr = 0
+			cp.native = false
+			s.dropRef()
+		}
+	}
+}
+
+// Eval executes q over 128-bit values with 0 B/op and 0 allocs/op warm.
+func (cp *CompiledInt128) Eval(in *Int128Input, res *Int128Result) error {
+	if cp == nil || in == nil || res == nil {
+		return ErrBounds
+	}
+	if cp.released.Load() {
+		recordExecUseAfterClose()
+		return ErrCacheClosed
+	}
+	if !cp.native {
+		return EvalInt128Fallback(cp.q, in, res)
+	}
+	if err := CheckInt128Bounds(cp.q, in); err != nil {
+		return err
+	}
+	if in.RowCount == 0 {
+		return nil
+	}
+	if cp.q.Sink == SinkFilterIndices && int(res.Count)+in.RowCount > len(in.OutIndices) {
+		return EvalInt128Fallback(cp.q, in, res)
+	}
+	if cp.q.Sink == SinkFilterBitmask {
+		clear(in.OutBitmask[:(in.RowCount+63)>>6])
+	}
+	var args int128Args
+	args.RowCount = uint64(in.RowCount)
+	args.RowBase = uint64(in.RowBase)
+	args.ColPtr = uintptr(unsafe.Pointer(&in.Col[0]))
+	if !in.ColNoNull && len(in.Nulls) > 0 && chunkHasAnyNull(in.Nulls, 0, in.RowCount) {
+		args.NullsPtr = uintptr(unsafe.Pointer(&in.Nulls[0]))
+		args.HasNull = 1
+	}
+	args.ParamALo = in.ParamA.Lo
+	args.ParamAHi = in.ParamA.Hi
+	args.ParamBLo = in.ParamB.Lo
+	args.ParamBHi = in.ParamB.Hi
+	args.OutCount = res.Count
+	args.OutSumLo = res.Sum.Lo
+	args.OutSumHi = res.Sum.Hi
+	args.OutMinLo = res.Min.Lo
+	args.OutMinHi = res.Min.Hi
+	args.OutMaxLo = res.Max.Lo
+	args.OutMaxHi = res.Max.Hi
+	if res.HasMin {
+		args.HasMin = 1
+	}
+	if cp.q.Sink == SinkFilterIndices && len(in.OutIndices) > 0 {
+		args.OutIndicesPtr = uintptr(unsafe.Pointer(&in.OutIndices[0]))
+	}
+	if cp.q.Sink == SinkFilterBitmask && len(in.OutBitmask) > 0 {
+		args.OutBitmaskPtr = uintptr(unsafe.Pointer(&in.OutBitmask[0]))
+	}
+	if cp.q.Sink == SinkHashGroupSum && len(in.HashKeys) > 0 {
+		args.HashKeysPtr = uintptr(unsafe.Pointer(&in.HashKeys[0]))
+		args.HashSumsPtr = uintptr(unsafe.Pointer(&in.HashSums[0]))
+		args.HashCountsPtr = uintptr(unsafe.Pointer(&in.HashCounts[0]))
+		args.HashCap = uint64(len(in.HashKeys))
+		args.HashGroups = res.HashGroups
+		args.HashTouchedLen = res.HashTouchedLen
+		if len(in.HashTouched) > 0 {
+			args.HashTouchedPtr = uintptr(unsafe.Pointer(&in.HashTouched[0]))
+			args.HashTouchedCap = uint64(len(in.HashTouched))
+		}
+		if res.HashOverflow {
+			args.HashOverflow = 1
+		}
+	}
+	callJITCode(cp.codePtr, unsafe.Pointer(&args))
+	res.Count = args.OutCount
+	res.Sum = Int128{Lo: args.OutSumLo, Hi: args.OutSumHi}
+	res.Min = Int128{Lo: args.OutMinLo, Hi: args.OutMinHi}
+	res.Max = Int128{Lo: args.OutMaxLo, Hi: args.OutMaxHi}
+	res.HasMin = args.HasMin != 0
+	if cp.q.Sink == SinkHashGroupSum {
+		res.HashGroups = args.HashGroups
+		res.HashTouchedLen = args.HashTouchedLen
+		res.HashOverflow = args.HashOverflow != 0
+	}
+	runtime.KeepAlive(cp)
+	runtime.KeepAlive(in.Col)
+	runtime.KeepAlive(in.Nulls)
+	runtime.KeepAlive(in.OutIndices)
+	runtime.KeepAlive(in.OutBitmask)
+	runtime.KeepAlive(in.HashKeys)
+	runtime.KeepAlive(in.HashSums)
+	runtime.KeepAlive(in.HashCounts)
+	runtime.KeepAlive(in.HashTouched)
+	runtime.KeepAlive(&args)
+	return nil
+}
+
+// CompiledStrView16 holds a verified native 16-byte German-style string kernel
+// (or safe pure-Go fallback) with strict W^X lifecycle.
+type CompiledStrView16 struct {
+	q        StrView16Query
+	slab     *execSlab
+	codePtr  uintptr
+	cleanup  runtime.Cleanup
+	native   bool
+	released atomic.Bool
+}
+
+// IsNative reports whether cp executes verified native machine code.
+func (cp *CompiledStrView16) IsNative() bool { return cp != nil && cp.native }
+
+func (cp *CompiledStrView16) mapCode(code []byte) error {
+	mem, ptr, _, err := mapWXExecutablePair(code, nil, nativePageSize())
+	if err != nil {
+		return err
+	}
+	slab := &execSlab{mem: mem}
+	slab.refs.Store(1)
+	cp.slab = slab
+	cp.codePtr = ptr
+	return nil
+}
+
+// Release unmaps the executable page backing cp.
+func (cp *CompiledStrView16) Release() {
+	if cp != nil && cp.released.CompareAndSwap(false, true) {
+		cp.cleanup.Stop()
+		if cp.slab != nil {
+			s := cp.slab
+			cp.slab = nil
+			cp.codePtr = 0
+			cp.native = false
+			s.dropRef()
+		}
+	}
+}
+
+// Eval executes q over 16-byte German-style string views with 0 B/op and 0 allocs/op warm.
+func (cp *CompiledStrView16) Eval(in *StrView16Input, res *EvalResult) error {
+	if cp == nil || in == nil || res == nil {
+		return ErrBounds
+	}
+	if cp.released.Load() {
+		recordExecUseAfterClose()
+		return ErrCacheClosed
+	}
+	if !cp.native {
+		return EvalStrView16Fallback(cp.q, in, res)
+	}
+	if err := CheckStrView16Bounds(cp.q, in); err != nil {
+		return err
+	}
+	if in.RowCount == 0 {
+		return nil
+	}
+	if cp.q.Sink == SinkFilterIndices && int(res.Count)+in.RowCount > len(in.OutIndices) {
+		return EvalStrView16Fallback(cp.q, in, res)
+	}
+	if cp.q.Sink == SinkFilterBitmask {
+		clear(in.OutBitmask[:(in.RowCount+63)>>6])
+	}
+	var args strView16Args
+	args.RowCount = uint64(in.RowCount)
+	args.RowBase = uint64(in.RowBase)
+	args.ColPtr = uintptr(unsafe.Pointer(&in.Col[0]))
+	if len(in.Arena) > 0 {
+		args.ArenaPtr = uintptr(unsafe.Pointer(&in.Arena[0]))
+		args.ArenaLen = uint64(len(in.Arena))
+	}
+	if !in.ColNoNull && len(in.Nulls) > 0 && chunkHasAnyNull(in.Nulls, 0, in.RowCount) {
+		args.NullsPtr = uintptr(unsafe.Pointer(&in.Nulls[0]))
+		args.HasNull = 1
+	}
+	if len(in.Target) > 0 {
+		args.TargetPtr = uintptr(unsafe.Pointer(&in.Target[0]))
+		args.TargetLen = uint64(len(in.Target))
+		var pfx [4]byte
+		copy(pfx[:], in.Target)
+		args.TargetPrefix = uint64(uint32(pfx[0])<<24 | uint32(pfx[1])<<16 | uint32(pfx[2])<<8 | uint32(pfx[3]))
+		if len(in.Target) > 4 {
+			var tail [8]byte
+			copy(tail[:], in.Target[4:])
+			args.TargetTail = uint64(tail[0])<<56 | uint64(tail[1])<<48 | uint64(tail[2])<<40 | uint64(tail[3])<<32 |
+				uint64(tail[4])<<24 | uint64(tail[5])<<16 | uint64(tail[6])<<8 | uint64(tail[7])
+		}
+	}
+	args.OutCount = res.Count
+	if cp.q.Sink == SinkFilterIndices && len(in.OutIndices) > 0 {
+		args.OutIndicesPtr = uintptr(unsafe.Pointer(&in.OutIndices[0]))
+	}
+	if cp.q.Sink == SinkFilterBitmask && len(in.OutBitmask) > 0 {
+		args.OutBitmaskPtr = uintptr(unsafe.Pointer(&in.OutBitmask[0]))
+	}
+	callJITCode(cp.codePtr, unsafe.Pointer(&args))
+	if args.OOBFlag != 0 {
+		return ErrBounds
+	}
+	res.Count = args.OutCount
+	runtime.KeepAlive(cp)
+	runtime.KeepAlive(in.Col)
+	runtime.KeepAlive(in.Arena)
+	runtime.KeepAlive(in.Nulls)
+	runtime.KeepAlive(in.Target)
+	runtime.KeepAlive(in.OutIndices)
+	runtime.KeepAlive(in.OutBitmask)
 	runtime.KeepAlive(&args)
 	return nil
 }

@@ -2,7 +2,7 @@
 
 Formally verified, strict W^X, zero-allocation expression JIT compiler for Go.
 
-`module github.com/thesyncim/vibeexpr` exports root package **`exprjit`** — drop-in compatible with `import exprjit "github.com/thesyncim/vibeexpr"`. Zero CGO. Minimal dependencies: `golang.org/x/sys`, `github.com/cespare/xxhash/v2`, `github.com/thesyncim/vibekit`, and `github.com/thesyncim/vibejson` (zero-dep).
+`module github.com/thesyncim/vibeexpr` exports root package **`exprjit`** — drop-in compatible with `import exprjit "github.com/thesyncim/vibeexpr"`. Zero CGO. Minimal dependencies: `golang.org/x/sys`, `github.com/cespare/xxhash/v2`, `github.com/thesyncim/vibekit` (`cpufeatures`), `github.com/thesyncim/vibemem` (off-heap scratch), and `github.com/thesyncim/vibejson` (zero-dep).
 
 ## Highlights
 
@@ -77,10 +77,12 @@ func main() {
 | W^X Runtime | `exec_native.go`, `exec_unix.go`, `exec_windows.go`, `exec_fallback*.go`, `memtrack.go` | LRU `CodeCache`, strict W^X page lifecycle, atomic memory stats, pure-Go fallback |
 | Wire & Pipelines | `ir_wire.go`, `pipeline_compiler.go`, `pipeline_wire.go`, `packed.go`, `jsonb_tin_bridge.go` | CRC32C IR framing, fused pipelines, direct PGv3 DataRow emission, JSONB/BM25 builders |
 | Runtime & Ergonomics (`v0.3.0`) | `null_scan.go`, `explain.go`, `tiered.go`, `builder.go`, `arm64_multiagg.go`, `amd64_multiagg.go`, `dsl/` | Runtime `OpParamI64`/`OpParamF64`, adaptive per-sub-block NULL dispatch, 16-shard singleflight CLOCK `CodeCache`, `TieredExecutor`, `Explain()`, NEON `SinkMultiAgg`, `SinkHashGroupMinMaxSumCount` + `HashGroups`/`HashTouched`, 24-reg ARM64 NEON (`V0..V7,V16..V31`), NEON/AVX2 `MinMaxSumCount`/`FilterBitmask`/`FilterIndices`, stack `Builder`, typed `dsl` package |
+| SOTA JIT & New Types (`v0.4.0`) | `arm64_{neon,neon_null,f64_neon,multiagg,hash}.go`, `amd64_{avx2,avx2_null,f64,multiagg,hash}.go`, `opt*.go`, `exec_avx512_simd.go`, `int128.go`, `strview16.go`, `offheap_scratch.go`, `formal_sota_test.go` | `MaxCols=32`/`MaxParams=16`/`MaxAggs=16`, 2-wide NEON & 4-wide AVX2 `OpMul`/`OpInBitset64`/exact `magicdiv` `OpDivConst`+`OpModConst`, branchless `SinkFilterIndices`, nullable validity-mask SIMD, `SinkHashGroupMultiAgg` (1/2-col) & dense `SinkGroupMultiAgg`, IEEE-754 Float64 CSE/DCE/zone-map optimizer, 8-wide AVX-512 `simd/archsimd`, native **`Int128`/`DECIMAL(38,s)`/`UUID`**, native **`StringView16` German strings**, `CompileBatch` W^X slabs, `runtime.AddCleanup`, `vibemem` off-heap scratch, shared `vibekit/cpufeatures` |
 | SQL Scalar Packages (`v0.2.0`) | `sqldecimal/`, `sqltext/`, `sqldatetime/`, `sqlregex/`, `sqlarray/`, `sqlval/`, `sqljson/` | Pure, zero-`unsafe`, zero-alloc SQL decimal, text, datetime, Pike-VM regex, array, cast/3VL, and JSON scalar kernels |
 | Extracted Packages (`v0.3.0`) | `jsonb/`, `pginput/`, `sqlfunc/` | Pure, zero-`unsafe`, zero-CGO PostgreSQL 16 binary `jsonb`, textual input grammars/formatters, and SQL/PLpgSQL function compiler & VM |
 
 See [docs/](docs/README.md) for full details:
+- [docs/v0.4.0-sota.md](docs/v0.4.0-sota.md) — `v0.4.0` engine upgrades, `Int128`, `StringView16`, TPC-H Q1/Q6 benchmarks
 - [docs/architecture.md](docs/architecture.md)
 - [docs/api.md](docs/api.md)
 - [docs/dsl.md](docs/dsl.md)

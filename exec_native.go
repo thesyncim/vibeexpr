@@ -534,17 +534,45 @@ func (c *CodeCache) buildEntry(vp *VerifiedProgram) (*execEntry, *CompiledProgra
 // Only optional no-null variants can fall back to the verified scalar stream.
 func (vp *VerifiedProgram) emitAndVerifyHost() ([]byte, []byte, CompileInfo, error) {
 	info := baseCompileInfo(vp)
-	if vp.Program.Sink == SinkHashGroupMultiAgg || vp.Program.Sink == SinkGroupMultiAgg {
-		info.SIMDRejectReason = "grouped multi-aggregate native emitter wired in integration"
-		return nil, nil, info, ErrUnsupported
-	}
 	switch runtime.GOARCH {
 	case "arm64":
+		if vp.Program.Sink == SinkHashGroupMultiAgg {
+			_, raw, noNullRaw, err := vp.EmitARM64HashMultiAgg()
+			info.Native = err == nil
+			info.PrimaryKernel = KernelARM64Hash
+			info.CodeBytes = len(raw)
+			if len(noNullRaw) > 0 {
+				info.FastKernel = KernelARM64Hash
+				info.HasFastKernel = true
+				info.NoNullCodeBytes = len(noNullRaw)
+			}
+			info.SIMDRejectReason = "grouped hash multi-agg uses dedicated scalar probe loop with PRFM lookahead"
+			return raw, noNullRaw, info, err
+		}
+		if vp.Program.Sink == SinkGroupMultiAgg {
+			_, raw, err := vp.EmitARM64GroupMultiAgg()
+			info.Native = err == nil
+			info.PrimaryKernel = KernelARM64MultiAgg
+			info.CodeBytes = len(raw)
+			info.SIMDRejectReason = "direct-indexed grouped multi-agg uses dedicated zero-hash loop"
+			return raw, nil, info, err
+		}
 		if vp.Program.Sink == SinkHashGroupSum || vp.Program.Sink == SinkHashGroupMinMaxSumCount {
 			_, raw, noNullRaw, err := vp.EmitARM64Hash()
 			info.Native = err == nil
 			info.PrimaryKernel = KernelARM64Hash
 			info.CodeBytes = len(raw)
+			if hostHasASIMD() && vp.UsesF64 {
+				if _, f64NeonRaw, nerr := vp.EmitARM64F64MultiAggNEON(); nerr == nil {
+					noNullRaw = f64NeonRaw
+					info.HasFastKernel = true
+					info.NoNullCodeBytes = len(f64NeonRaw)
+					info.FastKernel = KernelARM64F64NEON
+					info.VectorWidth = 2
+					info.Unroll = 2
+					return raw, noNullRaw, info, err
+				}
+			}
 			if len(noNullRaw) > 0 {
 				info.FastKernel = KernelARM64Hash
 				info.HasFastKernel = true
@@ -565,6 +593,17 @@ func (vp *VerifiedProgram) emitAndVerifyHost() ([]byte, []byte, CompileInfo, err
 					info.CodeBytes = len(raw)
 					info.VectorWidth = 2
 					info.Unroll = 1
+				}
+			}
+			if hostHasASIMD() && vp.UsesF64 {
+				if _, f64NeonRaw, nerr := vp.EmitARM64F64MultiAggNEON(); nerr == nil {
+					noNullRaw = f64NeonRaw
+					info.HasFastKernel = true
+					info.NoNullCodeBytes = len(f64NeonRaw)
+					info.FastKernel = KernelARM64F64NEON
+					info.VectorWidth = 2
+					info.Unroll = 2
+					return raw, noNullRaw, info, err
 				}
 			}
 			if len(noNullRaw) > 0 {
@@ -654,6 +693,30 @@ func (vp *VerifiedProgram) emitAndVerifyHost() ([]byte, []byte, CompileInfo, err
 		}
 		return raw, nil, info, nil
 	case "amd64":
+		if vp.Program.Sink == SinkHashGroupMultiAgg {
+			if vp.UsesF64 && !hostHasAVX() {
+				info.SIMDRejectReason = "CPU lacks AVX for VEX scalar float64"
+				return nil, nil, info, ErrUnsupported
+			}
+			raw, err := vp.EmitAMD64HashMultiAgg()
+			info.Native = err == nil
+			info.PrimaryKernel = KernelAMD64Hash
+			info.CodeBytes = len(raw)
+			info.SIMDRejectReason = "grouped hash multi-agg uses dedicated scalar probe loop with PREFETCHT0"
+			return raw, nil, info, err
+		}
+		if vp.Program.Sink == SinkGroupMultiAgg {
+			if vp.UsesF64 && !hostHasAVX() {
+				info.SIMDRejectReason = "CPU lacks AVX for VEX scalar float64"
+				return nil, nil, info, ErrUnsupported
+			}
+			raw, err := vp.EmitAMD64GroupMultiAgg()
+			info.Native = err == nil
+			info.PrimaryKernel = KernelAMD64MultiAgg
+			info.CodeBytes = len(raw)
+			info.SIMDRejectReason = "direct-indexed grouped multi-agg uses dedicated zero-hash loop"
+			return raw, nil, info, err
+		}
 		if vp.Program.Sink == SinkHashGroupSum || vp.Program.Sink == SinkHashGroupMinMaxSumCount {
 			if vp.UsesF64 && !hostHasAVX() {
 				info.SIMDRejectReason = "CPU lacks AVX for VEX scalar float64"
@@ -676,7 +739,18 @@ func (vp *VerifiedProgram) emitAndVerifyHost() ([]byte, []byte, CompileInfo, err
 			info.PrimaryKernel = KernelAMD64MultiAgg
 			info.CodeBytes = len(raw)
 			if hostHasAVX2() {
-				if avxRaw, aerr := vp.EmitAMD64MultiAggAVX2(); aerr == nil {
+				if vp.UsesF64 {
+					if avxRaw, aerr := vp.EmitAMD64F64MultiAggAVX2(); aerr == nil {
+						info.FastKernel = KernelAMD64F64AVX2
+						info.HasFastKernel = true
+						info.NoNullCodeBytes = len(avxRaw)
+						info.VectorWidth = 4
+						info.Unroll = 1
+						return raw, avxRaw, info, err
+					} else {
+						info.SIMDRejectReason = aerr.Error()
+					}
+				} else if avxRaw, aerr := vp.EmitAMD64MultiAggAVX2(); aerr == nil {
 					info.FastKernel = KernelAMD64AVX2
 					info.HasFastKernel = true
 					info.NoNullCodeBytes = len(avxRaw)
@@ -803,6 +877,74 @@ func CompilePacked(q PackedQuery) (*CompiledPacked, error) {
 	if err := verifyPackedSelfCheck(q, cp.Eval); err != nil {
 		cp.Release()
 		return &CompiledPacked{q: q, pl: pl}, nil
+	}
+	cp.cleanup = runtime.AddCleanup(cp, (*execSlab).dropRef, cp.slab)
+	return cp, nil
+}
+
+// CompileInt128 validates, emits, statically verifies, maps W^X, and oracle-
+// self-checks a native 128-bit integer (DECIMAL(38,s) / UUID) kernel.
+func CompileInt128(q Int128Query) (*CompiledInt128, error) {
+	if err := ValidateInt128Query(q); err != nil {
+		return nil, err
+	}
+	var raw []byte
+	var err error
+	switch runtime.GOARCH {
+	case "arm64":
+		_, raw, err = EmitARM64Int128(q)
+	case "amd64":
+		raw, err = EmitAMD64Int128(q)
+	default:
+		return &CompiledInt128{q: q}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	cp := &CompiledInt128{q: q}
+	if err := cp.mapCode(raw); err != nil {
+		return cp, nil
+	}
+	cp.native = true
+	if err := verifyInt128SelfCheck(q, cp.Eval); err != nil {
+		cp.Release()
+		return &CompiledInt128{q: q}, nil
+	}
+	cp.cleanup = runtime.AddCleanup(cp, (*execSlab).dropRef, cp.slab)
+	return cp, nil
+}
+
+// CompileStrView16 validates, emits, statically verifies, maps W^X, and oracle-
+// self-checks a native 16-byte German-style string kernel.
+func CompileStrView16(q StrView16Query) (*CompiledStrView16, error) {
+	if err := ValidateStrView16Query(q); err != nil {
+		return nil, err
+	}
+	var raw []byte
+	var err error
+	switch runtime.GOARCH {
+	case "arm64":
+		_, raw, err = EmitARM64StrView16(q)
+	case "amd64":
+		raw, err = EmitAMD64StrView16(q)
+	default:
+		return &CompiledStrView16{q: q}, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	cp := &CompiledStrView16{q: q}
+	if err := cp.mapCode(raw); err != nil {
+		return cp, nil
+	}
+	cp.native = true
+	if err := verifyStrView16SelfCheck(q, func(in *StrView16Input) (EvalResult, error) {
+		var r EvalResult
+		err := cp.Eval(in, &r)
+		return r, err
+	}); err != nil {
+		cp.Release()
+		return &CompiledStrView16{q: q}, nil
 	}
 	cp.cleanup = runtime.AddCleanup(cp, (*execSlab).dropRef, cp.slab)
 	return cp, nil

@@ -157,3 +157,53 @@ func (cp *CompiledPacked) Eval(col PackedCol, rowCount, rowBase int, outIndices 
 	}
 	return EvalPackedFallback(cp.q, col, rowCount, rowBase, outIndices, res)
 }
+
+// CompiledInt128 wraps EvalInt128Fallback on non-JIT targets.
+type CompiledInt128 struct{ q Int128Query }
+
+// CompileInt128 validates q and returns a zero-alloc pure-Go 128-bit handle.
+func CompileInt128(q Int128Query) (*CompiledInt128, error) {
+	if err := ValidateInt128Query(q); err != nil {
+		return nil, err
+	}
+	return &CompiledInt128{q: q}, nil
+}
+
+// IsNative reports false on fallback builds.
+func (cp *CompiledInt128) IsNative() bool { return false }
+
+// Release is a no-op on fallback builds.
+func (cp *CompiledInt128) Release() {}
+
+// Eval evaluates q over 128-bit values.
+func (cp *CompiledInt128) Eval(in *Int128Input, res *Int128Result) error {
+	if cp == nil {
+		return ErrBounds
+	}
+	return EvalInt128Fallback(cp.q, in, res)
+}
+
+// CompiledStrView16 wraps EvalStrView16Fallback on non-JIT targets.
+type CompiledStrView16 struct{ q StrView16Query }
+
+// CompileStrView16 validates q and returns a zero-alloc pure-Go German-string handle.
+func CompileStrView16(q StrView16Query) (*CompiledStrView16, error) {
+	if err := ValidateStrView16Query(q); err != nil {
+		return nil, err
+	}
+	return &CompiledStrView16{q: q}, nil
+}
+
+// IsNative reports false on fallback builds.
+func (cp *CompiledStrView16) IsNative() bool { return false }
+
+// Release is a no-op on fallback builds.
+func (cp *CompiledStrView16) Release() {}
+
+// Eval evaluates q over 16-byte German-style string views.
+func (cp *CompiledStrView16) Eval(in *StrView16Input, res *EvalResult) error {
+	if cp == nil {
+		return ErrBounds
+	}
+	return EvalStrView16Fallback(cp.q, in, res)
+}

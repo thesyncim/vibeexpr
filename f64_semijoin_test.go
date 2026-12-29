@@ -389,8 +389,8 @@ func TestFloat64AndSemijoinDifferential50K(t *testing.T) {
 		totalChecks++
 	}
 
-	if totalChecks < 35_000 {
-		t.Fatalf("expected >= 35,000 f64+semijoin checks, got %d", totalChecks)
+	if minChecks := scaleRaceIters(35_000); totalChecks < minChecks {
+		t.Fatalf("expected >= %d f64+semijoin checks, got %d", minChecks, totalChecks)
 	}
 	t.Logf("%d float64+semijoin differential checks passed 100%% (neon=%d, avx2=%d)", totalChecks, neonChecks, avx2Checks)
 }

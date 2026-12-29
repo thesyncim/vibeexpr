@@ -288,6 +288,9 @@ func newEmuMem(p *Program, in *EvalInput, res *EvalResult) *emuMem {
 			put(offParams+s*8, uint64(in.ParamsI64[s]))
 		}
 	}
+	if p.Sink == SinkGroupMultiAgg {
+		put(offMaxGroups, uint64(p.MaxGroups))
+	}
 	if (p.Sink == SinkHashGroupSum || p.Sink == SinkHashGroupMinMaxSumCount || p.Sink == SinkHashGroupMultiAgg) && len(in.HashKeys) > 0 {
 		put(offHashKeysPtr, emuHashKeysBase)
 		if p.HasGroupCol2 && len(in.HashKeys2) > 0 {
@@ -1941,6 +1944,20 @@ func TestAMD64CoversAllOpsAndSinks(t *testing.T) {
 		case s == SinkMultiAgg:
 			if _, err := vp.EmitAMD64MultiAgg(); err != nil {
 				t.Fatalf("sink %s EmitAMD64MultiAgg failed: %v", sm.Name, err)
+			}
+			if _, err := vp.EmitAMD64(); err == nil {
+				t.Fatalf("sink %s EmitAMD64 unexpectedly succeeded", sm.Name)
+			}
+		case s == SinkHashGroupMultiAgg:
+			if _, err := vp.EmitAMD64HashMultiAgg(); err != nil {
+				t.Fatalf("sink %s EmitAMD64HashMultiAgg failed: %v", sm.Name, err)
+			}
+			if _, err := vp.EmitAMD64(); err == nil {
+				t.Fatalf("sink %s EmitAMD64 unexpectedly succeeded", sm.Name)
+			}
+		case s == SinkGroupMultiAgg:
+			if _, err := vp.EmitAMD64GroupMultiAgg(); err != nil {
+				t.Fatalf("sink %s EmitAMD64GroupMultiAgg failed: %v", sm.Name, err)
 			}
 			if _, err := vp.EmitAMD64(); err == nil {
 				t.Fatalf("sink %s EmitAMD64 unexpectedly succeeded", sm.Name)

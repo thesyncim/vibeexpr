@@ -5,6 +5,11 @@ pure, branch-bounded SQL expression DAGs into native ARM64 (NEON) and AMD64
 (AVX2) machine code with strict W^X memory protection, static instruction
 verification, and compile-time differential oracle self-checks.
 
+- [v0.4.0 SOTA Engine, Int128 & StringView16](v0.4.0-sota.md) — wide 32-col
+  IR, NEON/AVX2/AVX-512 SOTA kernels, IEEE-754 Float64 optimizer, grouped
+  multi-agg, `CompileInt128`, `CompileStrView16`, W^X `CompileBatch` slabs,
+  `vibemem` off-heap scratch, shared `vibekit/cpufeatures`, and M4 Max
+  benchmarks.
 - [Architecture & Specification](architecture.md) — execution targets, IR &
   3VL NULL rules, `batchArgs` ABI layout, register contracts, security
   verification pipeline, and `unsafe` isolation boundaries.

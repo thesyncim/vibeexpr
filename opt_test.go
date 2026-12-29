@@ -304,8 +304,8 @@ func TestOptAndPartialEvalDifferential50K(t *testing.T) {
 		totalChecks++
 	}
 
-	if totalChecks < 40_000 {
-		t.Fatalf("expected >= 40,000 opt+zonemap+inset differential checks, got %d", totalChecks)
+	if minChecks := scaleRaceIters(40_000); totalChecks < minChecks {
+		t.Fatalf("expected >= %d opt+zonemap+inset differential checks, got %d", minChecks, totalChecks)
 	}
 	t.Logf("%d opt+zonemap+inset differential checks passed 100%% (BlockSkip=%d, BlockAllMatch=%d, OpInBitset64=%d)", totalChecks, skips, allMatches, inSetCollapsed)
 }

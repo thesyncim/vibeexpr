@@ -85,7 +85,7 @@ func TestAMD64SOTAVerifierNegative(t *testing.T) {
 		{"vpsllq_dst_ymm8", 8, 1, 6, 3},
 		{"vpsllq_rm_ymm8", 1, 8, 6, 3},
 		{"vpsllq_ext_0", 1, 2, 0, 3},
-		{"vpsllq_ext_2", 1, 2, 2, 3},
+		{"vpsllq_ext_3", 1, 2, 3, 3},
 		{"vpsllq_ext_7", 1, 2, 7, 3},
 		{"vpsllq_ext_14", 1, 2, 14, 3},
 		{"vpsllq_imm_64", 1, 2, 6, 64},
@@ -513,13 +513,22 @@ func TestAMD64AVX2NullableParityAnd3VL(t *testing.T) {
 		}
 	}
 
-	// Rejection tests: unsupported op (OpMul), unsupported sink (SinkHashGroupSum), register exhaustion.
+	// Rejection tests: unsupported op (OpHashMix64), unsupported sink (SinkHashGroupSum), register exhaustion.
+	{
+		vp := mustBuildVP(t, 2, func(b *Builder) (SinkKind, int32, int32) {
+			return SinkSumI64, -1, b.Unary(OpHashMix64, b.Col(0))
+		})
+		if _, err := vp.EmitAMD64AVX2Nullable(); !errors.Is(err, ErrUnsupported) || err.Error() == ErrUnsupported.Error() {
+			t.Fatalf("expected descriptive ErrUnsupported for OpHashMix64, got %v", err)
+		}
+	}
+	// OpMul is now natively supported in EmitAMD64AVX2Nullable.
 	{
 		vp := mustBuildVP(t, 2, func(b *Builder) (SinkKind, int32, int32) {
 			return SinkSumI64, -1, b.Binary(OpMul, b.Col(0), b.Col(1))
 		})
-		if _, err := vp.EmitAMD64AVX2Nullable(); !errors.Is(err, ErrUnsupported) || err.Error() == ErrUnsupported.Error() {
-			t.Fatalf("expected descriptive ErrUnsupported for OpMul, got %v", err)
+		if _, err := vp.EmitAMD64AVX2Nullable(); err != nil {
+			t.Fatalf("expected OpMul to succeed in EmitAMD64AVX2Nullable, got %v", err)
 		}
 	}
 	{

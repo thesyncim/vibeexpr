@@ -84,9 +84,26 @@ func TestAllBackendsCoverAllOpsAndSinks(t *testing.T) {
 			if _, err := vp.EmitAMD64MultiAgg(); err != nil {
 				t.Fatalf("sink %s EmitAMD64MultiAgg failed: %v", sm.Name, err)
 			}
-		case s == SinkHashGroupMultiAgg || s == SinkGroupMultiAgg:
-			// Native emitters for grouped multi-agg are added in Phase 1 (Lanes S2 & S4)
-			// and wired in Phase 2; Phase 0 verifies full IR/oracle/wire/ABI coverage.
+		case s == SinkHashGroupMultiAgg:
+			if _, _, _, err := vp.EmitARM64HashMultiAgg(); err != nil {
+				t.Fatalf("sink %s EmitARM64HashMultiAgg failed: %v", sm.Name, err)
+			}
+			if _, err := vp.EmitAMD64HashMultiAgg(); err != nil {
+				t.Fatalf("sink %s EmitAMD64HashMultiAgg failed: %v", sm.Name, err)
+			}
+			if _, _, err := vp.EmitARM64(); err == nil {
+				t.Fatalf("sink %s EmitARM64 unexpectedly succeeded in scalar emitter", sm.Name)
+			}
+			if _, err := vp.EmitAMD64(); err == nil {
+				t.Fatalf("sink %s EmitAMD64 unexpectedly succeeded in scalar emitter", sm.Name)
+			}
+		case s == SinkGroupMultiAgg:
+			if _, _, err := vp.EmitARM64GroupMultiAgg(); err != nil {
+				t.Fatalf("sink %s EmitARM64GroupMultiAgg failed: %v", sm.Name, err)
+			}
+			if _, err := vp.EmitAMD64GroupMultiAgg(); err != nil {
+				t.Fatalf("sink %s EmitAMD64GroupMultiAgg failed: %v", sm.Name, err)
+			}
 			if _, _, err := vp.EmitARM64(); err == nil {
 				t.Fatalf("sink %s EmitARM64 unexpectedly succeeded in scalar emitter", sm.Name)
 			}

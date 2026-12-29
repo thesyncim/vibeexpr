@@ -77,10 +77,6 @@ func (a *x64Asm) vextractf128(xd, ys, imm uint8) {
 	a.vex3(vexMap0F3A, 0, 0, 1, vexPP66, ys, 0, xd)
 	a.emit(0x19, modrm(3, ys, xd), imm&1)
 }
-func (a *x64Asm) vblendvpd(yd, yn, ym, mask uint8) {
-	a.vex3(vexMap0F3A, 0, yn, 1, vexPP66, yd, 0, ym)
-	a.emit(0x4B, modrm(3, yd, ym), (mask&0xF)<<4)
-}
 
 func x64F64CmpPred(op Op) uint8 {
 	switch op {
