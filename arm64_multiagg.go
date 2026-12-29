@@ -63,7 +63,7 @@ func (vp *VerifiedProgram) isNEONMultiAggEligible() bool {
 	for _, n := range p.Nodes {
 		switch n.Op {
 		case OpColRef, OpConstI64, OpParamI64,
-			OpAdd, OpSub, OpBitAnd, OpBitOr, OpBitXor,
+			OpAdd, OpSub, OpMul, OpBitAnd, OpBitOr, OpBitXor,
 			OpNeg, OpAbs, OpEq, OpNe, OpLt, OpLe, OpGt, OpGe,
 			OpAnd, OpOr, OpNot, OpSelect, OpBetween:
 		case OpShl, OpShr:
@@ -74,7 +74,46 @@ func (vp *VerifiedProgram) isNEONMultiAggEligible() bool {
 			return false
 		}
 	}
-	return true
+	extraRegs := vp.multiAggNEONExtraRegs()
+	return len(p.Nodes)+activeAggs+extraRegs <= 22
+}
+
+// multiAggNEONExtraRegs counts extra vector registers (beyond node regs, agg
+// accumulators, vScr, and vCnt) needed for OpMul scratch and hoisted UZP parts.
+func (vp *VerifiedProgram) multiAggNEONExtraRegs() int {
+	nodes := vp.Program.Nodes
+	needScr := 0
+	var seen [MaxOps]bool
+	extra := 0
+	for _, n := range nodes {
+		if n.Op != OpMul {
+			continue
+		}
+		aB := nodes[n.A].Op == OpConstI64 || nodes[n.A].Op == OpParamI64
+		bB := nodes[n.B].Op == OpConstI64 || nodes[n.B].Op == OpParamI64
+		if aB != bB {
+			cIdx := n.B
+			if aB {
+				cIdx = n.A
+			}
+			if !seen[cIdx] {
+				seen[cIdx] = true
+				extra++
+				hiZero := nodes[cIdx].Op == OpConstI64 && uint64(nodes[cIdx].Imm) <= 0xFFFFFFFF
+				if !hiZero {
+					extra++
+				}
+			}
+			if needScr < 1 {
+				needScr = 1 // vScr is t0; need 1 more (t1)
+			}
+		} else {
+			if needScr < 2 {
+				needScr = 2 // vScr is t0; need 2 more (t1, t2)
+			}
+		}
+	}
+	return extra + needScr
 }
 
 func (vp *VerifiedProgram) emitARM64MultiAggNEON() ([]uint32, []byte, error) {
@@ -107,7 +146,8 @@ func (vp *VerifiedProgram) emitARM64MultiAggNEON() ([]uint32, []byte, error) {
 			activeAggs++
 		}
 	}
-	dual := len(nodes)+2*activeAggs <= 22
+	extraRegs := vp.multiAggNEONExtraRegs()
+	dual := len(nodes)+2*activeAggs+extraRegs <= 22
 	var vAgg1 [MaxAggs]uint32
 	var vAgg2 [MaxAggs]uint32
 	nextPool := len(nodes)
@@ -126,6 +166,54 @@ func (vp *VerifiedProgram) emitARM64MultiAggNEON() ([]uint32, []byte, error) {
 			vAgg2[ai] = a64VecPool[nextPool]
 			nextPool++
 		}
+	}
+	// Allocate OpMul scratch (t1, optional t2; vScr serves as t0) and hoisted UZP1/UZP2 parts.
+	var mulScr1, mulScr2 uint32
+	var mulConstLo [MaxOps]int8
+	var mulConstHi [MaxOps]int8
+	var mulConstHiZero [MaxOps]bool
+	for i := range mulConstLo {
+		mulConstLo[i] = -1
+		mulConstHi[i] = -1
+	}
+	needMulScr := 0
+	for _, n := range nodes {
+		if n.Op != OpMul {
+			continue
+		}
+		aB := nodes[n.A].Op == OpConstI64 || nodes[n.A].Op == OpParamI64
+		bB := nodes[n.B].Op == OpConstI64 || nodes[n.B].Op == OpParamI64
+		if aB != bB {
+			cIdx := n.B
+			if aB {
+				cIdx = n.A
+			}
+			if mulConstLo[cIdx] < 0 {
+				mulConstLo[cIdx] = int8(a64VecPool[nextPool])
+				nextPool++
+				hiZero := nodes[cIdx].Op == OpConstI64 && uint64(nodes[cIdx].Imm) <= 0xFFFFFFFF
+				mulConstHiZero[cIdx] = hiZero
+				if !hiZero {
+					mulConstHi[cIdx] = int8(a64VecPool[nextPool])
+					nextPool++
+				}
+			}
+			if needMulScr < 1 {
+				needMulScr = 1
+			}
+		} else {
+			if needMulScr < 2 {
+				needMulScr = 2
+			}
+		}
+	}
+	if needMulScr >= 1 {
+		mulScr1 = a64VecPool[nextPool]
+		nextPool++
+	}
+	if needMulScr >= 2 {
+		mulScr2 = a64VecPool[nextPool]
+		nextPool++
 	}
 	vCnt2 := int8(-1)
 	if dual && p.FilterNode >= 0 && nextPool < 22 {
@@ -183,6 +271,12 @@ func (vp *VerifiedProgram) emitARM64MultiAggNEON() ([]uint32, []byte, error) {
 			a.ldrOff(a64TmpA, a64Args, offParams+uint32(n.Imm)*8)
 			a.dup2D(vd, a64TmpA)
 		}
+		if mulConstLo[i] >= 0 {
+			a.neonUzp14S(uint32(mulConstLo[i]), vd, vd)
+		}
+		if mulConstHi[i] >= 0 {
+			a.neonUzp24S(uint32(mulConstHi[i]), vd, vd)
+		}
 	}
 
 	// Initialize shared count and per-agg accumulators.
@@ -230,6 +324,22 @@ func (vp *VerifiedProgram) emitARM64MultiAggNEON() ([]uint32, []byte, error) {
 				a.neonAdd2D(vd, nodeVReg(int(n.A)), nodeVReg(int(n.B)))
 			case OpSub:
 				a.neonSub2D(vd, nodeVReg(int(n.A)), nodeVReg(int(n.B)))
+			case OpMul:
+				aB := nodes[n.A].Op == OpConstI64 || nodes[n.A].Op == OpParamI64
+				bB := nodes[n.B].Op == OpConstI64 || nodes[n.B].Op == OpParamI64
+				if aB != bB {
+					cIdx, vIdx := n.B, n.A
+					if aB {
+						cIdx, vIdx = n.A, n.B
+					}
+					var bHi uint32
+					if mulConstHi[cIdx] >= 0 {
+						bHi = uint32(mulConstHi[cIdx])
+					}
+					a.emitNEONMulByParts2D(vd, nodeVReg(int(vIdx)), uint32(mulConstLo[cIdx]), bHi, mulConstHiZero[cIdx], vScr, mulScr1)
+				} else {
+					a.emitNEONMul2D(vd, nodeVReg(int(n.A)), nodeVReg(int(n.B)), vScr, mulScr1, mulScr2)
+				}
 			case OpBitAnd, OpAnd:
 				a.neonAnd16B(vd, nodeVReg(int(n.A)), nodeVReg(int(n.B)))
 			case OpBitOr, OpOr:
@@ -340,6 +450,27 @@ func (vp *VerifiedProgram) emitARM64MultiAggNEON() ([]uint32, []byte, error) {
 
 	// Main vector loop: 4-row unrolled dual-acc when register budget permits, else 2-row.
 	vecHead := a.pos()
+	if dual {
+		hasHoistedCol := false
+		for c := range p.NumCols {
+			if colReg[c] >= 0 {
+				hasHoistedCol = true
+				break
+			}
+		}
+		if hasHoistedCol {
+			a.addImm(a64TmpA, a64Row, neonPrefetchRows)
+			a.cmp(a64TmpA, a64Count)
+			skipPF := a.pos()
+			a.bCond(a64CondGE, 0)
+			for c := range p.NumCols {
+				if colReg[c] >= 0 {
+					a.prfmL1KeepIdx(uint32(colReg[c]), a64TmpA)
+				}
+			}
+			a.patchBCond(skipPF, a64CondGE, a.pos())
+		}
+	}
 	emitPair(0, false)
 	if dual {
 		emitPair(2, true)
