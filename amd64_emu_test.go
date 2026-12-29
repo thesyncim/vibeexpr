@@ -690,7 +690,23 @@ func runAMD64Emu(code []byte, m *emuMem) error {
 				val := ymms[rm][0]
 				ymms[reg] = [4]uint64{val, val, val, val}
 				ymmDirty = true
-			case mmmmm == vexMap0F && w == 0 && l == 1 && pp == vexPP66: // VPADDQ/VPSUBQ/VPAND/VPOR/VPXOR
+			case mmmmm == vexMap0F && w == 0 && l == 1 && pp == vexPP66 && op == 0x73: // VPSLLQ yd(vvvv), ym(rm), imm8
+				imm := code[pc+5]
+				nextPC = pc + 6
+				if reg != 6 || imm > 63 {
+					return fmt.Errorf("sandbox trap: invalid VPSLLQ ext=%d imm=%d at pc=%d", reg, imm, pc)
+				}
+				if err := checkYMM(vvvv); err != nil {
+					return err
+				}
+				if err := checkYMM(rm); err != nil {
+					return err
+				}
+				for lane := range 4 {
+					ymms[vvvv][lane] = ymms[rm][lane] << imm
+				}
+				ymmDirty = true
+			case mmmmm == vexMap0F && w == 0 && l == 1 && pp == vexPP66: // VPADDQ/VPSUBQ/VPAND/VPANDN/VPOR/VPXOR
 				if err := checkYMM(reg); err != nil {
 					return err
 				}
@@ -709,6 +725,8 @@ func runAMD64Emu(code []byte, m *emuMem) error {
 						ymms[reg][lane] = a - b
 					case 0xDB:
 						ymms[reg][lane] = a & b
+					case 0xDF:
+						ymms[reg][lane] = (^a) & b
 					case 0xEB:
 						ymms[reg][lane] = a | b
 					case 0xEF:
@@ -841,8 +859,30 @@ func runAMD64Emu(code []byte, m *emuMem) error {
 		if op == 0x0F {
 			op2 := code[pos]
 			modrm := code[pos+1]
+			mod := modrm >> 6
 			reg := (rexR << 3) | ((modrm >> 3) & 7)
 			rm := (rexB << 3) | (modrm & 7)
+			if op2 == 0x18 { // PREFETCHT0 [base + idx*8]
+				sib := code[pos+2]
+				base := (rexB << 3) | (sib & 7)
+				idx := (rexX << 3) | ((sib >> 3) & 7)
+				scale := uint(sib >> 6)
+				if mod != 0 || reg != 1 || (modrm&7) != 4 || scale != 3 {
+					return fmt.Errorf("sandbox trap: invalid PREFETCHT0 mod=%d ext=%d scale=%d at pc=%d", mod, reg, scale, pc)
+				}
+				if err := checkAllowed(base); err != nil {
+					return err
+				}
+				if err := checkAllowed(idx); err != nil {
+					return err
+				}
+				addr := regs[base] + (regs[idx] << scale)
+				if _, err := m.readU64(addr); err != nil {
+					return fmt.Errorf("PREFETCHT0 OOB at pc=%d: %w", pc, err)
+				}
+				pc = pos + 3
+				continue
+			}
 			if err := checkAllowed(reg); err != nil {
 				return err
 			}

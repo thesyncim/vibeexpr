@@ -615,11 +615,22 @@ func decodeX64VEX3(code []byte, pos int) (x64Inst, int, error) {
 			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d invalid VPBROADCASTQ dst=%d src=%d", ErrVerifyRejected, start, reg, rm)
 		}
 
-	// VPADDQ, VPSUBQ, VPAND, VPOR, VPXOR
+	// VPADDQ, VPSUBQ, VPAND, VPANDN, VPOR, VPXOR
 	case mmmmm == vexMap0F && w == 0 && l == 1 && pp == vexPP66 &&
-		(op == 0xD4 || op == 0xFB || op == 0xDB || op == 0xEB || op == 0xEF):
+		(op == 0xD4 || op == 0xFB || op == 0xDB || op == 0xDF || op == 0xEB || op == 0xEF):
 		if mod != 3 || reg > 7 || vvvv > 7 || rm > 7 {
 			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d AVX2 ALU uses forbidden YMM (d=%d v=%d m=%d)", ErrVerifyRejected, start, reg, vvvv, rm)
+		}
+
+	// VPSLLQ yd(vvvv), ym(rm), imm8 (modrm.reg must be 6, imm8 <= 63)
+	case mmmmm == vexMap0F && w == 0 && l == 1 && pp == vexPP66 && op == 0x73:
+		if pos+6 > len(code)-1 {
+			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d truncated VPSLLQ", ErrVerifyRejected, start)
+		}
+		imm := code[pos+5]
+		end = pos + 6
+		if mod != 3 || reg != 6 || vvvv > 7 || rm > 7 || imm > 63 {
+			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d invalid VPSLLQ (dst=%d src=%d ext=%d imm=%d)", ErrVerifyRejected, start, vvvv, rm, reg, imm)
 		}
 
 	// VPCMPEQQ, VPCMPGTQ

@@ -5,15 +5,16 @@ import (
 	"fmt"
 )
 
+func (a *x64Asm) prefetcht0SIB(base, idx uint8) {
+	a.emit(rex(0, 0, idx, base), 0x0F, 0x18, modrm(0, 1, 4), (3<<6)|((idx&7)<<3)|(base&7))
+}
+
 // EmitAMD64Hash compiles a verified SinkHashGroupSum or SinkHashGroupMinMaxSumCount
 // program into AMD64 machine code with a bounded linear-probing loop (step < hashCap),
 // verified by VerifyAMD64HashCode. Uses caller-saved registers {RAX, RCX, RDX, RSI, RDI, R8..R11}.
 func (vp *VerifiedProgram) EmitAMD64Hash() ([]byte, error) {
 	if vp == nil || (vp.Program.Sink != SinkHashGroupSum && vp.Program.Sink != SinkHashGroupMinMaxSumCount) {
 		return nil, ErrInvalidIR
-	}
-	if vp.Program.HasGroupCol2 {
-		return nil, ErrUnsupported
 	}
 	p := &vp.Program
 	isMinMax := p.Sink == SinkHashGroupMinMaxSumCount
@@ -44,7 +45,7 @@ func (vp *VerifiedProgram) EmitAMD64Hash() ([]byte, error) {
 		}
 	}
 
-	skipFiltN, skipFiltF, skipVal, skipGrpN := -1, -1, -1, -1
+	skipFiltN, skipFiltF, skipVal, skipGrpN, skipGrp2N := -1, -1, -1, -1, -1
 	if p.FilterNode >= 0 {
 		a.getNull(x64RAX, p.FilterNode)
 		a.testRR(x64RAX, x64RAX)
@@ -59,19 +60,34 @@ func (vp *VerifiedProgram) EmitAMD64Hash() ([]byte, error) {
 
 	gc := uint32(p.GroupCol)
 	skipGrpN = a.emitGroupNullCheck(gc)
+	if p.HasGroupCol2 {
+		skipGrp2N = a.emitGroupNullCheck(uint32(p.GroupCol2))
+	}
 
-	// Both null checks passed: R10 (step) and R11 (slot) are free.
-	// Load key into RCX, compute SplitMix64(key) & (hashCap-1) into R11.
+	// Null checks passed: R10 (step) and R11 (slot) are free.
+	// Load key into RCX, compute SplitMix64(key) [or HashMix64(key ^ HashMix64(key2))] & (hashCap-1) into R11.
 	a.loadDisp32(x64R9, x64RDI, offCols+gc*8)
 	a.loadIdx8(x64RCX, x64R9, x64RSI)
-	a.movRR(x64RAX, x64RCX)
-	a.emitSplitMix64(x64RAX, x64RDX)
+	if p.HasGroupCol2 {
+		a.loadDisp32(x64R9, x64RDI, offCols+uint32(p.GroupCol2)*8)
+		a.loadIdx8(x64RAX, x64R9, x64RSI)
+		a.emitSplitMix64(x64RAX, x64RDX)
+		a.xorRR(x64RAX, x64RCX)
+		a.emitSplitMix64(x64RAX, x64RDX)
+	} else {
+		a.movRR(x64RAX, x64RCX)
+		a.emitSplitMix64(x64RAX, x64RDX)
+	}
 	a.loadDisp32(x64RDX, x64RDI, offHashCap)
 	a.movImm64(x64R10, -1)
 	a.addRR(x64RDX, x64R10)
 	a.andRR(x64RAX, x64RDX)
 	a.movRR(x64R11, x64RAX) // slot
 	a.xorRR(x64R10, x64R10) // step = 0
+
+	// Prefetch initial HashKeys[slot] line while probing HashCounts[slot].
+	a.loadDisp32(x64R9, x64RDI, offHashKeysPtr)
+	a.prefetcht0SIB(x64R9, x64R11)
 
 	probeHead := len(a.b)
 	a.loadDisp32(x64R9, x64RDI, offHashCountsPtr)
@@ -82,8 +98,27 @@ func (vp *VerifiedProgram) EmitAMD64Hash() ([]byte, error) {
 	a.loadDisp32(x64R9, x64RDI, offHashKeysPtr)
 	a.loadIdx8(x64RAX, x64R9, x64R11)
 	a.cmpRR(x64RAX, x64RCX)
-	matchJmp := a.jccRel32(x64CondE)
+	matchJmp := -1
+	missK1 := -1
+	missK2 := -1
+	if p.HasGroupCol2 {
+		missK1 = a.jccRel32(x64CondNE)
+		a.loadDisp32(x64R9, x64RDI, offCols+uint32(p.GroupCol2)*8)
+		a.loadIdx8(x64RDX, x64R9, x64RSI)
+		a.loadDisp32(x64R9, x64RDI, offHashKeys2Ptr)
+		a.loadIdx8(x64RAX, x64R9, x64R11)
+		a.cmpRR(x64RAX, x64RDX)
+		matchJmp = a.jccRel32(x64CondE)
+		missK2 = a.jmpRel32()
+	} else {
+		matchJmp = a.jccRel32(x64CondE)
+	}
 
+	nextProbe := len(a.b)
+	if missK1 >= 0 {
+		a.patchRel32(missK1, nextProbe)
+		a.patchRel32(missK2, nextProbe)
+	}
 	// slot = (slot + 1) & (hashCap - 1)
 	a.addImm1(x64R11)
 	a.loadDisp32(x64RDX, x64RDI, offHashCap)
@@ -101,10 +136,16 @@ func (vp *VerifiedProgram) EmitAMD64Hash() ([]byte, error) {
 	a.storeDisp32(x64RDI, x64RAX, offHashOverflow)
 	jmpDone1 := a.jmpRel32()
 
-	// Empty slot: insert (key, val, [min=val, max=val], count=1), increment HashGroups & record HashTouched.
+	// Empty slot: insert (key, [key2], val, [min=val, max=val], count=1), increment HashGroups & record HashTouched.
 	a.patchRel32(emptyJmp, len(a.b))
 	a.loadDisp32(x64R9, x64RDI, offHashKeysPtr)
 	a.storeIdx8(x64R9, x64R11, x64RCX)
+	if p.HasGroupCol2 {
+		a.loadDisp32(x64R9, x64RDI, offCols+uint32(p.GroupCol2)*8)
+		a.loadIdx8(x64RAX, x64R9, x64RSI)
+		a.loadDisp32(x64R9, x64RDI, offHashKeys2Ptr)
+		a.storeIdx8(x64R9, x64R11, x64RAX)
+	}
 	a.loadNode(x64RAX, p.ValueNode)
 	a.loadDisp32(x64R9, x64RDI, offHashSumsPtr)
 	a.storeIdx8(x64R9, x64R11, x64RAX)
@@ -164,7 +205,7 @@ func (vp *VerifiedProgram) EmitAMD64Hash() ([]byte, error) {
 	a.emitIncOutCount()
 
 	nextRow := len(a.b)
-	for _, j := range []int{skipFiltN, skipFiltF, skipVal, skipGrpN, jmpDone1, jmpDone2} {
+	for _, j := range []int{skipFiltN, skipFiltF, skipVal, skipGrpN, skipGrp2N, jmpDone1, jmpDone2} {
 		if j >= 0 {
 			a.patchRel32(j, nextRow)
 		}
@@ -302,6 +343,23 @@ func VerifyAMD64HashCode(code []byte) error {
 			mod := code[pos+1] >> 6
 			reg := (rexR << 3) | ((code[pos+1] >> 3) & 7)
 			rm := (rexB << 3) | (code[pos+1] & 7)
+			if op2 == 0x18 {
+				// PREFETCHT0 [R9 + idx*8] (0F 18 /1 + SIB, scale=3)
+				if pos+3 > len(code)-1 {
+					return fmt.Errorf("%w: pc=%d truncated PREFETCHT0", ErrVerifyRejected, start)
+				}
+				mbyte := code[pos+1]
+				sib := code[pos+2]
+				pos += 3
+				base := (rexB << 3) | (sib & 7)
+				idx := (rexX << 3) | ((sib >> 3) & 7)
+				scale := sib >> 6
+				if mod != 0 || reg != 1 || (mbyte&7) != 4 || base != x64R9 || !x64AllowedReg(idx) || scale != 3 {
+					return fmt.Errorf("%w: pc=%d invalid PREFETCHT0 (mod=%d ext=%d base=R%d idx=R%d scale=%d)", ErrVerifyRejected, start, mod, reg, base, idx, scale)
+				}
+				insts = append(insts, x64Inst{pc: start, next: pos, kind: x64KindDerefSIB, src: base})
+				continue
+			}
 			pos += 2
 			if mod != 3 || !x64AllowedReg(reg) || !x64AllowedReg(rm) {
 				return fmt.Errorf("%w: pc=%d invalid 0F modrm", ErrVerifyRejected, start)
