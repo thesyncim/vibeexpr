@@ -11,14 +11,14 @@ import (
 const (
 	// MaxOps bounds the number of SSA nodes in one expression DAG.
 	MaxOps = 128
-	// MaxCols bounds the number of input int64 columns referenced by a program.
-	MaxCols = 8
+	// MaxCols bounds the number of input int64/float64 columns referenced by a program.
+	MaxCols = 32
 	// MaxBitsets bounds the number of multi-bitmap slots probed by OpBitsetSlot.
 	MaxBitsets = 8
 	// MaxParams bounds the number of runtime scalar parameter slots per program.
-	MaxParams = 8
+	MaxParams = 16
 	// MaxAggs bounds the number of fused aggregates in a SinkMultiAgg program.
-	MaxAggs = 8
+	MaxAggs = 16
 	// MaxGroups bounds the cardinality of SinkGroupCodeSum hash-free code tables.
 	MaxGroups = 65536
 	// MorselRows is the chunk size executed per native entry so Go safepoints
@@ -333,14 +333,16 @@ type Node struct {
 // Program describes a pure leaf expression DAG and its aggregation/filter sink.
 // Node indices must be strictly topological (every operand < its user).
 type Program struct {
-	Nodes      []Node
-	NumCols    int
-	FilterNode int       // -1 means all rows pass
-	ValueNode  int       // -1 if unused (e.g. SinkCount / SinkFilterIndices / SinkMultiAgg)
-	GroupCol   int       // column index for SinkGroupCodeSum (-1 if unused)
-	MaxGroups  int       // 1..MaxGroups for SinkGroupCodeSum
-	Sink       SinkKind  // reduction or output sink
-	Aggs       []AggSpec // required (1..MaxAggs) for SinkMultiAgg
+	Nodes        []Node
+	NumCols      int
+	FilterNode   int       // -1 means all rows pass
+	ValueNode    int       // -1 if unused (e.g. SinkCount / SinkFilterIndices / SinkMultiAgg)
+	GroupCol     int       // column index for SinkGroupCodeSum (-1 if unused)
+	GroupCol2    int       // optional second grouping column when HasGroupCol2 is true
+	HasGroupCol2 bool      // enables 2-column composite key on hash-group sinks
+	MaxGroups    int       // 1..MaxGroups for SinkGroupCodeSum
+	Sink         SinkKind  // reduction or output sink
+	Aggs         []AggSpec // required (1..MaxAggs) for SinkMultiAgg
 }
 
 // EvalInput supplies borrowed columnar buffers and optional output slices.
@@ -351,7 +353,7 @@ type EvalInput struct {
 	Cols            [MaxCols][]int64
 	F64Cols         [MaxCols][]float64   // optional float64 columns for OpF64ColRef
 	ColNulls        [MaxCols][]uint64    // optional LSB-first 64-bit word null masks (1 = NULL)
-	ColNoNullMask   uint8                // optional storage hint: bit c=1 guarantees ColNulls[c] has zero set bits
+	ColNoNullMask   uint32               // optional storage hint: bit c=1 guarantees ColNulls[c] has zero set bits
 	ParamsI64       [MaxParams]int64     // runtime int64 scalar parameters for OpParamI64
 	ParamsF64       [MaxParams]float64   // runtime float64 scalar parameters for OpParamF64
 	Bitset          []uint64             // read-only semi-join bitmap for OpBitsetLookup
@@ -364,6 +366,7 @@ type EvalInput struct {
 	GroupMins       []int64              // required for SinkGroupMinMaxSumCount
 	GroupMaxs       []int64              // required for SinkGroupMinMaxSumCount
 	HashKeys        []int64              // power-of-2 flat table for SinkHashGroupSum / SinkHashGroupMinMaxSumCount
+	HashKeys2       []int64              // optional second key column when Program.HasGroupCol2 is true
 	HashSums        []int64              // power-of-2 sums for SinkHashGroupSum / SinkHashGroupMinMaxSumCount
 	HashCounts      []uint64             // power-of-2 counts (0 = empty sentinel, no reserved key!)
 	HashMins        []int64              // power-of-2 mins for SinkHashGroupMinMaxSumCount
@@ -399,87 +402,89 @@ type EvalResult struct {
 type batchArgs struct {
 	RowCount        uint64              // offset 0
 	RowBase         uint64              // offset 8
-	Cols            [MaxCols]uintptr    // offset 16 (64 B)
-	ColNulls        [MaxCols]uintptr    // offset 80 (64 B)
-	OutCount        uint64              // offset 144
-	OutSum          int64               // offset 152
-	OutMin          int64               // offset 160
-	OutMax          int64               // offset 168
-	OutIndices      uintptr             // offset 176
-	GroupSums       uintptr             // offset 184
-	GroupCounts     uintptr             // offset 192
-	MaxGroups       uint64              // offset 200
-	Spill           uintptr             // offset 208
-	NullFlagPtr     uintptr             // offset 216 (optional [MaxOps]uint64? unused when bitmask)
-	ColHasNull      uint64              // offset 224 (bit c = 1 iff ColNulls[c] != 0)
-	HasMin          uint64              // offset 232 (1 iff OutMin/OutMax initialized)
-	GroupMins       uintptr             // offset 240
-	GroupMaxs       uintptr             // offset 248
-	BitsetPtr       uintptr             // offset 256 (read-only semi-join bitmap)
-	BitsetBits      uint64              // offset 264 (bounds limit in bits)
-	F64Cols         [MaxCols]uintptr    // offset 272 (64 B)
-	HashKeysPtr     uintptr             // offset 336 (SinkHashGroupSum)
-	HashSumsPtr     uintptr             // offset 344 (SinkHashGroupSum)
-	HashCountsPtr   uintptr             // offset 352 (SinkHashGroupSum)
-	HashCap         uint64              // offset 360 (power of 2)
-	HashOverflow    uint64              // offset 368 (1 if table full)
-	OutI64Ptr       uintptr             // offset 376 (SinkProjectI64)
-	OutF64Ptr       uintptr             // offset 384 (SinkProjectF64)
-	OutNullsPtr     uintptr             // offset 392 (optional SinkProjectI64/F64 null bitmap)
-	OutBitmaskPtr   uintptr             // offset 400 (SinkFilterBitmask)
-	BitsetSlotsPtr  [MaxBitsets]uintptr // offset 408 (64 B, OpBitsetSlot)
-	BitsetSlotsBits [MaxBitsets]uint64  // offset 472 (64 B, OpBitsetSlot)
-	Params          [MaxParams]uint64   // offset 536 (64 B, OpParamI64/OpParamF64)
-	HashGroups      uint64              // offset 600 (incremental distinct group count)
-	HashTouchedPtr  uintptr             // offset 608 (optional []uint32 touched-slot log)
-	HashTouchedLen  uint64              // offset 616
-	HashTouchedCap  uint64              // offset 624
-	HashMinsPtr     uintptr             // offset 632 (SinkHashGroupMinMaxSumCount)
-	HashMaxsPtr     uintptr             // offset 640 (SinkHashGroupMinMaxSumCount)
-	MultiAggOutPtr  uintptr             // offset 648 ([MaxAggs]multiAggSlot)
+	Cols            [MaxCols]uintptr    // offset 16 (256 B)
+	ColNulls        [MaxCols]uintptr    // offset 272 (256 B)
+	OutCount        uint64              // offset 528
+	OutSum          int64               // offset 536
+	OutMin          int64               // offset 544
+	OutMax          int64               // offset 552
+	OutIndices      uintptr             // offset 560
+	GroupSums       uintptr             // offset 568
+	GroupCounts     uintptr             // offset 576
+	MaxGroups       uint64              // offset 584
+	Spill           uintptr             // offset 592
+	NullFlagPtr     uintptr             // offset 600 (unused when bitmask)
+	ColHasNull      uint64              // offset 608 (bit c = 1 iff ColNulls[c] != 0)
+	HasMin          uint64              // offset 616 (1 iff OutMin/OutMax initialized)
+	GroupMins       uintptr             // offset 624
+	GroupMaxs       uintptr             // offset 632
+	BitsetPtr       uintptr             // offset 640 (read-only semi-join bitmap)
+	BitsetBits      uint64              // offset 648 (bounds limit in bits)
+	F64Cols         [MaxCols]uintptr    // offset 656 (256 B)
+	HashKeysPtr     uintptr             // offset 912 (SinkHashGroupSum)
+	HashSumsPtr     uintptr             // offset 920 (SinkHashGroupSum)
+	HashCountsPtr   uintptr             // offset 928 (SinkHashGroupSum)
+	HashCap         uint64              // offset 936 (power of 2)
+	HashOverflow    uint64              // offset 944 (1 if table full)
+	OutI64Ptr       uintptr             // offset 952 (SinkProjectI64)
+	OutF64Ptr       uintptr             // offset 960 (SinkProjectF64)
+	OutNullsPtr     uintptr             // offset 968 (optional SinkProjectI64/F64 null bitmap)
+	OutBitmaskPtr   uintptr             // offset 976 (SinkFilterBitmask)
+	BitsetSlotsPtr  [MaxBitsets]uintptr // offset 984 (64 B, OpBitsetSlot)
+	BitsetSlotsBits [MaxBitsets]uint64  // offset 1048 (64 B, OpBitsetSlot)
+	Params          [MaxParams]uint64   // offset 1112 (128 B, OpParamI64/OpParamF64)
+	HashGroups      uint64              // offset 1240 (incremental distinct group count)
+	HashTouchedPtr  uintptr             // offset 1248 (optional []uint32 touched-slot log)
+	HashTouchedLen  uint64              // offset 1256
+	HashTouchedCap  uint64              // offset 1264
+	HashMinsPtr     uintptr             // offset 1272 (SinkHashGroupMinMaxSumCount)
+	HashMaxsPtr     uintptr             // offset 1280 (SinkHashGroupMinMaxSumCount)
+	MultiAggOutPtr  uintptr             // offset 1288 ([MaxAggs]multiAggSlot)
+	HashKeys2Ptr    uintptr             // offset 1296 (optional 2nd key column when HasGroupCol2)
 }
 
 const (
 	offRowCount        = 0
 	offRowBase         = 8
 	offCols            = 16
-	offColNulls        = 80
-	offOutCount        = 144
-	offOutSum          = 152
-	offOutMin          = 160
-	offOutMax          = 168
-	offOutIndices      = 176
-	offGroupSums       = 184
-	offGroupCounts     = 192
-	offMaxGroups       = 200
-	offSpill           = 208
-	offColHasNull      = 224
-	offHasMin          = 232
-	offGroupMins       = 240
-	offGroupMaxs       = 248
-	offBitsetPtr       = 256
-	offBitsetBits      = 264
-	offF64Cols         = 272
-	offHashKeysPtr     = 336
-	offHashSumsPtr     = 344
-	offHashCountsPtr   = 352
-	offHashCap         = 360
-	offHashOverflow    = 368
-	offOutI64Ptr       = 376
-	offOutF64Ptr       = 384
-	offOutNullsPtr     = 392
-	offOutBitmaskPtr   = 400
-	offBitsetSlotsPtr  = 408
-	offBitsetSlotsBits = 472
-	offParams          = 536
-	offHashGroups      = 600
-	offHashTouchedPtr  = 608
-	offHashTouchedLen  = 616
-	offHashTouchedCap  = 624
-	offHashMinsPtr     = 632
-	offHashMaxsPtr     = 640
-	offMultiAggOutPtr  = 648
-	batchArgsSize      = 656
+	offColNulls        = 272
+	offOutCount        = 528
+	offOutSum          = 536
+	offOutMin          = 544
+	offOutMax          = 552
+	offOutIndices      = 560
+	offGroupSums       = 568
+	offGroupCounts     = 576
+	offMaxGroups       = 584
+	offSpill           = 592
+	offColHasNull      = 608
+	offHasMin          = 616
+	offGroupMins       = 624
+	offGroupMaxs       = 632
+	offBitsetPtr       = 640
+	offBitsetBits      = 648
+	offF64Cols         = 656
+	offHashKeysPtr     = 912
+	offHashSumsPtr     = 920
+	offHashCountsPtr   = 928
+	offHashCap         = 936
+	offHashOverflow    = 944
+	offOutI64Ptr       = 952
+	offOutF64Ptr       = 960
+	offOutNullsPtr     = 968
+	offOutBitmaskPtr   = 976
+	offBitsetSlotsPtr  = 984
+	offBitsetSlotsBits = 1048
+	offParams          = 1112
+	offHashGroups      = 1240
+	offHashTouchedPtr  = 1248
+	offHashTouchedLen  = 1256
+	offHashTouchedCap  = 1264
+	offHashMinsPtr     = 1272
+	offHashMaxsPtr     = 1280
+	offMultiAggOutPtr  = 1288
+	offHashKeys2Ptr    = 1296
+	batchArgsSize      = 1304
 )
 
 // Fingerprint returns a canonical 64-bit xxHash64 digest of the IR program.
@@ -497,6 +502,10 @@ func (p *Program) Fingerprint() uint64 {
 	binary.LittleEndian.PutUint32(buf[16:20], uint32(p.MaxGroups))
 	buf[20] = byte(p.Sink)
 	buf[21] = byte(len(p.Aggs))
+	if p.HasGroupCol2 {
+		buf[22] = 1
+		buf[23] = byte(p.GroupCol2)
+	}
 	binary.LittleEndian.PutUint32(buf[24:28], uint32(len(p.Nodes)))
 	_, _ = d.Write(buf[:28])
 	for i := range p.Nodes {
@@ -529,13 +538,13 @@ func (p *Program) CheckBounds(in *EvalInput) error {
 	if in.RowCount == 0 {
 		return nil
 	}
-	var f64Mask uint8
+	var f64Mask uint32
 	var slotMask uint8
 	usesBitset := false
 	for i := range p.Nodes {
 		switch p.Nodes[i].Op {
 		case OpF64ColRef:
-			f64Mask |= 1 << p.Nodes[i].Col
+			f64Mask |= uint32(1) << uint(p.Nodes[i].Col)
 		case OpBitsetLookup:
 			usesBitset = true
 		case OpBitsetSlot:
@@ -546,13 +555,19 @@ func (p *Program) CheckBounds(in *EvalInput) error {
 			slotMask |= 1 << uint8(s)
 		}
 	}
-	return p.checkBoundsWithMeta(in, (uint8(1)<<uint8(p.NumCols))-1, f64Mask, usesBitset, slotMask)
+	var allCols uint32
+	if p.NumCols >= 32 {
+		allCols = ^uint32(0)
+	} else {
+		allCols = (uint32(1) << uint(p.NumCols)) - 1
+	}
+	return p.checkBoundsWithMeta(in, allCols, f64Mask, usesBitset, slotMask)
 }
 
-func (p *Program) checkBoundsWithMeta(in *EvalInput, usedColMask, f64Mask uint8, usesBitset bool, slotMask uint8) error {
+func (p *Program) checkBoundsWithMeta(in *EvalInput, usedColMask, f64Mask uint32, usesBitset bool, slotMask uint8) error {
 	needWords := (in.RowCount + 63) >> 6
 	for c := range p.NumCols {
-		bit := uint8(1) << uint8(c)
+		bit := uint32(1) << uint(c)
 		if (usedColMask & bit) == 0 {
 			continue
 		}
@@ -603,6 +618,9 @@ func (p *Program) checkBoundsWithMeta(in *EvalInput, usedColMask, f64Mask uint8,
 			len(in.Cols[p.GroupCol]) < in.RowCount {
 			return ErrBounds
 		}
+		if p.HasGroupCol2 && (len(in.HashKeys2) < hc || p.GroupCol2 < 0 || p.GroupCol2 >= p.NumCols || len(in.Cols[p.GroupCol2]) < in.RowCount) {
+			return ErrBounds
+		}
 	case SinkHashGroupMinMaxSumCount:
 		hc := len(in.HashKeys)
 		if hc == 0 || (hc&(hc-1)) != 0 ||
@@ -610,6 +628,9 @@ func (p *Program) checkBoundsWithMeta(in *EvalInput, usedColMask, f64Mask uint8,
 			len(in.HashMins) < hc || len(in.HashMaxs) < hc ||
 			p.GroupCol < 0 || p.GroupCol >= p.NumCols ||
 			len(in.Cols[p.GroupCol]) < in.RowCount {
+			return ErrBounds
+		}
+		if p.HasGroupCol2 && (len(in.HashKeys2) < hc || p.GroupCol2 < 0 || p.GroupCol2 >= p.NumCols || len(in.Cols[p.GroupCol2]) < in.RowCount) {
 			return ErrBounds
 		}
 	case SinkProjectI64:

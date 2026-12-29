@@ -64,18 +64,19 @@ func (e *Engine) Compile(q *Query) (*Plan, error) {
 		return nil, err
 	}
 	return &Plan{
-		compiled:    cp,
-		sink:        cq.prog.Sink,
-		colNames:    cq.colNames,
-		colTypes:    cq.colTypes,
-		numCols:     cq.numCols,
-		paramNames:  cq.paramNames,
-		paramTypes:  cq.paramTypes,
-		numParams:   cq.numParams,
-		aggCount:    cq.aggCount,
-		valueIsF64:  cq.valueIsF64,
-		summary:     cq.summary,
-		groupIsHash: cq.groupIsHash,
+		compiled:     cp,
+		sink:         cq.prog.Sink,
+		colNames:     cq.colNames,
+		colTypes:     cq.colTypes,
+		numCols:      cq.numCols,
+		paramNames:   cq.paramNames,
+		paramTypes:   cq.paramTypes,
+		numParams:    cq.numParams,
+		aggCount:     cq.aggCount,
+		valueIsF64:   cq.valueIsF64,
+		summary:      cq.summary,
+		groupIsHash:  cq.groupIsHash,
+		hasGroupCol2: cq.prog.HasGroupCol2,
 	}, nil
 }
 
@@ -83,18 +84,24 @@ func (e *Engine) Compile(q *Query) (*Plan, error) {
 // All column and parameter names have already been resolved into integer slots;
 // zero maps, zero reflection, and zero string lookups occur during execution.
 type Plan struct {
-	compiled    *exprjit.CompiledProgram
-	sink        exprjit.SinkKind
-	colNames    [exprjit.MaxCols]string
-	colTypes    [exprjit.MaxCols]exprjit.ValueType
-	numCols     int
-	paramNames  [exprjit.MaxParams]string
-	paramTypes  [exprjit.MaxParams]exprjit.ValueType
-	numParams   int
-	aggCount    int
-	valueIsF64  bool
-	summary     string
-	groupIsHash bool
+	compiled     *exprjit.CompiledProgram
+	sink         exprjit.SinkKind
+	colNames     [exprjit.MaxCols]string
+	colTypes     [exprjit.MaxCols]exprjit.ValueType
+	numCols      int
+	paramNames   [exprjit.MaxParams]string
+	paramTypes   [exprjit.MaxParams]exprjit.ValueType
+	numParams    int
+	aggCount     int
+	valueIsF64   bool
+	summary      string
+	groupIsHash  bool
+	hasGroupCol2 bool
+}
+
+// HasGroupCol2 reports whether this Plan groups by two composite int64 columns.
+func (p *Plan) HasGroupCol2() bool {
+	return p != nil && p.hasGroupCol2
 }
 
 // Close releases this Plan's reference to its compiled code mapping.
@@ -226,7 +233,7 @@ func (b *Batch) SetInt64(slot int, vals []int64) *Batch {
 	}
 	b.in.Cols[slot] = vals
 	b.in.ColNulls[slot] = nil
-	b.in.ColNoNullMask |= 1 << uint8(slot)
+	b.in.ColNoNullMask |= uint32(1) << uint(slot)
 	return b
 }
 
@@ -240,9 +247,9 @@ func (b *Batch) SetInt64Nullable(slot int, vals []int64, nulls []uint64) *Batch 
 	b.in.Cols[slot] = vals
 	b.in.ColNulls[slot] = nulls
 	if len(nulls) == 0 {
-		b.in.ColNoNullMask |= 1 << uint8(slot)
+		b.in.ColNoNullMask |= uint32(1) << uint(slot)
 	} else {
-		b.in.ColNoNullMask &^= 1 << uint8(slot)
+		b.in.ColNoNullMask &^= uint32(1) << uint(slot)
 	}
 	return b
 }
@@ -256,7 +263,7 @@ func (b *Batch) SetFloat64(slot int, vals []float64) *Batch {
 	}
 	b.in.F64Cols[slot] = vals
 	b.in.ColNulls[slot] = nil
-	b.in.ColNoNullMask |= 1 << uint8(slot)
+	b.in.ColNoNullMask |= uint32(1) << uint(slot)
 	return b
 }
 
@@ -270,9 +277,9 @@ func (b *Batch) SetFloat64Nullable(slot int, vals []float64, nulls []uint64) *Ba
 	b.in.F64Cols[slot] = vals
 	b.in.ColNulls[slot] = nulls
 	if len(nulls) == 0 {
-		b.in.ColNoNullMask |= 1 << uint8(slot)
+		b.in.ColNoNullMask |= uint32(1) << uint(slot)
 	} else {
-		b.in.ColNoNullMask &^= 1 << uint8(slot)
+		b.in.ColNoNullMask &^= uint32(1) << uint(slot)
 	}
 	return b
 }
@@ -283,7 +290,7 @@ func (b *Batch) SetNoNull(slot int) *Batch {
 		b.err = fmt.Errorf("dsl: column slot %d out of [0,%d)", slot, exprjit.MaxCols)
 		return b
 	}
-	b.in.ColNoNullMask |= 1 << uint8(slot)
+	b.in.ColNoNullMask |= uint32(1) << uint(slot)
 	return b
 }
 
@@ -336,9 +343,11 @@ func (s *Scratch) PipelineScratch() *exprjit.PipelineScratch {
 	return s.ps
 }
 
-// GroupRow holds the aggregated values for one hash group key.
+// GroupRow holds the aggregated values for one hash group key (and optional Key2
+// when compiled with GroupBy2).
 type GroupRow struct {
 	Key    int64
+	Key2   int64
 	Count  uint64
 	Sum    int64
 	Min    int64
@@ -402,7 +411,7 @@ func (p *Plan) Eval(bindings ...Binding) (Result, error) {
 	}
 	var batch Batch
 	rowCount := -1
-	var seenCols uint8
+	var seenCols uint32
 	for i := range bindings {
 		bd := bindings[i]
 		if bd.isParam {
@@ -450,10 +459,10 @@ func (p *Plan) Eval(bindings ...Binding) (Result, error) {
 		} else if n < rowCount {
 			rowCount = n
 		}
-		seenCols |= 1 << uint8(slot)
+		seenCols |= uint32(1) << uint(slot)
 	}
 	for i := range p.numCols {
-		if seenCols&(1<<uint8(i)) == 0 {
+		if seenCols&(uint32(1)<<uint(i)) == 0 {
 			return Result{}, fmt.Errorf("dsl: missing binding for column %q", p.colNames[i])
 		}
 	}
@@ -533,6 +542,12 @@ func (p *Plan) EvalInto(scratch *Scratch, batch *Batch, params ...ParamBinding) 
 		scratch.hashTouchedValid = false
 		scratch.hashTouchedLen = 0
 		in.HashKeys = ps.HashKeys[:hc]
+		if p.hasGroupCol2 {
+			if len(ps.HashKeys2) < hc {
+				return Result{}, exprjit.ErrBounds
+			}
+			in.HashKeys2 = ps.HashKeys2[:hc]
+		}
 		in.HashSums = ps.HashSums[:hc]
 		in.HashCounts = ps.HashCounts[:hc]
 		if p.sink == exprjit.SinkHashGroupMinMaxSumCount {
@@ -604,6 +619,9 @@ func (p *Plan) EvalInto(scratch *Scratch, batch *Batch, params ...ParamBinding) 
 					Sum:    ps.HashSums[slot],
 					HasVal: true,
 				}
+				if p.hasGroupCol2 {
+					gr.Key2 = ps.HashKeys2[slot]
+				}
 				if isMM {
 					gr.Min = ps.HashMins[slot]
 					gr.Max = ps.HashMaxs[slot]
@@ -622,6 +640,9 @@ func (p *Plan) EvalInto(scratch *Scratch, batch *Batch, params ...ParamBinding) 
 					Count:  cnt,
 					Sum:    ps.HashSums[slot],
 					HasVal: true,
+				}
+				if p.hasGroupCol2 {
+					gr.Key2 = ps.HashKeys2[slot]
 				}
 				if isMM {
 					gr.Min = ps.HashMins[slot]

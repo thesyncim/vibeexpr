@@ -69,7 +69,7 @@ func (cp *CompiledProgram) VerifyAgainstOracle(vp *VerifiedProgram) error {
 		math.Inf(1), math.Inf(-1), math.NaN(),
 	}
 	for c := range p.NumCols {
-		if (vp.F64ColMask & (1 << uint8(c))) != 0 {
+		if (vp.F64ColMask & (uint32(1) << uint(c))) != 0 {
 			fb := make([]float64, maxLen)
 			for r := range maxLen {
 				fb[r] = f64Edges[(r+c*3)%len(f64Edges)]
@@ -148,6 +148,7 @@ func (cp *CompiledProgram) VerifyAgainstOracle(vp *VerifiedProgram) error {
 		groupMins   []int64
 		groupMaxs   []int64
 		hashKeys    []int64
+		hashKeys2   []int64
 		hashSums    []int64
 		hashCounts  []uint64
 		hashMins    []int64
@@ -176,11 +177,13 @@ func (cp *CompiledProgram) VerifyAgainstOracle(vp *VerifiedProgram) error {
 			s.groupMaxs = make([]int64, p.MaxGroups)
 		case SinkHashGroupSum:
 			s.hashKeys = make([]int64, selfHashCap)
+			s.hashKeys2 = make([]int64, selfHashCap)
 			s.hashSums = make([]int64, selfHashCap)
 			s.hashCounts = make([]uint64, selfHashCap)
 			s.hashTouched = make([]uint32, selfHashCap)
 		case SinkHashGroupMinMaxSumCount:
 			s.hashKeys = make([]int64, selfHashCap)
+			s.hashKeys2 = make([]int64, selfHashCap)
 			s.hashSums = make([]int64, selfHashCap)
 			s.hashCounts = make([]uint64, selfHashCap)
 			s.hashMins = make([]int64, selfHashCap)
@@ -233,7 +236,7 @@ func (cp *CompiledProgram) VerifyAgainstOracle(vp *VerifiedProgram) error {
 				BitsetSlotsBits: bitsetSlotsBits,
 			}
 			for c := range p.NumCols {
-				if (vp.F64ColMask & (1 << uint8(c))) != 0 {
+				if (vp.F64ColMask & (uint32(1) << uint(c))) != 0 {
 					in.F64Cols[c] = f64Cols[c][:rowCount]
 				} else {
 					in.Cols[c] = cols[c][:rowCount]
@@ -261,10 +264,14 @@ func (cp *CompiledProgram) VerifyAgainstOracle(vp *VerifiedProgram) error {
 			}
 			if p.Sink == SinkHashGroupSum || p.Sink == SinkHashGroupMinMaxSumCount {
 				clear(s.hashKeys)
+				clear(s.hashKeys2)
 				clear(s.hashSums)
 				clear(s.hashCounts)
 				clear(s.hashTouched)
 				in.HashKeys = s.hashKeys
+				if p.HasGroupCol2 {
+					in.HashKeys2 = s.hashKeys2
+				}
 				in.HashSums = s.hashSums
 				in.HashCounts = s.hashCounts
 				in.HashTouched = s.hashTouched
@@ -325,7 +332,8 @@ func (cp *CompiledProgram) VerifyAgainstOracle(vp *VerifiedProgram) error {
 				return fmt.Errorf("selfcheck %s: HashGroups got=%d want=%d", caseName(), got.HashGroups, want.HashGroups)
 			}
 			for s := range selfHashCap {
-				if inGot.HashCounts[s] != inWant.HashCounts[s] || inGot.HashKeys[s] != inWant.HashKeys[s] || inGot.HashSums[s] != inWant.HashSums[s] {
+				if inGot.HashCounts[s] != inWant.HashCounts[s] || inGot.HashKeys[s] != inWant.HashKeys[s] || inGot.HashSums[s] != inWant.HashSums[s] ||
+					(p.HasGroupCol2 && inGot.HashKeys2[s] != inWant.HashKeys2[s]) {
 					return fmt.Errorf("selfcheck %s: hash slot %d got=(k=%d c=%d s=%d) want=(k=%d c=%d s=%d)",
 						caseName(), s, inGot.HashKeys[s], inGot.HashCounts[s], inGot.HashSums[s],
 						inWant.HashKeys[s], inWant.HashCounts[s], inWant.HashSums[s])

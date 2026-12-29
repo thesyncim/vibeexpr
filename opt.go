@@ -487,6 +487,13 @@ func (o *optimizer) compact(out Program, dstNodes []Node) Program {
 	if out.ValueNode >= 0 && sinkMeta[out.Sink].NeedsValue {
 		o.mark(int32(out.ValueNode))
 	}
+	if out.Sink == SinkMultiAgg {
+		for _, a := range out.Aggs {
+			if a.ValueNode >= 0 {
+				o.mark(a.ValueNode)
+			}
+		}
+	}
 
 	var indices [MaxOps]int32
 	dst := dstNodes[:0]
@@ -504,6 +511,16 @@ func (o *optimizer) compact(out Program, dstNodes []Node) Program {
 	}
 	if out.ValueNode >= 0 {
 		out.ValueNode = int(indices[out.ValueNode])
+	}
+	if out.Sink == SinkMultiAgg && len(out.Aggs) > 0 {
+		aggs := make([]AggSpec, len(out.Aggs))
+		for i, a := range out.Aggs {
+			if a.ValueNode >= 0 {
+				a.ValueNode = indices[a.ValueNode]
+			}
+			aggs[i] = a
+		}
+		out.Aggs = aggs
 	}
 	out.Nodes = dst
 	return out

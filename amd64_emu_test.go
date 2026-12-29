@@ -36,6 +36,7 @@ const (
 	emuHashMaxsBase    uint64 = 0x9800_0000
 	emuHashTouchedBase uint64 = 0x9900_0000
 	emuMultiAggBase    uint64 = 0x9A00_0000
+	emuHashKeys2Base   uint64 = 0x9C00_0000
 	emuStride          uint64 = 0x0010_0000 // 1 MiB per column slot
 )
 
@@ -90,6 +91,8 @@ func (m *emuMem) readU64(addr uint64) (uint64, error) {
 		return math.Float64bits(m.in.F64Cols[c][off/8]), nil
 	case addr >= emuHashKeysBase && addr < emuHashKeysBase+uint64(len(m.in.HashKeys))*8:
 		return uint64(m.in.HashKeys[(addr-emuHashKeysBase)/8]), nil
+	case addr >= emuHashKeys2Base && addr < emuHashKeys2Base+uint64(len(m.in.HashKeys2))*8:
+		return uint64(m.in.HashKeys2[(addr-emuHashKeys2Base)/8]), nil
 	case addr >= emuHashSumsBase && addr < emuHashSumsBase+uint64(len(m.in.HashSums))*8:
 		return uint64(m.in.HashSums[(addr-emuHashSumsBase)/8]), nil
 	case addr >= emuHashCntsBase && addr < emuHashCntsBase+uint64(len(m.in.HashCounts))*8:
@@ -139,6 +142,9 @@ func (m *emuMem) writeU64(addr, val uint64) error {
 		return nil
 	case addr >= emuHashKeysBase && addr < emuHashKeysBase+uint64(len(m.in.HashKeys))*8:
 		m.in.HashKeys[(addr-emuHashKeysBase)/8] = int64(val)
+		return nil
+	case addr >= emuHashKeys2Base && addr < emuHashKeys2Base+uint64(len(m.in.HashKeys2))*8:
+		m.in.HashKeys2[(addr-emuHashKeys2Base)/8] = int64(val)
 		return nil
 	case addr >= emuHashSumsBase && addr < emuHashSumsBase+uint64(len(m.in.HashSums))*8:
 		m.in.HashSums[(addr-emuHashSumsBase)/8] = int64(val)
@@ -237,14 +243,14 @@ func newEmuMem(p *Program, in *EvalInput, res *EvalResult) *emuMem {
 			put(offGroupMaxs, emuGMaxBase)
 		}
 	}
-	var f64ParamMask uint8
+	var f64ParamMask uint16
 	for i := range p.Nodes {
 		if p.Nodes[i].Op == OpParamF64 {
-			f64ParamMask |= 1 << uint8(p.Nodes[i].Imm)
+			f64ParamMask |= uint16(1) << uint(p.Nodes[i].Imm)
 		}
 	}
 	for s := range MaxParams {
-		if (f64ParamMask & (1 << uint8(s))) != 0 {
+		if (f64ParamMask & (uint16(1) << uint(s))) != 0 {
 			put(offParams+s*8, math.Float64bits(in.ParamsF64[s]))
 		} else {
 			put(offParams+s*8, uint64(in.ParamsI64[s]))
@@ -252,6 +258,9 @@ func newEmuMem(p *Program, in *EvalInput, res *EvalResult) *emuMem {
 	}
 	if (p.Sink == SinkHashGroupSum || p.Sink == SinkHashGroupMinMaxSumCount) && len(in.HashKeys) > 0 {
 		put(offHashKeysPtr, emuHashKeysBase)
+		if p.HasGroupCol2 && len(in.HashKeys2) > 0 {
+			put(offHashKeys2Ptr, emuHashKeys2Base)
+		}
 		put(offHashSumsPtr, emuHashSumsBase)
 		put(offHashCountsPtr, emuHashCntsBase)
 		put(offHashCap, uint64(len(in.HashKeys)))
@@ -1713,13 +1722,13 @@ func TestAMD64AVX2NewSinks(t *testing.T) {
 
 func TestAMD64VerifierNewOffsetsAndVMovMskPD(t *testing.T) {
 	// Pointer offsets MUST be whitelisted.
-	for _, off := range []uint32{offHashTouchedPtr, offHashMinsPtr, offHashMaxsPtr, offMultiAggOutPtr} {
+	for _, off := range []uint32{offHashTouchedPtr, offHashMinsPtr, offHashMaxsPtr, offMultiAggOutPtr, offHashKeys2Ptr} {
 		if !isArgsPtrOffset(off) {
 			t.Errorf("offset %d should be whitelisted as pointer", off)
 		}
 	}
 	// Scalar offsets MUST NOT be whitelisted as pointers.
-	for _, off := range []uint32{offParams, offParams + 56, offHashGroups, offHashTouchedLen, offHashTouchedCap} {
+	for _, off := range []uint32{offParams, offParams + (MaxParams-1)*8, offHashGroups, offHashTouchedLen, offHashTouchedCap} {
 		if isArgsPtrOffset(off) {
 			t.Errorf("scalar offset %d must NOT be whitelisted as pointer", off)
 		}

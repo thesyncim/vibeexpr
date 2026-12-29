@@ -47,16 +47,15 @@ func (cp *CompiledProgram) Release() {
 	}
 }
 
-func (e *execEntry) newHandle() *CompiledProgram {
-	e.refs.Add(1)
-	return e.wrapHandle()
-}
-
-// wrapHandle constructs a CompiledProgram for a reference the caller already owns.
-func (e *execEntry) wrapHandle() *CompiledProgram {
+func (e *execEntry) newHandleOwned() *CompiledProgram {
 	cp := &CompiledProgram{entry: e, vp: e.vp, info: e.info}
 	runtime.SetFinalizer(cp, (*CompiledProgram).Release)
 	return cp
+}
+
+func (e *execEntry) newHandle() *CompiledProgram {
+	e.refs.Add(1)
+	return e.newHandleOwned()
 }
 
 // IsNative reports whether cp executes verified native machine code.
@@ -84,7 +83,7 @@ type execCacheSlot struct {
 
 type compileWait struct {
 	done    chan struct{}
-	waiters int
+	waiters int64
 	entry   *execEntry
 	cp      *CompiledProgram // non-nil only on non-cached fallback/error-free return
 	err     error
@@ -264,6 +263,77 @@ func (c *CodeCache) Close() error {
 	return nil
 }
 
+// Eval executes p using a cached verified native entry directly without
+// allocating a CompiledProgram handle or registering a finalizer.
+// Performs 0 B/op and 0 allocs/op on warm cache hits.
+func (c *CodeCache) Eval(p *Program, in *EvalInput, res *EvalResult) error {
+	if p == nil || res == nil {
+		return ErrBounds
+	}
+	if err := p.verify(nil, false); err != nil {
+		_, derr := VerifyIR(p)
+		if derr != nil {
+			return derr
+		}
+		return err
+	}
+	fp := p.Fingerprint()
+	sh := c.shardFor(fp)
+	sh.mu.RLock()
+	if sh.closed {
+		sh.mu.RUnlock()
+		return ErrCacheClosed
+	}
+	if e := sh.lookupLocked(fp); e != nil {
+		e.refs.Add(1)
+		e.accessed.Store(1)
+		sh.mu.RUnlock()
+		err := evalExecEntry(e, in, res)
+		e.dropRef()
+		return err
+	}
+	sh.mu.RUnlock()
+
+	cp, err := c.Compile(p)
+	if err != nil {
+		return err
+	}
+	err = cp.Eval(in, res)
+	cp.Release()
+	return err
+}
+
+// EvalVerified executes a pre-verified program using the cached native entry
+// directly with 0 B/op and 0 allocs/op on warm cache hits.
+func (c *CodeCache) EvalVerified(vp *VerifiedProgram, in *EvalInput, res *EvalResult) error {
+	if vp == nil || res == nil {
+		return ErrBounds
+	}
+	sh := c.shardFor(vp.FP)
+	sh.mu.RLock()
+	if sh.closed {
+		sh.mu.RUnlock()
+		return ErrCacheClosed
+	}
+	if e := sh.lookupLocked(vp.FP); e != nil {
+		e.refs.Add(1)
+		e.accessed.Store(1)
+		sh.mu.RUnlock()
+		err := evalExecEntry(e, in, res)
+		e.dropRef()
+		return err
+	}
+	sh.mu.RUnlock()
+
+	cp, err := c.compileVerified(vp)
+	if err != nil {
+		return err
+	}
+	err = cp.Eval(in, res)
+	cp.Release()
+	return err
+}
+
 // Compile verifies p, emits native machine code, verifies the machine code
 // statically, maps it W^X (RW -> RX), and caches it by Fingerprint().
 // Fast path checks the shard cache under RLock before calling VerifyIR.
@@ -326,7 +396,7 @@ func (c *CodeCache) compileVerified(vp *VerifiedProgram) (*CompiledProgram, erro
 		}
 		if w.entry != nil {
 			w.entry.accessed.Store(1)
-			return w.entry.wrapHandle(), nil
+			return w.entry.newHandleOwned(), nil
 		}
 		return w.cp, nil
 	}
@@ -363,10 +433,10 @@ func (c *CodeCache) compileVerified(vp *VerifiedProgram) (*CompiledProgram, erro
 	if existing := sh.lookupLocked(fp); existing != nil {
 		entry.dropRef()
 		existing.accessed.Store(1)
-		if w.waiters > 0 {
-			existing.refs.Add(int64(w.waiters))
-		}
 		cp := existing.newHandle()
+		if w.waiters > 0 {
+			existing.refs.Add(w.waiters)
+		}
 		w.entry = existing
 		close(w.done)
 		sh.mu.Unlock()
@@ -403,10 +473,10 @@ func (c *CodeCache) compileVerified(vp *VerifiedProgram) (*CompiledProgram, erro
 	entry.accessed.Store(1)
 	sh.insertLocked(fp, entry)
 	sh.used += needed
-	if w.waiters > 0 {
-		entry.refs.Add(int64(w.waiters))
-	}
 	cp := entry.newHandle()
+	if w.waiters > 0 {
+		entry.refs.Add(w.waiters)
+	}
 	w.entry = entry
 	close(w.done)
 	sh.mu.Unlock()
@@ -463,6 +533,10 @@ func (vp *VerifiedProgram) emitAndVerifyHost() ([]byte, []byte, CompileInfo, err
 	switch runtime.GOARCH {
 	case "arm64":
 		if vp.Program.Sink == SinkHashGroupSum || vp.Program.Sink == SinkHashGroupMinMaxSumCount {
+			if vp.Program.HasGroupCol2 {
+				info.SIMDRejectReason = "composite 2-column hash group uses interpreter until Phase 2 backends land"
+				return nil, nil, info, ErrUnsupported
+			}
 			_, raw, noNullRaw, err := vp.EmitARM64Hash()
 			info.Native = err == nil
 			info.PrimaryKernel = KernelARM64Hash

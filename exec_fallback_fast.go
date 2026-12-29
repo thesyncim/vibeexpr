@@ -12,7 +12,7 @@ func (p *Program) evalFallbackFastNoNull(in *EvalInput, res *EvalResult) bool {
 		return false
 	}
 	for c := range p.NumCols {
-		if len(in.ColNulls[c]) > 0 && (in.ColNoNullMask&(1<<uint8(c))) == 0 {
+		if len(in.ColNulls[c]) > 0 && (in.ColNoNullMask&(uint32(1)<<uint(c))) == 0 {
 			if chunkHasAnyNull(in.ColNulls[c], 0, in.RowCount) {
 				return false
 			}

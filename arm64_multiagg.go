@@ -37,7 +37,7 @@ func (vp *VerifiedProgram) isNEONMultiAggEligible() bool {
 		return false
 	}
 	p := &vp.Program
-	if len(p.Aggs) == 0 || len(p.Aggs) > MaxAggs || len(p.Nodes) > 14 {
+	if len(p.Aggs) == 0 || len(p.Aggs) > 8 || len(p.Nodes) > 14 || p.NumCols > 8 {
 		return false
 	}
 	for _, agg := range p.Aggs {

@@ -58,16 +58,18 @@ type PipelineWireCol struct {
 // Nodes must follow the same topological SSA rules as Program (len(Nodes) >= 1).
 // Pass FilterNode = -1 to accept all rows.
 type PipelineSpec struct {
-	NumCols    int
-	Nodes      []Node
-	FilterNode int
-	ValueNode  int
-	GroupCol   int
-	MaxGroups  int // optional power-of-2 capacity hint/floor for PipelineSinkHashGroupSum
-	TopK       int // required (> 0) for PipelineSinkTopKF64
-	Sink       PipelineSinkKind
-	Aggs       []AggSpec         // required (1..MaxAggs) for PipelineSinkMultiAgg
-	WireCols   []PipelineWireCol // required (1..65535) for PipelineSinkDirectPGv3
+	NumCols      int
+	Nodes        []Node
+	FilterNode   int
+	ValueNode    int
+	GroupCol     int
+	GroupCol2    int
+	HasGroupCol2 bool
+	MaxGroups    int // optional power-of-2 capacity hint/floor for PipelineSinkHashGroupSum
+	TopK         int // required (> 0) for PipelineSinkTopKF64
+	Sink         PipelineSinkKind
+	Aggs         []AggSpec         // required (1..MaxAggs) for PipelineSinkMultiAgg
+	WireCols     []PipelineWireCol // required (1..65535) for PipelineSinkDirectPGv3
 }
 
 // PipelineCols supplies borrowed columnar buffers for one pipeline execution.
@@ -77,7 +79,7 @@ type PipelineCols struct {
 	Cols          [MaxCols][]int64
 	F64Cols       [MaxCols][]float64
 	ColNulls      [MaxCols][]uint64
-	ColNoNullMask uint8
+	ColNoNullMask uint32
 	ParamsI64     [MaxParams]int64
 	ParamsF64     [MaxParams]float64
 	BytesCols     [MaxCols][][]byte
@@ -97,6 +99,7 @@ type PipelineBitsets struct {
 type PipelineScratch struct {
 	Indices          []uint32
 	HashKeys         []int64
+	HashKeys2        []int64
 	HashSums         []int64
 	HashCounts       []uint64
 	HashMins         []int64
@@ -120,6 +123,7 @@ func NewPipelineScratch(maxGroups, topK int) *PipelineScratch {
 	if maxGroups > 0 {
 		capPow2 := nextPow2Int(maxGroups)
 		s.HashKeys = make([]int64, capPow2)
+		s.HashKeys2 = make([]int64, capPow2)
 		s.HashSums = make([]int64, capPow2)
 		s.HashCounts = make([]uint64, capPow2)
 		s.HashMins = make([]int64, capPow2)
@@ -231,14 +235,16 @@ func CompilePipeline(cache *CodeCache, spec PipelineSpec) (*CompiledPipeline, er
 	}
 
 	prog := Program{
-		Nodes:      spec.Nodes,
-		NumCols:    spec.NumCols,
-		FilterNode: spec.FilterNode,
-		ValueNode:  spec.ValueNode,
-		GroupCol:   spec.GroupCol,
-		MaxGroups:  spec.MaxGroups,
-		Sink:       irSink,
-		Aggs:       spec.Aggs,
+		Nodes:        spec.Nodes,
+		NumCols:      spec.NumCols,
+		FilterNode:   spec.FilterNode,
+		ValueNode:    spec.ValueNode,
+		GroupCol:     spec.GroupCol,
+		GroupCol2:    spec.GroupCol2,
+		HasGroupCol2: spec.HasGroupCol2,
+		MaxGroups:    spec.MaxGroups,
+		Sink:         irSink,
+		Aggs:         spec.Aggs,
 	}
 
 	return cache.compilePipeline(&prog, &spec, wireCols)
@@ -392,6 +398,12 @@ func (cp *CompiledPipeline) ExecInto(scratch *PipelineScratch, cols *PipelineCol
 		scratch.hashTouchedValid = false
 		scratch.hashTouchedLen = 0
 		in.HashKeys = scratch.HashKeys[:hc]
+		if cp.vp.Program.HasGroupCol2 {
+			if len(scratch.HashKeys2) < hc {
+				return res, ErrBounds
+			}
+			in.HashKeys2 = scratch.HashKeys2[:hc]
+		}
 		in.HashSums = scratch.HashSums[:hc]
 		in.HashCounts = scratch.HashCounts[:hc]
 		if cp.sink == PipelineSinkHashGroupMinMaxSumCount {
@@ -498,7 +510,7 @@ func (cp *CompiledPipeline) execWireInto(scratch *PipelineScratch, cols *Pipelin
 		in.OutIndices = scratch.Indices[:chunk]
 
 		for c := range numCols {
-			if (f64Mask & (1 << uint8(c))) != 0 {
+			if (f64Mask & (uint32(1) << uint(c))) != 0 {
 				if len(cols.F64Cols[c]) < end {
 					return res, ErrBounds
 				}

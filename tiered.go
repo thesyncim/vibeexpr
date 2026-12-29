@@ -5,22 +5,59 @@ import (
 	"sync/atomic"
 )
 
-const tieredShardCount = 16
+const (
+	tieredShardCount = 16
+	tieredFastSlots  = 32 // 512 lock-free inline fast slots across 16 shards
+)
 
 type tieredEntry struct {
+	fp       uint64
 	hits     atomic.Uint64
 	compiled atomic.Pointer[CompiledProgram]
 }
 
 type tieredShard struct {
+	// Lock-free open-addressed fast table for hot promoted entries.
+	fast    [tieredFastSlots]atomic.Pointer[tieredEntry]
 	mu      sync.RWMutex
 	entries map[uint64]*tieredEntry
+}
+
+func (sh *tieredShard) lookupFast(fp uint64) *tieredEntry {
+	idx := mixExecFP(fp) & (tieredFastSlots - 1)
+	for range 4 {
+		ent := sh.fast[idx].Load()
+		if ent == nil {
+			return nil
+		}
+		if ent.fp == fp {
+			return ent
+		}
+		idx = (idx + 1) & (tieredFastSlots - 1)
+	}
+	return nil
+}
+
+func (sh *tieredShard) insertFast(ent *tieredEntry) {
+	idx := mixExecFP(ent.fp) & (tieredFastSlots - 1)
+	for range 4 {
+		cur := sh.fast[idx].Load()
+		if cur == ent {
+			return
+		}
+		if cur == nil {
+			if sh.fast[idx].CompareAndSwap(nil, ent) {
+				return
+			}
+		}
+		idx = (idx + 1) & (tieredFastSlots - 1)
+	}
 }
 
 // TieredExecutor combines fast pure-Go evaluation (for cold, tiny batches) with
 // automatic promotion to verified native machine code in a shared CodeCache
 // once a program sees either >= PromoteRows rows or >= PromoteHits calls.
-// Safe for concurrent use across goroutines with 0 B/op and 0 allocs/op warm.
+// Hot promoted hits take zero mutexes, 0 B/op, and 0 allocs/op.
 type TieredExecutor struct {
 	cache       *CodeCache
 	promoteRows int
@@ -65,6 +102,9 @@ func (e *TieredExecutor) Close() error {
 	for i := range e.shards {
 		sh := &e.shards[i]
 		sh.mu.Lock()
+		for j := range sh.fast {
+			sh.fast[j].Store(nil)
+		}
 		for k, ent := range sh.entries {
 			if cp := ent.compiled.Swap(nil); cp != nil {
 				cp.Release()
@@ -83,6 +123,9 @@ func (e *TieredExecutor) IsCompiled(p *Program) bool {
 	}
 	fp := p.Fingerprint()
 	sh := &e.shards[fp&(tieredShardCount-1)]
+	if ent := sh.lookupFast(fp); ent != nil && ent.compiled.Load() != nil {
+		return true
+	}
 	sh.mu.RLock()
 	ent := sh.entries[fp]
 	sh.mu.RUnlock()
@@ -91,19 +134,28 @@ func (e *TieredExecutor) IsCompiled(p *Program) bool {
 
 // Eval runs p over in, accumulating into res. Cold/tiny calls run through the
 // fast pure-Go path; hot or large calls promote to verified native code and
-// remain 0 B/op, 0 allocs/op warm.
+// execute lock-free with 0 B/op, 0 allocs/op warm.
 func (e *TieredExecutor) Eval(p *Program, in *EvalInput, res *EvalResult) error {
 	if e == nil || p == nil || in == nil || res == nil {
 		return ErrBounds
 	}
 	fp := p.Fingerprint()
 	sh := &e.shards[fp&(tieredShardCount-1)]
+
+	// Zero-mutex fast path for promoted entries.
+	if ent := sh.lookupFast(fp); ent != nil {
+		if cp := ent.compiled.Load(); cp != nil {
+			return cp.Eval(in, res)
+		}
+	}
+
 	sh.mu.RLock()
 	ent := sh.entries[fp]
 	sh.mu.RUnlock()
 
 	if ent != nil {
 		if cp := ent.compiled.Load(); cp != nil {
+			sh.insertFast(ent)
 			return cp.Eval(in, res)
 		}
 	}
@@ -112,7 +164,7 @@ func (e *TieredExecutor) Eval(p *Program, in *EvalInput, res *EvalResult) error 
 		sh.mu.Lock()
 		ent = sh.entries[fp]
 		if ent == nil {
-			ent = &tieredEntry{}
+			ent = &tieredEntry{fp: fp}
 			sh.entries[fp] = ent
 		}
 		sh.mu.Unlock()
@@ -124,6 +176,8 @@ func (e *TieredExecutor) Eval(p *Program, in *EvalInput, res *EvalResult) error 
 			if !ent.compiled.CompareAndSwap(nil, cp) {
 				cp.Release()
 				cp = ent.compiled.Load()
+			} else {
+				sh.insertFast(ent)
 			}
 			if cp != nil {
 				return cp.Eval(in, res)

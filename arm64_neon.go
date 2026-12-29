@@ -134,6 +134,9 @@ func (vp *VerifiedProgram) planARM64NEON() (*neonPlan, string) {
 	}
 	p := &vp.Program
 	nodes := p.Nodes
+	if p.NumCols > 8 {
+		return nil, "NEON fast path requires NumCols <= 8 (dynamic hoisting pending)"
+	}
 	poolSize := 0
 	switch p.Sink {
 	case SinkCount, SinkFilterBitmask:

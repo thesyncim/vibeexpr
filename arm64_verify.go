@@ -14,7 +14,8 @@ func isARM64ArgsPtrOffset(off uint32) bool {
 		off == offHashTouchedPtr ||
 		off == offHashMinsPtr ||
 		off == offHashMaxsPtr ||
-		off == offMultiAggOutPtr
+		off == offMultiAggOutPtr ||
+		off == offHashKeys2Ptr
 }
 
 // VerifyARM64Code statically decodes and validates every 32-bit ARM64 instruction

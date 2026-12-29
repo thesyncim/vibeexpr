@@ -247,7 +247,7 @@ func buildCanonicalInput(vp *VerifiedProgram, rows int) EvalInput {
 	in := EvalInput{RowCount: rows, RowBase: 5}
 	nw := (rows + 63) >> 6
 	for c := range vp.Program.NumCols {
-		if (vp.F64ColMask & (1 << uint8(c))) != 0 {
+		if (vp.F64ColMask & (uint32(1) << uint(c))) != 0 {
 			fb := make([]float64, rows)
 			for r := range rows {
 				fb[r] = float64(r+c) * 1.25
@@ -388,7 +388,7 @@ func TestOpsProjectionDifferential50K(t *testing.T) {
 		var fcols [MaxCols][]float64
 		var nulls [MaxCols][]uint64
 		for c := range p.NumCols {
-			if (vp.F64ColMask & (1 << uint8(c))) != 0 {
+			if (vp.F64ColMask & (uint32(1) << uint(c))) != 0 {
 				fb := make([]float64, rows)
 				for r := range rows {
 					if rng.IntN(2) == 0 {

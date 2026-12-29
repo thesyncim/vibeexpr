@@ -4,6 +4,7 @@ package exprjit
 
 import (
 	"math"
+	"math/bits"
 	"runtime"
 	"sync/atomic"
 	"unsafe"
@@ -53,7 +54,61 @@ func (e *execEntry) release() {
 	}
 }
 
+func init() {
+	var a batchArgs
+	if unsafe.Offsetof(a.RowCount) != offRowCount ||
+		unsafe.Offsetof(a.RowBase) != offRowBase ||
+		unsafe.Offsetof(a.Cols) != offCols ||
+		unsafe.Offsetof(a.ColNulls) != offColNulls ||
+		unsafe.Offsetof(a.OutCount) != offOutCount ||
+		unsafe.Offsetof(a.OutSum) != offOutSum ||
+		unsafe.Offsetof(a.OutMin) != offOutMin ||
+		unsafe.Offsetof(a.OutMax) != offOutMax ||
+		unsafe.Offsetof(a.OutIndices) != offOutIndices ||
+		unsafe.Offsetof(a.GroupSums) != offGroupSums ||
+		unsafe.Offsetof(a.GroupCounts) != offGroupCounts ||
+		unsafe.Offsetof(a.MaxGroups) != offMaxGroups ||
+		unsafe.Offsetof(a.Spill) != offSpill ||
+		unsafe.Offsetof(a.ColHasNull) != offColHasNull ||
+		unsafe.Offsetof(a.HasMin) != offHasMin ||
+		unsafe.Offsetof(a.GroupMins) != offGroupMins ||
+		unsafe.Offsetof(a.GroupMaxs) != offGroupMaxs ||
+		unsafe.Offsetof(a.BitsetPtr) != offBitsetPtr ||
+		unsafe.Offsetof(a.BitsetBits) != offBitsetBits ||
+		unsafe.Offsetof(a.F64Cols) != offF64Cols ||
+		unsafe.Offsetof(a.HashKeysPtr) != offHashKeysPtr ||
+		unsafe.Offsetof(a.HashSumsPtr) != offHashSumsPtr ||
+		unsafe.Offsetof(a.HashCountsPtr) != offHashCountsPtr ||
+		unsafe.Offsetof(a.HashCap) != offHashCap ||
+		unsafe.Offsetof(a.HashOverflow) != offHashOverflow ||
+		unsafe.Offsetof(a.OutI64Ptr) != offOutI64Ptr ||
+		unsafe.Offsetof(a.OutF64Ptr) != offOutF64Ptr ||
+		unsafe.Offsetof(a.OutNullsPtr) != offOutNullsPtr ||
+		unsafe.Offsetof(a.OutBitmaskPtr) != offOutBitmaskPtr ||
+		unsafe.Offsetof(a.BitsetSlotsPtr) != offBitsetSlotsPtr ||
+		unsafe.Offsetof(a.BitsetSlotsBits) != offBitsetSlotsBits ||
+		unsafe.Offsetof(a.Params) != offParams ||
+		unsafe.Offsetof(a.HashGroups) != offHashGroups ||
+		unsafe.Offsetof(a.HashTouchedPtr) != offHashTouchedPtr ||
+		unsafe.Offsetof(a.HashTouchedLen) != offHashTouchedLen ||
+		unsafe.Offsetof(a.HashTouchedCap) != offHashTouchedCap ||
+		unsafe.Offsetof(a.HashMinsPtr) != offHashMinsPtr ||
+		unsafe.Offsetof(a.HashMaxsPtr) != offHashMaxsPtr ||
+		unsafe.Offsetof(a.MultiAggOutPtr) != offMultiAggOutPtr ||
+		unsafe.Offsetof(a.HashKeys2Ptr) != offHashKeys2Ptr ||
+		unsafe.Sizeof(a) != batchArgsSize {
+		panic("exprjit: batchArgs ABI offset mismatch")
+	}
+}
+
 // Eval executes cp in MorselRows chunks with 0 B/op and 0 allocs/op warm.
+func evalExecEntry(entry *execEntry, in *EvalInput, res *EvalResult) error {
+	if entry == nil || entry.vp == nil || res == nil {
+		return ErrBounds
+	}
+	return evalNativeCore(entry, entry.vp, in, res)
+}
+
 func (cp *CompiledProgram) Eval(in *EvalInput, res *EvalResult) error {
 	if cp == nil || cp.vp == nil || res == nil {
 		return ErrBounds
@@ -71,18 +126,23 @@ func (cp *CompiledProgram) Eval(in *EvalInput, res *EvalResult) error {
 		}
 		return EvalInterpreted(&cp.vp.Program, in, res)
 	}
-	if err := cp.vp.CheckBounds(in); err != nil {
+	err := evalNativeCore(cp.entry, cp.vp, in, res)
+	runtime.KeepAlive(cp)
+	return err
+}
+
+func evalNativeCore(entry *execEntry, vp *VerifiedProgram, in *EvalInput, res *EvalResult) error {
+	if err := vp.CheckBounds(in); err != nil {
 		return err
 	}
 	if in.RowCount == 0 {
 		return nil
 	}
-	p := &cp.vp.Program
+	p := &vp.Program
 
 	var args batchArgs
 	var spill [MaxOps]int64
 	var aggSlots [MaxAggs]multiAggSlot
-	args.Spill = uintptr(unsafe.Pointer(&spill[0]))
 	args.OutCount = res.Count
 	if p.Sink == SinkSumF64 || p.Sink == SinkMinMaxSumCountF64 {
 		args.OutSum = int64(math.Float64bits(res.SumF64))
@@ -98,15 +158,13 @@ func (cp *CompiledProgram) Eval(in *EvalInput, res *EvalResult) error {
 	}
 	args.MaxGroups = uint64(p.MaxGroups)
 
-	if cp.vp.ParamMask != 0 {
-		pm := cp.vp.ParamMask
-		for s := 0; pm != 0; s++ {
-			bit := uint8(1) << uint8(s)
-			if (pm & bit) == 0 {
-				continue
-			}
+	if vp.ParamMask != 0 {
+		pm := vp.ParamMask
+		for pm != 0 {
+			s := bits.TrailingZeros16(pm)
+			bit := uint16(1) << uint(s)
 			pm &^= bit
-			if (cp.vp.F64ParamMask & bit) != 0 {
+			if (vp.F64ParamMask & bit) != 0 {
 				args.Params[s] = math.Float64bits(in.ParamsF64[s])
 			} else {
 				args.Params[s] = uint64(in.ParamsI64[s])
@@ -114,7 +172,7 @@ func (cp *CompiledProgram) Eval(in *EvalInput, res *EvalResult) error {
 		}
 	}
 
-	if cp.vp.UsesBitset && len(in.Bitset) > 0 {
+	if vp.UsesBitset && len(in.Bitset) > 0 {
 		args.BitsetPtr = uintptr(unsafe.Pointer(&in.Bitset[0]))
 		if in.BitsetBits > 0 {
 			args.BitsetBits = in.BitsetBits
@@ -122,9 +180,9 @@ func (cp *CompiledProgram) Eval(in *EvalInput, res *EvalResult) error {
 			args.BitsetBits = uint64(len(in.Bitset)) * 64
 		}
 	}
-	if cp.vp.BitsetSlotMask != 0 {
+	if vp.BitsetSlotMask != 0 {
 		for s := range MaxBitsets {
-			if (cp.vp.BitsetSlotMask&(1<<uint8(s))) != 0 && len(in.Bitsets[s]) > 0 {
+			if (vp.BitsetSlotMask&(1<<uint8(s))) != 0 && len(in.Bitsets[s]) > 0 {
 				args.BitsetSlotsPtr[s] = uintptr(unsafe.Pointer(&in.Bitsets[s][0]))
 				if in.BitsetSlotsBits[s] > 0 {
 					args.BitsetSlotsBits[s] = in.BitsetSlotsBits[s]
@@ -148,6 +206,9 @@ func (cp *CompiledProgram) Eval(in *EvalInput, res *EvalResult) error {
 	}
 	if (p.Sink == SinkHashGroupSum || p.Sink == SinkHashGroupMinMaxSumCount) && len(in.HashKeys) > 0 {
 		args.HashKeysPtr = uintptr(unsafe.Pointer(&in.HashKeys[0]))
+		if p.HasGroupCol2 && len(in.HashKeys2) > 0 {
+			args.HashKeys2Ptr = uintptr(unsafe.Pointer(&in.HashKeys2[0]))
+		}
 		args.HashSumsPtr = uintptr(unsafe.Pointer(&in.HashSums[0]))
 		args.HashCountsPtr = uintptr(unsafe.Pointer(&in.HashCounts[0]))
 		args.HashCap = uint64(len(in.HashKeys))
@@ -199,16 +260,15 @@ func (cp *CompiledProgram) Eval(in *EvalInput, res *EvalResult) error {
 		args.MultiAggOutPtr = uintptr(unsafe.Pointer(&aggSlots[0]))
 	}
 
-	codePtr := cp.entry.codePtr
-	noNullPtr := cp.entry.codeNoNullPtr
+	codePtr := entry.codePtr
+	noNullPtr := entry.codeNoNullPtr
 	allowNoNull := noNullPtr != 0
 	if p.Sink == SinkFilterIndices && int(res.Count)+in.RowCount > len(in.OutIndices) {
 		allowNoNull = false
 	}
-	usedCol := cp.vp.UsedCol
-	f64Col := cp.vp.F64ColMask
+	usedCol := vp.UsedCol
+	f64Col := vp.F64ColMask
 	noNullMask := in.ColNoNullMask
-	argsPtr := uintptr(unsafe.Pointer(&args))
 	total := in.RowCount
 
 	runSpan := func(off, span int, colHasNull uint64, useNoNull bool) {
@@ -235,11 +295,9 @@ func (cp *CompiledProgram) Eval(in *EvalInput, res *EvalResult) error {
 		}
 
 		rem := usedCol
-		for c := 0; rem != 0; c++ {
-			bit := uint8(1) << uint8(c)
-			if (rem & bit) == 0 {
-				continue
-			}
+		for rem != 0 {
+			c := bits.TrailingZeros32(rem)
+			bit := uint32(1) << uint(c)
 			rem &^= bit
 			if (f64Col & bit) != 0 {
 				args.F64Cols[c] = uintptr(unsafe.Pointer(&in.F64Cols[c][off]))
@@ -253,11 +311,14 @@ func (cp *CompiledProgram) Eval(in *EvalInput, res *EvalResult) error {
 			}
 		}
 		args.ColHasNull = colHasNull
-
+		args.Spill = uintptr(unsafe.Pointer(&spill[0]))
+		if p.Sink == SinkMultiAgg {
+			args.MultiAggOutPtr = uintptr(unsafe.Pointer(&aggSlots[0]))
+		}
 		if useNoNull && colHasNull == 0 {
-			callJITCode(noNullPtr, argsPtr)
+			callJITCode(noNullPtr, uintptr(unsafe.Pointer(&args)))
 		} else {
-			callJITCode(codePtr, argsPtr)
+			callJITCode(codePtr, uintptr(unsafe.Pointer(&args)))
 		}
 	}
 
@@ -266,11 +327,9 @@ func (cp *CompiledProgram) Eval(in *EvalInput, res *EvalResult) error {
 		if !allowNoNull {
 			var staticNull uint64
 			rem := usedCol
-			for c := 0; rem != 0; c++ {
-				bit := uint8(1) << uint8(c)
-				if (rem & bit) == 0 {
-					continue
-				}
+			for rem != 0 {
+				c := bits.TrailingZeros32(rem)
+				bit := uint32(1) << uint(c)
 				rem &^= bit
 				if len(in.ColNulls[c]) > 0 && (noNullMask&bit) == 0 {
 					staticNull |= uint64(bit)
@@ -348,7 +407,7 @@ func (cp *CompiledProgram) Eval(in *EvalInput, res *EvalResult) error {
 		}
 	}
 
-	runtime.KeepAlive(cp)
+	runtime.KeepAlive(entry)
 	runtime.KeepAlive(in)
 	runtime.KeepAlive(&spill)
 	runtime.KeepAlive(&aggSlots)

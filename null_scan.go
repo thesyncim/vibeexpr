@@ -1,5 +1,7 @@
 package exprjit
 
+import "math/bits"
+
 // subBlockRows is the granularity used for adaptive per-sub-block NULL dispatch
 // when a MorselRows (16,384) chunk contains sparse NULL bits. Must be a
 // multiple of 64 so bitmap word offsets stay aligned.
@@ -48,15 +50,13 @@ func chunkHasAnyNull(bitmap []uint64, wordOff, chunkRows int) bool {
 
 // anyColHasNull reports whether any used column in usedMask has a NULL bit set
 // in [off, off+chunkRows), skipping columns whose ColNoNullMask bit is set.
-func anyColHasNull(usedMask, noNullMask uint8, colNulls *[MaxCols][]uint64, off, chunkRows int) uint64 {
+func anyColHasNull(usedMask, noNullMask uint32, colNulls *[MaxCols][]uint64, off, chunkRows int) uint64 {
 	wordOff := off >> 6
 	var hasNull uint64
 	rem := usedMask &^ noNullMask
-	for c := 0; rem != 0; c++ {
-		bit := uint8(1) << uint8(c)
-		if (rem & bit) == 0 {
-			continue
-		}
+	for rem != 0 {
+		c := bits.TrailingZeros32(rem)
+		bit := uint32(1) << uint(c)
 		rem &^= bit
 		if len(colNulls[c]) > 0 && chunkHasAnyNull(colNulls[c], wordOff, chunkRows) {
 			hasNull |= uint64(bit)

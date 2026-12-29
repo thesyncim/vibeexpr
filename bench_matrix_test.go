@@ -129,7 +129,7 @@ func BenchmarkMatrixNullDensity(b *testing.B) {
 	for _, tc := range []struct {
 		name   string
 		pctX10 int
-		hint   uint8
+		hint   uint32
 	}{
 		{"0pct_no_bitmap", 0, 0},
 		{"0pct_allzero_bitmap", 0, 0},

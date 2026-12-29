@@ -61,13 +61,15 @@ const (
 
 // Query is an immutable declarative query specification compiled to an exprjit.Program.
 type Query struct {
-	filter    *exprNode
-	kind      queryKind
-	singleAgg Agg
-	aggs      []Agg
-	hasGroup  bool
-	groupCol  string
-	projExpr  any
+	filter       *exprNode
+	kind         queryKind
+	singleAgg    Agg
+	aggs         []Agg
+	hasGroup     bool
+	groupCol     string
+	hasGroupCol2 bool
+	groupCol2    string
+	projExpr     any
 }
 
 // NewQuery returns an empty Query accepting all rows.
@@ -81,6 +83,11 @@ func Where(pred Expr[bool]) *Query {
 // GroupBy begins a grouped Query keyed by an int64 column.
 func GroupBy(col Column[int64]) *Query {
 	return &Query{hasGroup: true, groupCol: col.name}
+}
+
+// GroupBy2 begins a composite 2-column grouped Query keyed by two int64 columns.
+func GroupBy2(c1, c2 Column[int64]) *Query {
+	return &Query{hasGroup: true, groupCol: c1.name, hasGroupCol2: true, groupCol2: c2.name}
 }
 
 // ProjectI64 begins a Query projecting an int64 expression.
@@ -123,6 +130,18 @@ func (q *Query) GroupBy(col Column[int64]) *Query {
 	c := q.clone()
 	c.hasGroup = true
 	c.groupCol = col.name
+	c.hasGroupCol2 = false
+	c.groupCol2 = ""
+	return c
+}
+
+// GroupBy2 groups rows by two composite int64 columns.
+func (q *Query) GroupBy2(c1, c2 Column[int64]) *Query {
+	c := q.clone()
+	c.hasGroup = true
+	c.groupCol = c1.name
+	c.hasGroupCol2 = true
+	c.groupCol2 = c2.name
 	return c
 }
 
@@ -853,6 +872,7 @@ func compileQuery(q *Query) (compiledQuery, error) {
 	}
 
 	groupSlot := -1
+	groupSlot2 := 0
 	if q.hasGroup {
 		if q.kind == qkProjectI64 || q.kind == qkProjectF64 {
 			return compiledQuery{}, fmt.Errorf("dsl: GroupBy cannot be combined with ProjectI64/ProjectF64")
@@ -865,6 +885,13 @@ func compileQuery(q *Query) (compiledQuery, error) {
 			return compiledQuery{}, err
 		}
 		groupSlot = slot
+		if q.hasGroupCol2 {
+			slot2, err := c.resolveColSlot(q.groupCol2, exprjit.TypeInt64)
+			if err != nil {
+				return compiledQuery{}, err
+			}
+			groupSlot2 = slot2
+		}
 		out.groupIsHash = true
 	}
 
@@ -1142,13 +1169,15 @@ func compileQuery(q *Query) (compiledQuery, error) {
 	}
 
 	out.prog = exprjit.Program{
-		Nodes:      c.nodes,
-		NumCols:    c.numCols,
-		FilterNode: filterIdx,
-		ValueNode:  valueIdx,
-		GroupCol:   groupSlot,
-		Sink:       sink,
-		Aggs:       aggSpecs,
+		Nodes:        c.nodes,
+		NumCols:      c.numCols,
+		FilterNode:   filterIdx,
+		ValueNode:    valueIdx,
+		GroupCol:     groupSlot,
+		GroupCol2:    groupSlot2,
+		HasGroupCol2: q.hasGroupCol2,
+		Sink:         sink,
+		Aggs:         aggSpecs,
 	}
 	out.colNames = c.colNames
 	out.colTypes = c.colTypes

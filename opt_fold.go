@@ -1,6 +1,9 @@
 package exprjit
 
-import "math"
+import (
+	"math"
+	"math/bits"
+)
 
 func (o *optimizer) fold(n Node, ranges []ColRange) int32 {
 	switch n.Op {
@@ -165,18 +168,15 @@ func (o *optimizer) foldBinary(n Node) int32 {
 		if cA && vA == -1 {
 			return o.insertWork(Unary(OpNeg, n.B), TypeInt64, nsB, negRange(o.ivs[n.B]), false, 0, false)
 		}
-		// Exact two's complement strength reduction: x * 2^k -> x << k.
+		// Exact two's complement strength reduction: x * 2^k -> x << k,
+		// plus shift-add/sub forms for (2^k ± 1)*2^s, 100, 1000, and negatives.
 		if cB {
-			if sh, ok := isPow2I64(vB); ok {
-				shC := o.emitConst(sh)
-				n = Binary(OpShl, n.A, shC)
-				iv = fullRange()
+			if idx := o.tryFoldMulConst(n.A, vB, nsA); idx >= 0 {
+				return idx
 			}
 		} else if cA {
-			if sh, ok := isPow2I64(vA); ok {
-				shC := o.emitConst(sh)
-				n = Binary(OpShl, n.B, shC)
-				iv = fullRange()
+			if idx := o.tryFoldMulConst(n.B, vA, nsB); idx >= 0 {
+				return idx
 			}
 		}
 	case OpBitAnd:
@@ -279,4 +279,89 @@ func (o *optimizer) foldChoice(n Node) int32 {
 		iv = ivRange{lo: min(o.ivs[n.A].lo, o.ivs[n.B].lo), hi: max(o.ivs[n.A].hi, o.ivs[n.B].hi)}
 	}
 	return o.keep(n, tp, ns, iv, false)
+}
+
+// tryFoldMulConst reduces exact two's-complement integer multiplications by
+// powers of two, (2^k ± 1)*2^s, 25*2^s (including 100), 125*2^s (including 1000),
+// and their negatives into shifts and adds/subs. Returns -1 when no compact
+// strength reduction applies.
+func (o *optimizer) tryFoldMulConst(x int32, c int64, nsX nullState) int32 {
+	if o.workLen+12 >= MaxOps {
+		return -1
+	}
+	iv := mulRange(o.ivs[x], ivRange{lo: c, hi: c})
+	if c == math.MinInt64 {
+		sh := o.emitConst(63)
+		return o.insertWork(Binary(OpShl, x, sh), TypeInt64, nsX, iv, false, 0, false)
+	}
+	neg := c < 0
+	u := uint64(c)
+	if neg {
+		u = uint64(-c)
+	}
+	if u <= 1 {
+		return -1
+	}
+	tz := bits.TrailingZeros64(u)
+	odd := u >> uint(tz)
+	emitShift := func(v int32, s int) int32 {
+		if v < 0 {
+			return -1
+		}
+		if s == 0 {
+			return v
+		}
+		sh := o.emitConst(int64(s))
+		return o.insertWork(Binary(OpShl, v, sh), TypeInt64, nsX, fullRange(), false, 0, false)
+	}
+	var res int32 = -1
+	switch {
+	case odd == 1:
+		res = emitShift(x, tz)
+	case bits.OnesCount64(odd-1) == 1:
+		k := bits.TrailingZeros64(odd - 1)
+		t := emitShift(x, k)
+		res = o.insertWork(Binary(OpAdd, t, x), TypeInt64, nsX, fullRange(), false, 0, false)
+		if tz > 0 {
+			res = emitShift(res, tz)
+		}
+	case odd >= 7 && bits.OnesCount64(odd+1) == 1:
+		k := bits.TrailingZeros64(odd + 1)
+		t := emitShift(x, k)
+		res = o.insertWork(Binary(OpSub, t, x), TypeInt64, nsX, fullRange(), false, 0, false)
+		if tz > 0 {
+			res = emitShift(res, tz)
+		}
+	case odd == 25:
+		s2 := emitShift(x, 2)
+		x5 := o.insertWork(Binary(OpAdd, s2, x), TypeInt64, nsX, fullRange(), false, 0, false)
+		s2b := emitShift(x5, 2)
+		res = o.insertWork(Binary(OpAdd, s2b, x5), TypeInt64, nsX, fullRange(), false, 0, false)
+		if tz > 0 {
+			res = emitShift(res, tz)
+		}
+	case odd == 125:
+		s2 := emitShift(x, 2)
+		x5 := o.insertWork(Binary(OpAdd, s2, x), TypeInt64, nsX, fullRange(), false, 0, false)
+		s2b := emitShift(x5, 2)
+		x25 := o.insertWork(Binary(OpAdd, s2b, x5), TypeInt64, nsX, fullRange(), false, 0, false)
+		s2c := emitShift(x25, 2)
+		res = o.insertWork(Binary(OpAdd, s2c, x25), TypeInt64, nsX, fullRange(), false, 0, false)
+		if tz > 0 {
+			res = emitShift(res, tz)
+		}
+	default:
+		return -1
+	}
+	if res < 0 {
+		return -1
+	}
+	if neg {
+		res = o.insertWork(Unary(OpNeg, res), TypeInt64, nsX, iv, false, 0, false)
+		if res < 0 {
+			return -1
+		}
+	}
+	o.ivs[res] = iv
+	return res
 }

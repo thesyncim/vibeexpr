@@ -60,6 +60,9 @@ func newARM64EmuMem(p *Program, in *EvalInput, res *EvalResult) *a64EmuMem {
 	}
 	if (p.Sink == SinkHashGroupSum || p.Sink == SinkHashGroupMinMaxSumCount) && len(in.HashKeys) > 0 {
 		put(offHashKeysPtr, emuHashKeysBase)
+		if p.HasGroupCol2 && len(in.HashKeys2) > 0 {
+			put(offHashKeys2Ptr, emuHashKeys2Base)
+		}
 		put(offHashSumsPtr, emuHashSumsBase)
 		put(offHashCountsPtr, emuHashCntsBase)
 		put(offHashCap, uint64(len(in.HashKeys)))

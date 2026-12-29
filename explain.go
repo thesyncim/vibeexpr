@@ -15,6 +15,7 @@ const (
 	KernelARM64Scalar
 	KernelARM64NoNull
 	KernelARM64NEON
+	KernelARM64NEONNullable
 	KernelARM64F64Scalar
 	KernelARM64F64NEON
 	KernelARM64Hash
@@ -22,6 +23,7 @@ const (
 	KernelAMD64Scalar
 	KernelAMD64NoNull
 	KernelAMD64AVX2
+	KernelAMD64AVX2Nullable
 	KernelAMD64F64Scalar
 	KernelAMD64F64AVX2
 	KernelAMD64Hash
@@ -41,6 +43,8 @@ func (k KernelKind) String() string {
 		return "arm64-scalar-nonull"
 	case KernelARM64NEON:
 		return "arm64-neon"
+	case KernelARM64NEONNullable:
+		return "arm64-neon-nullable"
 	case KernelARM64F64Scalar:
 		return "arm64-f64-scalar"
 	case KernelARM64F64NEON:
@@ -55,6 +59,8 @@ func (k KernelKind) String() string {
 		return "amd64-scalar-nonull"
 	case KernelAMD64AVX2:
 		return "amd64-avx2"
+	case KernelAMD64AVX2Nullable:
+		return "amd64-avx2-nullable"
 	case KernelAMD64F64Scalar:
 		return "amd64-f64-scalar"
 	case KernelAMD64F64AVX2:

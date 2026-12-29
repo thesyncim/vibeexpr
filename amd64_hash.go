@@ -12,6 +12,9 @@ func (vp *VerifiedProgram) EmitAMD64Hash() ([]byte, error) {
 	if vp == nil || (vp.Program.Sink != SinkHashGroupSum && vp.Program.Sink != SinkHashGroupMinMaxSumCount) {
 		return nil, ErrInvalidIR
 	}
+	if vp.Program.HasGroupCol2 {
+		return nil, ErrUnsupported
+	}
 	p := &vp.Program
 	isMinMax := p.Sink == SinkHashGroupMinMaxSumCount
 	var a x64Asm

@@ -17,6 +17,9 @@ func (vp *VerifiedProgram) EmitARM64Hash() ([]uint32, []byte, []byte, error) {
 	if vp == nil || (vp.Program.Sink != SinkHashGroupSum && vp.Program.Sink != SinkHashGroupMinMaxSumCount) {
 		return nil, nil, nil, ErrInvalidIR
 	}
+	if vp.Program.HasGroupCol2 {
+		return nil, nil, nil, ErrUnsupported
+	}
 	words, raw, err := vp.emitARM64HashGeneral()
 	if err != nil {
 		return nil, nil, nil, err

@@ -41,6 +41,41 @@ func (c *CodeCache) compileVerified(vp *VerifiedProgram) (*CompiledProgram, erro
 	return &CompiledProgram{vp: vp}, nil
 }
 
+// Eval executes p using the fast pure-Go fallback path with 0 B/op warm.
+func (c *CodeCache) Eval(p *Program, in *EvalInput, res *EvalResult) error {
+	if p == nil || res == nil {
+		return ErrBounds
+	}
+	if err := p.CheckBounds(in); err != nil {
+		return err
+	}
+	if p.Sink == SinkTopKF64 {
+		return p.evalTopKF64Fast(in, res)
+	}
+	if p.evalFallbackFastNoNull(in, res) {
+		return nil
+	}
+	return EvalInterpreted(p, in, res)
+}
+
+// EvalVerified executes vp using the fast pure-Go fallback path with 0 B/op warm.
+func (c *CodeCache) EvalVerified(vp *VerifiedProgram, in *EvalInput, res *EvalResult) error {
+	if vp == nil || res == nil {
+		return ErrBounds
+	}
+	if err := vp.CheckBounds(in); err != nil {
+		return err
+	}
+	p := &vp.Program
+	if p.Sink == SinkTopKF64 {
+		return p.evalTopKF64Fast(in, res)
+	}
+	if p.evalFallbackFastNoNull(in, res) {
+		return nil
+	}
+	return EvalInterpreted(p, in, res)
+}
+
 // Info returns diagnostic metadata describing the selected fallback kernel.
 func (cp *CompiledProgram) Info() CompileInfo {
 	if cp == nil {

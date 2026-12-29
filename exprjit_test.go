@@ -550,6 +550,72 @@ func TestConcurrentCompileEvictAndEval(t *testing.T) {
 	}
 }
 
+func TestSingleflightWaiterEvictionRace(t *testing.T) {
+	// Tiny cache forces eviction on every insert while 16 goroutines contend
+	// on singleflight compiles and aggressive GC fires finalizers and stack shrinks.
+	cache := NewCodeCache(8 * 1024)
+	defer func() { _ = cache.Close() }()
+
+	cols := [MaxCols][]int64{0: make([]int64, 64), 1: make([]int64, 64)}
+	for r := range 64 {
+		cols[0][r] = int64(r)
+		cols[1][r] = int64(r % 7)
+	}
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 32)
+	for g := range 16 {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			for i := range 30 {
+				imm := int64(10)
+				if i%2 == 1 {
+					imm = int64(id*31 + i)
+				}
+				p := &Program{
+					NumCols: 2,
+					Nodes: []Node{
+						ColRef(0),
+						ConstI64(imm),
+						Binary(OpGt, 0, 1),
+					},
+					FilterNode: 2,
+					ValueNode:  0,
+					Sink:       SinkSumI64,
+				}
+				cp, err := cache.Compile(p)
+				if err != nil {
+					errs <- err
+					return
+				}
+				in := EvalInput{RowCount: 64, Cols: cols}
+				var r1, r2 EvalResult
+				if err := EvalInterpreted(p, &in, &r1); err != nil {
+					errs <- err
+					return
+				}
+				if err := cp.Eval(&in, &r2); err != nil {
+					errs <- err
+					return
+				}
+				if r1 != r2 {
+					errs <- fmt.Errorf("singleflight mismatch id=%d i=%d: %+v vs %+v", id, i, r1, r2)
+					return
+				}
+				if i%5 == 0 {
+					runtime.GC()
+				}
+			}
+		}(g)
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		t.Fatal(err)
+	}
+}
+
 func BenchmarkExprJIT65k(b *testing.B) {
 	const rows = 65536
 	var cols [MaxCols][]int64

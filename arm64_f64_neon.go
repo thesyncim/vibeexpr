@@ -7,6 +7,9 @@ func (vp *VerifiedProgram) checkARM64F64NEON() string {
 		return "nil program"
 	}
 	p := &vp.Program
+	if p.NumCols > 8 {
+		return "float64 NEON fast path currently requires NumCols <= 8"
+	}
 	switch p.Sink {
 	case SinkSumF64, SinkCount:
 		if len(p.Nodes) > 21 {
@@ -102,7 +105,7 @@ func (vp *VerifiedProgram) EmitARM64F64NEON() ([]uint32, []byte, error) {
 	a.bCond(a64CondLT, 0)
 
 	for c := range p.NumCols {
-		bit := uint8(1) << uint8(c)
+		bit := uint32(1) << uint(c)
 		if (vp.F64ColMask & bit) != 0 {
 			a.ldrOff(uint32(8+c), a64Args, offF64Cols+uint32(c)*8)
 		} else if (vp.UsedCol & bit) != 0 {

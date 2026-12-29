@@ -21,7 +21,7 @@ func isArgsPtrOffset(off uint32) bool {
 		off == offOutI64Ptr || off == offOutF64Ptr || off == offOutNullsPtr || off == offOutBitmaskPtr ||
 		(off >= offBitsetSlotsPtr && off < offBitsetSlotsBits && off%8 == 0) ||
 		off == offHashTouchedPtr || off == offHashMinsPtr || off == offHashMaxsPtr ||
-		off == offMultiAggOutPtr
+		off == offMultiAggOutPtr || off == offHashKeys2Ptr
 }
 
 type x64InstKind uint8

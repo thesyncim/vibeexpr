@@ -24,7 +24,8 @@ const (
 	irPresMask     uint8 = 1 << 5
 	irPresReserved uint8 = 0xC0
 
-	irFlagHasAggs uint8 = 1 << 0
+	irFlagHasAggs      uint8 = 1 << 0
+	irFlagHasGroupCol2 uint8 = 1 << 1
 )
 
 var (
@@ -124,6 +125,10 @@ func EncodeIRFrame(dst []byte, prog *Program) ([]byte, error) {
 			dst = append(dst, byte(a.Op), byte(int8(a.ValueNode)))
 		}
 	}
+	if prog.HasGroupCol2 {
+		flags |= irFlagHasGroupCol2
+		dst = append(dst, byte(prog.GroupCol2))
+	}
 
 	bodyLen := len(dst) - irWireHeaderLen
 	copy(dst[:4], IRWireMagic)
@@ -158,7 +163,7 @@ func DecodeIRFrameInto(raw []byte, nodes []Node) (VerifiedProgram, error) {
 		return VerifiedProgram{}, ErrIRWireCorrupt
 	}
 	flags := raw[5]
-	if raw[4] != IRWireVersion || (flags&^irFlagHasAggs) != 0 {
+	if raw[4] != IRWireVersion || (flags&^(irFlagHasAggs|irFlagHasGroupCol2)) != 0 {
 		return VerifiedProgram{}, ErrIRWireCorrupt
 	}
 	crcOff := len(raw) - irWireCRCLen
@@ -263,19 +268,31 @@ func DecodeIRFrameInto(raw []byte, nodes []Node) (VerifiedProgram, error) {
 			pos += 2
 		}
 	}
+	var hasGroupCol2 bool
+	var groupCol2 int
+	if flags&irFlagHasGroupCol2 != 0 {
+		if pos >= len(body) {
+			return VerifiedProgram{}, ErrIRWireCorrupt
+		}
+		hasGroupCol2 = true
+		groupCol2 = int(body[pos])
+		pos++
+	}
 	if pos != len(body) {
 		return VerifiedProgram{}, ErrIRWireCorrupt
 	}
 
 	prog := Program{
-		Nodes:      nodes[:nodeCount],
-		NumCols:    numCols,
-		FilterNode: filterNode,
-		ValueNode:  valueNode,
-		GroupCol:   groupCol,
-		MaxGroups:  int(maxGroupsU),
-		Sink:       sink,
-		Aggs:       aggs,
+		Nodes:        nodes[:nodeCount],
+		NumCols:      numCols,
+		FilterNode:   filterNode,
+		ValueNode:    valueNode,
+		GroupCol:     groupCol,
+		GroupCol2:    groupCol2,
+		HasGroupCol2: hasGroupCol2,
+		MaxGroups:    int(maxGroupsU),
+		Sink:         sink,
+		Aggs:         aggs,
 	}
 	var vp VerifiedProgram
 	if err := prog.verify(&vp, false); err != nil {

@@ -408,14 +408,27 @@ func (p *Program) applyRowSink(in *EvalInput, res *EvalResult, r, wordIdx int, b
 		if nulls[valIdx] || evalColNull(in.ColNulls[grpCol], wordIdx, bitMask) {
 			return
 		}
+		if p.HasGroupCol2 && evalColNull(in.ColNulls[p.GroupCol2], wordIdx, bitMask) {
+			return
+		}
 		key := in.Cols[grpCol][r]
-		val := vals[valIdx]
+		var key2 int64
 		hCap := uint64(len(in.HashKeys))
 		hMask := hCap - 1
-		slot := HashMix64(uint64(key)) & hMask
+		var slot uint64
+		if p.HasGroupCol2 {
+			key2 = in.Cols[p.GroupCol2][r]
+			slot = HashMix64(uint64(key)^HashMix64(uint64(key2))) & hMask
+		} else {
+			slot = HashMix64(uint64(key)) & hMask
+		}
+		val := vals[valIdx]
 		for range hCap {
 			if in.HashCounts[slot] == 0 {
 				in.HashKeys[slot], in.HashSums[slot], in.HashCounts[slot] = key, val, 1
+				if p.HasGroupCol2 {
+					in.HashKeys2[slot] = key2
+				}
 				if p.Sink == SinkHashGroupMinMaxSumCount {
 					in.HashMins[slot], in.HashMaxs[slot] = val, val
 				}
@@ -427,7 +440,7 @@ func (p *Program) applyRowSink(in *EvalInput, res *EvalResult, r, wordIdx int, b
 				res.Count++
 				return
 			}
-			if in.HashKeys[slot] == key {
+			if in.HashKeys[slot] == key && (!p.HasGroupCol2 || in.HashKeys2[slot] == key2) {
 				in.HashSums[slot] += val
 				if p.Sink == SinkHashGroupMinMaxSumCount {
 					in.HashMins[slot] = min(in.HashMins[slot], val)

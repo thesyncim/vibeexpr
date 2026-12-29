@@ -9,14 +9,14 @@ import (
 type VerifiedProgram struct {
 	Program        Program
 	Types          []ValueType
-	UsedCol        uint8 // bitmask of referenced columns
-	F64ColMask     uint8 // bitmask of float64 columns referenced by OpF64ColRef
+	UsedCol        uint32 // bitmask of referenced columns
+	F64ColMask     uint32 // bitmask of float64 columns referenced by OpF64ColRef
 	UsesF64        bool
 	UsesBitset     bool
-	BitsetSlotMask uint8 // bit s = 1 iff OpBitsetSlot references slot s
-	ParamMask      uint8 // bit s = 1 iff OpParamI64 or OpParamF64 references slot s
-	F64ParamMask   uint8 // bit s = 1 iff OpParamF64 references slot s
-	ParamCount     int   // popcount(ParamMask)
+	BitsetSlotMask uint8  // bit s = 1 iff OpBitsetSlot references slot s
+	ParamMask      uint16 // bit s = 1 iff OpParamI64 or OpParamF64 references slot s
+	F64ParamMask   uint16 // bit s = 1 iff OpParamF64 references slot s
+	ParamCount     int    // popcount(ParamMask)
 	FP             uint64
 }
 
@@ -53,13 +53,15 @@ func (p *Program) clone() Program {
 	// Copy only the scalar fields. Assigning *p first would make the
 	// optimizer's temporary node array escape even after replacing Nodes.
 	out := Program{
-		Nodes:      make([]Node, len(p.Nodes)),
-		NumCols:    p.NumCols,
-		FilterNode: p.FilterNode,
-		ValueNode:  p.ValueNode,
-		GroupCol:   p.GroupCol,
-		MaxGroups:  p.MaxGroups,
-		Sink:       p.Sink,
+		Nodes:        make([]Node, len(p.Nodes)),
+		NumCols:      p.NumCols,
+		FilterNode:   p.FilterNode,
+		ValueNode:    p.ValueNode,
+		GroupCol:     p.GroupCol,
+		GroupCol2:    p.GroupCol2,
+		HasGroupCol2: p.HasGroupCol2,
+		MaxGroups:    p.MaxGroups,
+		Sink:         p.Sink,
 	}
 	copy(out.Nodes, p.Nodes)
 	if len(p.Aggs) > 0 {
@@ -100,13 +102,13 @@ func (p *Program) verify(vp *VerifiedProgram, detailed bool) error {
 	}
 
 	var types [MaxOps]ValueType
-	var usedCols uint8
-	var f64Cols uint8
+	var usedCols uint32
+	var f64Cols uint32
 	usesF64 := sm.NeedsF64
 	usesBitset := false
 	var bitsetSlotMask uint8
-	var paramMask uint8
-	var f64ParamMask uint8
+	var paramMask uint16
+	var f64ParamMask uint16
 	validRef := func(idx, limit int, want ValueType) bool {
 		return idx >= 0 && idx < limit && (want == TypeInvalid || types[idx] == want)
 	}
@@ -150,7 +152,7 @@ func (p *Program) verify(vp *VerifiedProgram, detailed bool) error {
 				}
 				return fmt.Errorf("%w: node %d Col %d >= NumCols %d", ErrInvalidIR, i, n.Col, p.NumCols)
 			}
-			mask := uint8(1) << n.Col
+			mask := uint32(1) << uint(n.Col)
 			isF64 := n.Op == OpF64ColRef
 			if usedCols&mask != 0 && (f64Cols&mask != 0) != isF64 {
 				if !detailed {
@@ -198,7 +200,7 @@ func (p *Program) verify(vp *VerifiedProgram, detailed bool) error {
 				}
 				return fmt.Errorf("%w: node %d param slot %d out of [0,%d)", ErrInvalidIR, i, n.Imm, MaxParams)
 			}
-			pm := uint8(1) << uint8(n.Imm)
+			pm := uint16(1) << uint(n.Imm)
 			isF64 := n.Op == OpParamF64
 			if paramMask&pm != 0 && (f64ParamMask&pm != 0) != isF64 {
 				if !detailed {
@@ -287,13 +289,39 @@ func (p *Program) verify(vp *VerifiedProgram, detailed bool) error {
 			}
 			return fmt.Errorf("%w: MaxGroups %d out of [1,%d]", ErrInvalidIR, p.MaxGroups, MaxGroups)
 		}
-		if (f64Cols & (1 << uint8(p.GroupCol))) != 0 {
+		if (f64Cols & (uint32(1) << uint(p.GroupCol))) != 0 {
 			if !detailed {
 				return ErrInvalidIR
 			}
 			return fmt.Errorf("%w: GroupCol %d cannot be a float64 column", ErrInvalidIR, p.GroupCol)
 		}
-		usedCols |= 1 << uint8(p.GroupCol)
+		usedCols |= uint32(1) << uint(p.GroupCol)
+		if p.HasGroupCol2 {
+			if p.Sink != SinkHashGroupSum && p.Sink != SinkHashGroupMinMaxSumCount {
+				if !detailed {
+					return ErrInvalidIR
+				}
+				return fmt.Errorf("%w: HasGroupCol2 only valid on hash-group sinks", ErrInvalidIR)
+			}
+			if p.GroupCol2 < 0 || p.GroupCol2 >= p.NumCols {
+				if !detailed {
+					return ErrInvalidIR
+				}
+				return fmt.Errorf("%w: GroupCol2 %d out of [0,%d)", ErrInvalidIR, p.GroupCol2, p.NumCols)
+			}
+			if (f64Cols & (uint32(1) << uint(p.GroupCol2))) != 0 {
+				if !detailed {
+					return ErrInvalidIR
+				}
+				return fmt.Errorf("%w: GroupCol2 %d cannot be a float64 column", ErrInvalidIR, p.GroupCol2)
+			}
+			usedCols |= uint32(1) << uint(p.GroupCol2)
+		}
+	} else if p.HasGroupCol2 {
+		if !detailed {
+			return ErrInvalidIR
+		}
+		return fmt.Errorf("%w: HasGroupCol2 only valid on hash-group sinks", ErrInvalidIR)
 	}
 
 	if vp == nil {
@@ -310,6 +338,6 @@ func (p *Program) verify(vp *VerifiedProgram, detailed bool) error {
 	vp.BitsetSlotMask = bitsetSlotMask
 	vp.ParamMask = paramMask
 	vp.F64ParamMask = f64ParamMask
-	vp.ParamCount = bits.OnesCount8(paramMask)
+	vp.ParamCount = bits.OnesCount16(paramMask)
 	return nil
 }
