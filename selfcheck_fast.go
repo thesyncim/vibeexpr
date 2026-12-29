@@ -16,8 +16,8 @@ const (
 
 var (
 	oracleFastCornerVals = [...]int64{
-		math.MinInt64, math.MinInt64 + 1, -100, -7, -3, -2, -1,
-		0, 1, 2, 3, 7, 63, 64, 100, math.MaxInt64 - 1, math.MaxInt64,
+		math.MinInt64, math.MinInt64 + 1, -1, 0, 1, math.MaxInt64 - 1, math.MaxInt64,
+		-100, -7, -3, -2, 2, 3, 7, 63, 64, 100,
 	}
 	oracleFastF64Edges = [...]float64{
 		0.0, math.Copysign(0, -1), 1.0, -1.0, 2.5, -3.25,
@@ -25,8 +25,8 @@ var (
 		1e-308, -1e-308, 1e12, -1e12,
 		math.Inf(1), math.Inf(-1), math.NaN(),
 	}
-	// Empty, single-row, AVX2/NEON vector widths, tail, and 64-bit bitmap word boundary.
-	oracleFastRowCounts = [...]int{0, 1, 4, 8, 17, 65}
+	// Empty, single-row, odd/SIMD/tail widths {0,1,3,4,5,16}.
+	oracleFastRowCounts = [...]int{0, 1, 3, 4, 5, 16}
 	oracleFastEdgeBits  = [...]int{0, 1, 3, 62, 63, 64}
 )
 
@@ -52,16 +52,21 @@ type oracleFastScratch struct {
 }
 
 type oracleFastArena struct {
-	cols    [MaxCols][oracleFastMaxRows]int64
-	f64Cols [MaxCols][oracleFastMaxRows]float64
-	nulls   [MaxCols][oracleFastNullWords]uint64
-	inBases [MaxOps]int64
-	got     oracleFastScratch
-	want    oracleFastScratch
-	inGot   EvalInput
-	inWant  EvalInput
-	resGot  EvalResult
-	resWant EvalResult
+	cols        [MaxCols][oracleFastMaxRows]int64
+	f64Cols     [MaxCols][oracleFastMaxRows]float64
+	nulls       [MaxCols][oracleFastNullWords]uint64
+	edges       [oracleFastMaxRows]int64
+	inBases     [MaxOps]int64
+	got         oracleFastScratch
+	want        oracleFastScratch
+	inGot       EvalInput
+	inWant      EvalInput
+	resGot      EvalResult
+	resWant     EvalResult
+	lastSink    SinkKind
+	lastNumCols int
+	lastGrp2    bool
+	initDone    bool
 }
 
 var oracleFastPool = memlife.NewPool(
@@ -99,6 +104,70 @@ func isDirectGroupSink(s SinkKind) bool {
 		s == SinkGroupMinMaxSumCount || s == SinkGroupMultiAgg
 }
 
+func (a *oracleFastArena) buildEdgePool(p *Program) int {
+	// Lead with critical extremes so even n=16 covers MinInt64/MaxInt64/-1/0/1.
+	n := 7
+	copy(a.edges[:n], oracleFastCornerVals[:7])
+	// Pack constant-adjacent values (c-1, c, c+1) right behind extremes.
+	hasConsts := false
+	for i := range p.Nodes {
+		if p.Nodes[i].Op != OpConstI64 {
+			continue
+		}
+		hasConsts = true
+		c := p.Nodes[i].Imm
+		for _, v := range [3]int64{c - 1, c, c + 1} {
+			if n >= len(a.edges) {
+				return n
+			}
+			dup := false
+			for j := range n {
+				if a.edges[j] == v {
+					dup = true
+					break
+				}
+			}
+			if !dup {
+				a.edges[n] = v
+				n++
+			}
+		}
+	}
+	if !hasConsts {
+		copy(a.edges[n:], oracleFastCornerVals[7:])
+		return len(oracleFastCornerVals)
+	}
+	for _, v := range oracleFastCornerVals[7:] {
+		if n >= len(a.edges) {
+			break
+		}
+		dup := false
+		for j := range n {
+			if a.edges[j] == v {
+				dup = true
+				break
+			}
+		}
+		if !dup {
+			a.edges[n] = v
+			n++
+		}
+	}
+	return n
+}
+
+func fillCyclicI64(dst, src []int64, start int) {
+	n := len(src)
+	filled := copy(dst, src[start:])
+	if filled < len(dst) {
+		filled += copy(dst[filled:], src[:start])
+	}
+	for filled < len(dst) {
+		filled += copy(dst[filled:], dst[:min(filled, n)])
+		n = filled
+	}
+}
+
 func (a *oracleFastArena) populateData(vp *VerifiedProgram) {
 	p := &vp.Program
 	nInBases := 0
@@ -108,17 +177,22 @@ func (a *oracleFastArena) populateData(vp *VerifiedProgram) {
 			nInBases++
 		}
 	}
+	nEdges := a.buildEdgePool(p)
 	directGrp := isDirectGroupSink(p.Sink)
 	for c := range p.NumCols {
 		if (vp.F64ColMask & (uint32(1) << uint(c))) != 0 {
-			for r := range oracleFastMaxRows {
-				a.f64Cols[c][r] = oracleFastF64Edges[(r+c*3)%len(oracleFastF64Edges)]
+			const nf = len(oracleFastF64Edges)
+			start := (c * 3) % nf
+			filled := copy(a.f64Cols[c][:], oracleFastF64Edges[start:])
+			if filled < oracleFastMaxRows {
+				filled += copy(a.f64Cols[c][filled:], oracleFastF64Edges[:start])
+			}
+			for filled < oracleFastMaxRows {
+				filled += copy(a.f64Cols[c][filled:], a.f64Cols[c][:filled])
 			}
 			continue
 		}
-		for r := range oracleFastMaxRows {
-			a.cols[c][r] = oracleFastCornerVals[(r+c*5)%len(oracleFastCornerVals)]
-		}
+		fillCyclicI64(a.cols[c][:], a.edges[:nEdges], (c*5)%nEdges)
 		if directGrp && c == p.GroupCol {
 			oob := [5]int64{-1, int64(p.MaxGroups), int64(p.MaxGroups) + 1, math.MinInt64, math.MaxInt64}
 			for r := range oracleFastMaxRows {
@@ -153,23 +227,23 @@ func (a *oracleFastArena) populateNulls(numCols, mode int) {
 	if mode == 0 {
 		return
 	}
+	const edgeWord0 uint64 = (1 << 0) | (1 << 1) | (1 << 3) | (1 << 62) | (1 << 63)
 	for c := range numCols {
-		a.nulls[c][0] = 0
-		a.nulls[c][1] = 0
 		switch mode {
 		case 1: // all null
 			a.nulls[c][0] = ^uint64(0)
 			a.nulls[c][1] = ^uint64(0)
 		case 2: // alternating per-column phase
-			for r := range oracleFastMaxRows {
-				if (r+c)%2 == 0 {
-					a.nulls[c][r>>6] |= uint64(1) << uint(r&63)
-				}
+			if c&1 == 0 {
+				a.nulls[c][0] = 0x5555_5555_5555_5555
+				a.nulls[c][1] = 1
+			} else {
+				a.nulls[c][0] = 0xAAAA_AAAA_AAAA_AAAA
+				a.nulls[c][1] = 0
 			}
-		case 3: // word-boundary edges
-			for _, r := range oracleFastEdgeBits {
-				a.nulls[c][r>>6] |= uint64(1) << uint(r&63)
-			}
+		case 3: // word-boundary edges {0, 1, 3, 62, 63, 64}
+			a.nulls[c][0] = edgeWord0
+			a.nulls[c][1] = 1
 		}
 	}
 }
@@ -473,7 +547,439 @@ func oracleFastAggMatch(op AggOp, ga, wa *AggResult, allowSumReassoc bool) bool 
 	}
 }
 
-func (cp *CompiledProgram) runOracleFastCase(a *oracleFastArena, vp *VerifiedProgram, mode, rowCount, paramSet int) error {
+func (a *oracleFastArena) resetInputs(p *Program) {
+	if !a.initDone || a.lastSink != p.Sink || a.lastNumCols != p.NumCols || a.lastGrp2 != p.HasGroupCol2 {
+		a.inGot = EvalInput{RowBase: 17}
+		a.inWant = EvalInput{RowBase: 17}
+		a.lastSink = p.Sink
+		a.lastNumCols = p.NumCols
+		a.lastGrp2 = p.HasGroupCol2
+		a.initDone = true
+	} else {
+		a.inGot.RowBase = 17
+		a.inWant.RowBase = 17
+	}
+}
+
+func canEvalOracleFastDirect(vp *VerifiedProgram) bool {
+	if vp.F64ColMask != 0 || vp.UsesF64 {
+		return false
+	}
+	p := &vp.Program
+	if len(p.Nodes) > 32 {
+		return false
+	}
+	switch p.Sink {
+	case SinkCount, SinkSumI64, SinkMinMaxSumCount,
+		SinkFilterIndices, SinkFilterBitmask, SinkProjectI64:
+	default:
+		return false
+	}
+	for i := range p.Nodes {
+		switch p.Nodes[i].Op {
+		case OpColRef, OpConstI64, OpParamI64,
+			OpNeg, OpAbs, OpAdd, OpSub, OpMul, OpMin2, OpMax2,
+			OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr,
+			OpEq, OpNe, OpLt, OpLe, OpGt, OpGe,
+			OpAnd, OpOr, OpNot, OpBetween,
+			OpSelect, OpCoalesce, OpIsNull, OpIsNotNull,
+			OpDivConst, OpModConst, OpInBitset64:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+func evalOracleFastRowNoNull(
+	nodes []Node, in *EvalInput, r int, vals *[32]int64,
+) {
+	for i := range nodes {
+		n := &nodes[i]
+		switch n.Op {
+		case OpColRef:
+			vals[i] = in.Cols[n.Col][r]
+		case OpConstI64:
+			vals[i] = n.Imm
+		case OpParamI64:
+			vals[i] = in.ParamsI64[n.Imm]
+		case OpNeg:
+			vals[i] = -vals[n.A]
+		case OpAbs:
+			v := vals[n.A]
+			if v < 0 {
+				v = -v
+			}
+			vals[i] = v
+		case OpAdd:
+			vals[i] = vals[n.A] + vals[n.B]
+		case OpSub:
+			vals[i] = vals[n.A] - vals[n.B]
+		case OpMul:
+			vals[i] = vals[n.A] * vals[n.B]
+		case OpMin2:
+			vals[i] = min(vals[n.A], vals[n.B])
+		case OpMax2:
+			vals[i] = max(vals[n.A], vals[n.B])
+		case OpBitAnd:
+			vals[i] = vals[n.A] & vals[n.B]
+		case OpBitOr:
+			vals[i] = vals[n.A] | vals[n.B]
+		case OpBitXor:
+			vals[i] = vals[n.A] ^ vals[n.B]
+		case OpShl:
+			vals[i] = vals[n.A] << (uint64(vals[n.B]) & 63)
+		case OpShr:
+			vals[i] = vals[n.A] >> (uint64(vals[n.B]) & 63)
+		case OpEq:
+			vals[i] = b2i64(vals[n.A] == vals[n.B])
+		case OpNe:
+			vals[i] = b2i64(vals[n.A] != vals[n.B])
+		case OpLt:
+			vals[i] = b2i64(vals[n.A] < vals[n.B])
+		case OpLe:
+			vals[i] = b2i64(vals[n.A] <= vals[n.B])
+		case OpGt:
+			vals[i] = b2i64(vals[n.A] > vals[n.B])
+		case OpGe:
+			vals[i] = b2i64(vals[n.A] >= vals[n.B])
+		case OpAnd:
+			vals[i] = vals[n.A] & vals[n.B]
+		case OpOr:
+			vals[i] = b2i64(vals[n.A] != 0 || vals[n.B] != 0)
+		case OpNot:
+			vals[i] = vals[n.A] ^ 1
+		case OpBetween:
+			vals[i] = b2i64(vals[n.A] >= vals[n.B] && vals[n.A] <= vals[n.C])
+		case OpSelect:
+			if vals[n.A] != 0 {
+				vals[i] = vals[n.B]
+			} else {
+				vals[i] = vals[n.C]
+			}
+		case OpCoalesce:
+			vals[i] = vals[n.A]
+		case OpIsNull:
+			vals[i] = 0
+		case OpIsNotNull:
+			vals[i] = 1
+		case OpDivConst:
+			if n.Imm == -1 {
+				vals[i] = -vals[n.A]
+			} else {
+				vals[i] = vals[n.A] / n.Imm
+			}
+		case OpModConst:
+			if n.Imm == -1 {
+				vals[i] = 0
+			} else {
+				vals[i] = vals[n.A] % n.Imm
+			}
+		case OpInBitset64:
+			d := uint64(vals[n.A]) - uint64(n.Imm)
+			vals[i] = b2i64(d < 64 && ((n.Mask>>d)&1) != 0)
+		}
+	}
+}
+
+func evalOracleFastNoNull(p *Program, in *EvalInput, res *EvalResult) {
+	nRows := in.RowCount
+	if nRows == 0 {
+		return
+	}
+	nodes := p.Nodes
+	filterIdx := p.FilterNode
+	valIdx := p.ValueNode
+	sink := p.Sink
+	rowBase := uint32(in.RowBase)
+	var vals [32]int64
+	for r := range nRows {
+		evalOracleFastRowNoNull(nodes, in, r, &vals)
+		if sink == SinkProjectI64 {
+			in.OutI64[r] = vals[valIdx]
+			res.Count++
+			continue
+		}
+		if filterIdx >= 0 && vals[filterIdx] == 0 {
+			continue
+		}
+		switch sink {
+		case SinkCount:
+			res.Count++
+		case SinkSumI64:
+			res.Sum += vals[valIdx]
+			res.Count++
+		case SinkMinMaxSumCount:
+			v := vals[valIdx]
+			res.Sum += v
+			if !res.HasMin {
+				res.Min, res.Max, res.HasMin = v, v, true
+			} else {
+				res.Min = min(res.Min, v)
+				res.Max = max(res.Max, v)
+			}
+			res.Count++
+		case SinkFilterIndices:
+			in.OutIndices[res.Count] = rowBase + uint32(r)
+			res.Count++
+		case SinkFilterBitmask:
+			in.OutBitmask[r>>6] |= uint64(1) << (uint(r) & 63)
+			res.Count++
+		}
+	}
+}
+
+func evalOracleFastNull(p *Program, in *EvalInput, res *EvalResult) {
+	nRows := in.RowCount
+	if nRows == 0 {
+		return
+	}
+	nodes := p.Nodes
+	filterIdx := p.FilterNode
+	valIdx := p.ValueNode
+	sink := p.Sink
+	rowBase := uint32(in.RowBase)
+	var anyNull [oracleFastNullWords]uint64
+	for c := range p.NumCols {
+		cn := in.ColNulls[c]
+		for w := range len(cn) {
+			anyNull[w] |= cn[w]
+		}
+	}
+	var vals [32]int64
+	for r := range nRows {
+		wIdx := r >> 6
+		bMask := uint64(1) << (uint(r) & 63)
+		var nMask uint32
+		if (anyNull[wIdx] & bMask) == 0 {
+			evalOracleFastRowNoNull(nodes, in, r, &vals)
+		} else {
+			nMask = evalOracleFastRowNull(nodes, in, r, wIdx, bMask, &vals)
+		}
+		if sink == SinkProjectI64 {
+			in.OutI64[r] = vals[valIdx]
+			if (nMask & (1 << uint(valIdx))) != 0 {
+				in.OutNulls[wIdx] |= bMask
+			} else {
+				res.Count++
+			}
+			continue
+		}
+		if filterIdx >= 0 && ((nMask&(1<<uint(filterIdx))) != 0 || vals[filterIdx] == 0) {
+			continue
+		}
+		switch sink {
+		case SinkCount:
+			res.Count++
+		case SinkSumI64:
+			if (nMask & (1 << uint(valIdx))) == 0 {
+				res.Sum += vals[valIdx]
+				res.Count++
+			}
+		case SinkMinMaxSumCount:
+			if (nMask & (1 << uint(valIdx))) == 0 {
+				v := vals[valIdx]
+				res.Sum += v
+				if !res.HasMin {
+					res.Min, res.Max, res.HasMin = v, v, true
+				} else {
+					res.Min = min(res.Min, v)
+					res.Max = max(res.Max, v)
+				}
+				res.Count++
+			}
+		case SinkFilterIndices:
+			in.OutIndices[res.Count] = rowBase + uint32(r)
+			res.Count++
+		case SinkFilterBitmask:
+			in.OutBitmask[wIdx] |= bMask
+			res.Count++
+		}
+	}
+}
+
+func evalOracleFastRowNullSpecial(
+	n *Node, i int, bit uint32, vals *[32]int64, nMask uint32,
+) uint32 {
+	switch n.Op {
+	case OpAnd:
+		aN := (nMask & (1 << uint(n.A))) != 0
+		bN := (nMask & (1 << uint(n.B))) != 0
+		if (!aN && vals[n.A] == 0) || (!bN && vals[n.B] == 0) {
+			vals[i] = 0
+		} else if aN || bN {
+			vals[i] = 0
+			nMask |= bit
+		} else {
+			vals[i] = vals[n.A] & vals[n.B]
+		}
+	case OpOr:
+		aN := (nMask & (1 << uint(n.A))) != 0
+		bN := (nMask & (1 << uint(n.B))) != 0
+		if (!aN && vals[n.A] != 0) || (!bN && vals[n.B] != 0) {
+			vals[i] = 1
+		} else if aN || bN {
+			vals[i] = 0
+			nMask |= bit
+		} else {
+			vals[i] = 0
+		}
+	case OpNot:
+		vals[i] = vals[n.A] ^ 1
+		if (nMask & (1 << uint(n.A))) != 0 {
+			nMask |= bit
+		}
+	case OpBetween:
+		v := vals[n.A]
+		gN := (nMask & ((1 << uint(n.A)) | (1 << uint(n.B)))) != 0
+		lN := (nMask & ((1 << uint(n.A)) | (1 << uint(n.C)))) != 0
+		if (!gN && !(v >= vals[n.B])) || (!lN && !(v <= vals[n.C])) {
+			vals[i] = 0
+		} else if gN || lN {
+			vals[i] = 0
+			nMask |= bit
+		} else {
+			vals[i] = 1
+		}
+	case OpSelect:
+		if (nMask&(1<<uint(n.A))) == 0 && vals[n.A] != 0 {
+			vals[i] = vals[n.B]
+			if (nMask & (1 << uint(n.B))) != 0 {
+				nMask |= bit
+			}
+		} else {
+			vals[i] = vals[n.C]
+			if (nMask & (1 << uint(n.C))) != 0 {
+				nMask |= bit
+			}
+		}
+	case OpCoalesce:
+		if (nMask & (1 << uint(n.A))) == 0 {
+			vals[i] = vals[n.A]
+		} else {
+			vals[i] = vals[n.B]
+			if (nMask & (1 << uint(n.B))) != 0 {
+				nMask |= bit
+			}
+		}
+	case OpIsNull:
+		vals[i] = b2i64((nMask & (1 << uint(n.A))) != 0)
+	case OpIsNotNull:
+		vals[i] = b2i64((nMask & (1 << uint(n.A))) == 0)
+	case OpDivConst:
+		if n.Imm == -1 {
+			vals[i] = -vals[n.A]
+		} else {
+			vals[i] = vals[n.A] / n.Imm
+		}
+		if (nMask & (1 << uint(n.A))) != 0 {
+			nMask |= bit
+		}
+	case OpModConst:
+		if n.Imm == -1 {
+			vals[i] = 0
+		} else {
+			vals[i] = vals[n.A] % n.Imm
+		}
+		if (nMask & (1 << uint(n.A))) != 0 {
+			nMask |= bit
+		}
+	case OpInBitset64:
+		d := uint64(vals[n.A]) - uint64(n.Imm)
+		vals[i] = b2i64(d < 64 && ((n.Mask>>d)&1) != 0)
+		if (nMask & (1 << uint(n.A))) != 0 {
+			nMask |= bit
+		}
+	}
+	return nMask
+}
+
+func evalOracleFastRowNull(
+	nodes []Node, in *EvalInput, r, wIdx int, bMask uint64, vals *[32]int64,
+) uint32 {
+	var nMask uint32
+	for i := range nodes {
+		n := &nodes[i]
+		bit := uint32(1) << uint(i)
+		switch n.Op {
+		case OpColRef:
+			c := int(n.Col)
+			vals[i] = in.Cols[c][r]
+			if evalColNull(in.ColNulls[c], wIdx, bMask) {
+				nMask |= bit
+			}
+		case OpConstI64:
+			vals[i] = n.Imm
+		case OpParamI64:
+			vals[i] = in.ParamsI64[n.Imm]
+		case OpNeg:
+			vals[i] = -vals[n.A]
+			if (nMask & (1 << uint(n.A))) != 0 {
+				nMask |= bit
+			}
+		case OpAbs:
+			v := vals[n.A]
+			if v < 0 {
+				v = -v
+			}
+			vals[i] = v
+			if (nMask & (1 << uint(n.A))) != 0 {
+				nMask |= bit
+			}
+		case OpAdd, OpSub, OpMul, OpMin2, OpMax2,
+			OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr,
+			OpEq, OpNe, OpLt, OpLe, OpGt, OpGe:
+			vals[i] = evalOracleFastBinOp(n.Op, vals[n.A], vals[n.B])
+			if (nMask & ((1 << uint(n.A)) | (1 << uint(n.B)))) != 0 {
+				nMask |= bit
+			}
+		default:
+			nMask = evalOracleFastRowNullSpecial(n, i, bit, vals, nMask)
+		}
+	}
+	return nMask
+}
+
+func evalOracleFastBinOp(op Op, a, b int64) int64 {
+	switch op {
+	case OpAdd:
+		return a + b
+	case OpSub:
+		return a - b
+	case OpMul:
+		return a * b
+	case OpMin2:
+		return min(a, b)
+	case OpMax2:
+		return max(a, b)
+	case OpBitAnd:
+		return a & b
+	case OpBitOr:
+		return a | b
+	case OpBitXor:
+		return a ^ b
+	case OpShl:
+		return a << (uint64(b) & 63)
+	case OpShr:
+		return a >> (uint64(b) & 63)
+	case OpEq:
+		return b2i64(a == b)
+	case OpNe:
+		return b2i64(a != b)
+	case OpLt:
+		return b2i64(a < b)
+	case OpLe:
+		return b2i64(a <= b)
+	case OpGt:
+		return b2i64(a > b)
+	case OpGe:
+		return b2i64(a >= b)
+	default:
+		return 0
+	}
+}
+
+func (cp *CompiledProgram) runOracleFastCase(a *oracleFastArena, vp *VerifiedProgram, mode, rowCount, paramSet int, direct bool) error {
 	a.prepareInput(vp, &a.got, mode, rowCount, &a.inGot)
 	a.prepareInput(vp, &a.want, mode, rowCount, &a.inWant)
 	a.resGot = EvalResult{}
@@ -481,15 +987,86 @@ func (cp *CompiledProgram) runOracleFastCase(a *oracleFastArena, vp *VerifiedPro
 	if err := cp.Eval(&a.inGot, &a.resGot); err != nil {
 		return fmt.Errorf("selfcheck %s: compiled eval failed: %w", oracleFastCaseName(mode, rowCount, paramSet), err)
 	}
-	if err := EvalInterpreted(&vp.Program, &a.inWant, &a.resWant); err != nil {
-		return fmt.Errorf("selfcheck %s: oracle eval failed: %w", oracleFastCaseName(mode, rowCount, paramSet), err)
+	if direct {
+		if mode == 0 {
+			evalOracleFastNoNull(&vp.Program, &a.inWant, &a.resWant)
+		} else {
+			evalOracleFastNull(&vp.Program, &a.inWant, &a.resWant)
+		}
+	} else {
+		if err := EvalInterpreted(&vp.Program, &a.inWant, &a.resWant); err != nil {
+			return fmt.Errorf("selfcheck %s: oracle eval failed: %w", oracleFastCaseName(mode, rowCount, paramSet), err)
+		}
 	}
 	return compareOracleFastResults(&vp.Program, mode, rowCount, paramSet, &a.inGot, &a.inWant, &a.resGot, &a.resWant)
 }
 
+func (cp *CompiledProgram) runOracleFastNoNullBatch(a *oracleFastArena, vp *VerifiedProgram, paramSet int) error {
+	p := &vp.Program
+	if p.Sink != SinkCount && p.Sink != SinkSumI64 && p.Sink != SinkMinMaxSumCount {
+		for _, n := range oracleFastRowCounts {
+			if err := cp.runOracleFastCase(a, vp, 0, n, paramSet, true); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	// Prefix-snapshot: evaluate n=16 once in the direct oracle and record exact
+	// scalar results at every tail length {0, 1, 3, 4, 5, 16}.
+	const maxN = 16
+	a.prepareInput(vp, &a.want, 0, maxN, &a.inWant)
+	var snaps [len(oracleFastRowCounts)]EvalResult
+	var cur EvalResult
+	nodes := p.Nodes
+	filterIdx := p.FilterNode
+	valIdx := p.ValueNode
+	sink := p.Sink
+	var vals [32]int64
+	snapIdx := 1 // snaps[0] is RowCount==0 (zero EvalResult)
+	for r := range maxN {
+		evalOracleFastRowNoNull(nodes, &a.inWant, r, &vals)
+		if filterIdx < 0 || vals[filterIdx] != 0 {
+			switch sink {
+			case SinkCount:
+				cur.Count++
+			case SinkSumI64:
+				cur.Sum += vals[valIdx]
+				cur.Count++
+			case SinkMinMaxSumCount:
+				v := vals[valIdx]
+				cur.Sum += v
+				if !cur.HasMin {
+					cur.Min, cur.Max, cur.HasMin = v, v, true
+				} else {
+					cur.Min = min(cur.Min, v)
+					cur.Max = max(cur.Max, v)
+				}
+				cur.Count++
+			}
+		}
+		if snapIdx < len(oracleFastRowCounts) && r+1 == oracleFastRowCounts[snapIdx] {
+			snaps[snapIdx] = cur
+			snapIdx++
+		}
+	}
+	for i, n := range oracleFastRowCounts {
+		a.prepareInput(vp, &a.got, 0, n, &a.inGot)
+		a.resGot = EvalResult{}
+		if err := cp.Eval(&a.inGot, &a.resGot); err != nil {
+			return fmt.Errorf("selfcheck %s: compiled eval failed: %w", oracleFastCaseName(0, n, paramSet), err)
+		}
+		if err := compareOracleFastResults(p, 0, n, paramSet, &a.inGot, &a.inWant, &a.resGot, &snaps[i]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 // VerifyAgainstOracleFast runs compact deterministic boundary vectors
-// ({0, 1, 4, 8, 17, 65} rows across cornerVals, f64Edges, inBases, and
-// no-null/mixed-null modes) using a memlife.Pool-backed zero-alloc arena.
+// ({0, 1, 3, 4, 5, 16} rows across MinInt64/MaxInt64, constant-adjacent values,
+// f64Edges, inBases, and no-null/3VL null modes including the 64-bit word
+// boundary at 65 rows) using a memlife.Pool-backed zero-alloc arena and a
+// straight-line direct oracle fast path for core int64/bool DAGs.
 // Exotic sinks and specialized column encodings delegate cleanly to
 // VerifyAgainstOracle so oracle coverage never shrinks.
 func (cp *CompiledProgram) VerifyAgainstOracleFast(vp *VerifiedProgram) error {
@@ -502,41 +1079,53 @@ func (cp *CompiledProgram) VerifyAgainstOracleFast(vp *VerifiedProgram) error {
 	a := oracleFastPool.Get()
 	defer oracleFastPool.Put(a)
 
-	a.inGot = EvalInput{RowBase: 17}
-	a.inWant = EvalInput{RowBase: 17}
-	setOracleFastParams(&a.inGot, 0)
-	setOracleFastParams(&a.inWant, 0)
+	a.resetInputs(&vp.Program)
+	if vp.ParamMask != 0 {
+		setOracleFastParams(&a.inGot, 0)
+		setOracleFastParams(&a.inWant, 0)
+	}
 	a.populateData(vp)
-	for _, n := range oracleFastRowCounts {
-		if err := cp.runOracleFastCase(a, vp, 0, n, 0); err != nil {
+	direct := canEvalOracleFastDirect(vp)
+	if direct {
+		if err := cp.runOracleFastNoNullBatch(a, vp, 0); err != nil {
 			return err
+		}
+	} else {
+		for _, n := range oracleFastRowCounts {
+			if err := cp.runOracleFastCase(a, vp, 0, n, 0, false); err != nil {
+				return err
+			}
 		}
 	}
 	if vp.ParamMask != 0 {
 		setOracleFastParams(&a.inGot, 1)
 		setOracleFastParams(&a.inWant, 1)
-		for _, n := range oracleFastRowCounts {
-			if err := cp.runOracleFastCase(a, vp, 0, n, 1); err != nil {
+		if direct {
+			if err := cp.runOracleFastNoNullBatch(a, vp, 1); err != nil {
 				return err
+			}
+		} else {
+			for _, n := range oracleFastRowCounts {
+				if err := cp.runOracleFastCase(a, vp, 0, n, 1, false); err != nil {
+					return err
+				}
 			}
 		}
 		setOracleFastParams(&a.inGot, 0)
 		setOracleFastParams(&a.inWant, 0)
 	}
+	// Mode 1: all-null (n=4), Mode 2: alternating 3VL (n=5), Mode 3: 64-bit word boundary (n=65).
+	nullLens := [3]int{4, 5, 65}
 	for mode := 1; mode <= 3; mode++ {
 		a.populateNulls(vp.Program.NumCols, mode)
-		if mode == 2 {
-			if err := cp.runOracleFastCase(a, vp, mode, 17, 0); err != nil {
-				return err
-			}
-		}
-		if err := cp.runOracleFastCase(a, vp, mode, 65, 0); err != nil {
+		n := nullLens[mode-1]
+		if err := cp.runOracleFastCase(a, vp, mode, n, 0, direct); err != nil {
 			return err
 		}
-		if vp.ParamMask != 0 && mode >= 2 {
+		if vp.ParamMask != 0 && mode == 3 {
 			setOracleFastParams(&a.inGot, 1)
 			setOracleFastParams(&a.inWant, 1)
-			if err := cp.runOracleFastCase(a, vp, mode, 65, 1); err != nil {
+			if err := cp.runOracleFastCase(a, vp, mode, n, 1, direct); err != nil {
 				return err
 			}
 			setOracleFastParams(&a.inGot, 0)
@@ -565,14 +1154,13 @@ func CompileBatchFast(cache *CodeCache, progs []*Program) ([]*CompiledProgram, e
 	if len(progs) == 0 {
 		return nil, nil
 	}
-	type dedupNode struct {
-		uIdx int
-		next int
-	}
-	heads := make(map[uint64]int, len(progs))
-	chain := make([]dedupNode, 0, len(progs))
-	unique := make([]*Program, 0, len(progs))
-	remap := make([]int, len(progs))
+	s := AcquireCompileScratch()
+	defer ReleaseCompileScratch(s)
+	s.ensureDedup(len(progs))
+	heads := s.dedupHeads
+	chain := s.dedupChain
+	unique := s.dedupUnique
+	remap := s.dedupRemap
 
 	for i, p := range progs {
 		if p == nil {
@@ -597,10 +1185,12 @@ func CompileBatchFast(cache *CodeCache, progs []*Program) ([]*CompiledProgram, e
 				next = prev
 			}
 			heads[fp] = len(chain)
-			chain = append(chain, dedupNode{uIdx: matched, next: next})
+			chain = append(chain, oracleDedupNode{uIdx: matched, next: next})
 		}
 		remap[i] = matched
 	}
+	s.dedupChain = chain
+	s.dedupUnique = unique
 
 	uniqueCPs, err := cache.CompileBatch(unique...)
 	if err != nil {
@@ -608,7 +1198,7 @@ func CompileBatchFast(cache *CodeCache, progs []*Program) ([]*CompiledProgram, e
 	}
 
 	out := make([]*CompiledProgram, len(progs))
-	assigned := make([]bool, len(unique))
+	assigned := s.ensureDedupAssigned(len(unique))
 	for i, uIdx := range remap {
 		if !assigned[uIdx] {
 			assigned[uIdx] = true

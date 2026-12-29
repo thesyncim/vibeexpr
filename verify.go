@@ -61,6 +61,20 @@ func VerifyIR(p *Program) (*VerifiedProgram, error) {
 	return &vp, nil
 }
 
+// verifyCold validates p with full error diagnostics while skipping allocation
+// of the unused VerifiedProgram.Types slice on cold JIT compilation paths.
+func verifyCold(p *Program) (*VerifiedProgram, error) {
+	s := AcquireCompileScratch()
+	defer ReleaseCompileScratch(s)
+	var vp VerifiedProgram
+	if err := p.verifyOpts(&vp, true, false, &s.Types); err != nil {
+		return nil, err
+	}
+	vp.Program = p.clone()
+	vp.FP = vp.Program.Fingerprint()
+	return &vp, nil
+}
+
 func (p *Program) clone() Program {
 	// Copy only the scalar fields. Assigning *p first would make the
 	// optimizer's temporary node array escape even after replacing Nodes.
@@ -88,6 +102,11 @@ func (p *Program) clone() Program {
 // With a nil destination it validates only. Wire calls skip retained types
 // and formatting diagnostics so even malformed frames need no allocation.
 func (p *Program) verify(vp *VerifiedProgram, detailed bool) error {
+	var types [MaxOps]ValueType
+	return p.verifyOpts(vp, detailed, detailed, &types)
+}
+
+func (p *Program) verifyOpts(vp *VerifiedProgram, detailed, keepTypes bool, types *[MaxOps]ValueType) error {
 	if p == nil {
 		if !detailed {
 			return ErrInvalidIR
@@ -120,7 +139,6 @@ func (p *Program) verify(vp *VerifiedProgram, detailed bool) error {
 		return fmt.Errorf("%w: invalid float mode %d", ErrInvalidIR, p.FloatMode)
 	}
 
-	var types [MaxOps]ValueType
 	var usedCols uint32
 	var f64Cols uint32
 	var compCols uint32
@@ -450,7 +468,7 @@ func (p *Program) verify(vp *VerifiedProgram, detailed bool) error {
 	if vp == nil {
 		return nil
 	}
-	if detailed {
+	if keepTypes {
 		vp.Types = make([]ValueType, len(p.Nodes))
 		copy(vp.Types, types[:len(p.Nodes)])
 	}

@@ -6,12 +6,26 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
+
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 // NativeJITSupported reports whether native W^X execution is compiled in.
 func NativeJITSupported() bool { return true }
 
 const codeCacheShards = 16
+const maxInlineInflight = 8
+
+var compileWaitPool = memlife.NewPool(
+	func() *compileWait { return &compileWait{} },
+	func(w *compileWait) bool {
+		if w == nil {
+			return false
+		}
+		*w = compileWait{}
+		return true
+	},
+)
 
 type execEntry struct {
 	vp     *VerifiedProgram
@@ -84,23 +98,27 @@ type execCacheSlot struct {
 }
 
 type compileWait struct {
+	fp      uint64
 	prog    Program
 	next    *compileWait
 	done    chan struct{}
 	waiters int64
+	inMap   bool
 	entry   *execEntry
 	cp      *CompiledProgram // non-nil only on non-cached fallback/error-free return
 	err     error
 }
 
 type codeCacheShard struct {
-	mu       sync.RWMutex
-	entries  []execCacheSlot
-	count    int
-	used     int
-	hand     int // CLOCK eviction hand
-	closed   bool
-	inflight map[uint64]*compileWait
+	mu           sync.RWMutex
+	entries      []execCacheSlot
+	count        int
+	used         int
+	hand         int // CLOCK eviction hand
+	closed       bool
+	inflightHead *compileWait
+	inflightLen  int
+	inflight     map[uint64]*compileWait
 }
 
 // CodeCache manages bounded W^X executable mappings for verified expression DAGs.
@@ -215,15 +233,55 @@ func (s *codeCacheShard) deleteSlotLocked(hole uint64) {
 }
 
 func (s *codeCacheShard) findInflightLocked(fp uint64, p *Program) *compileWait {
-	for w := s.inflight[fp]; w != nil; w = w.next {
-		if w.prog.Equal(p) {
+	for w := s.inflightHead; w != nil; w = w.next {
+		if w.fp == fp && w.prog.Equal(p) {
 			return w
+		}
+	}
+	if s.inflight != nil {
+		for w := s.inflight[fp]; w != nil; w = w.next {
+			if w.prog.Equal(p) {
+				return w
+			}
 		}
 	}
 	return nil
 }
 
+func (s *codeCacheShard) addInflightLocked(fp uint64, w *compileWait) {
+	w.fp = fp
+	if s.inflightLen < maxInlineInflight {
+		w.inMap = false
+		w.next = s.inflightHead
+		s.inflightHead = w
+		s.inflightLen++
+		return
+	}
+	w.inMap = true
+	if s.inflight == nil {
+		s.inflight = make(map[uint64]*compileWait)
+	}
+	w.next = s.inflight[fp]
+	s.inflight[fp] = w
+}
+
 func (s *codeCacheShard) removeInflightLocked(fp uint64, target *compileWait) {
+	if !target.inMap {
+		var prev *compileWait
+		for w := s.inflightHead; w != nil; prev, w = w, w.next {
+			if w == target {
+				if prev == nil {
+					s.inflightHead = w.next
+				} else {
+					prev.next = w.next
+				}
+				w.next = nil
+				s.inflightLen--
+				return
+			}
+		}
+		return
+	}
 	var prev *compileWait
 	for w := s.inflight[fp]; w != nil; prev, w = w, w.next {
 		if w == target {
@@ -380,7 +438,7 @@ func (c *CodeCache) Compile(p *Program) (*CompiledProgram, error) {
 		sh.mu.RUnlock()
 	}
 
-	vp, err := VerifyIR(p)
+	vp, err := verifyCold(p)
 	if err != nil {
 		return nil, err
 	}
@@ -433,9 +491,13 @@ func (c *CodeCache) compileVerified(vp *VerifiedProgram) (*CompiledProgram, erro
 		return cp, nil
 	}
 	if w := sh.findInflightLocked(fp, &vp.Program); w != nil {
+		if w.done == nil {
+			w.done = make(chan struct{})
+		}
+		done := w.done
 		w.waiters++
 		sh.mu.Unlock()
-		<-w.done
+		<-done
 		if w.err != nil {
 			return nil, w.err
 		}
@@ -445,33 +507,39 @@ func (c *CodeCache) compileVerified(vp *VerifiedProgram) (*CompiledProgram, erro
 		}
 		return w.cp, nil
 	}
-	w := &compileWait{prog: vp.Program, next: sh.inflight[fp], done: make(chan struct{})}
-	if sh.inflight == nil {
-		sh.inflight = make(map[uint64]*compileWait)
-	}
-	sh.inflight[fp] = w
+	w := compileWaitPool.Get()
+	w.prog = vp.Program
+	sh.addInflightLocked(fp, w)
 	sh.mu.Unlock()
 
 	entry, fallbackCP, err := c.buildEntry(vp)
+
+	finishWait := func() {
+		if w.waiters == 0 {
+			compileWaitPool.Put(w)
+		} else {
+			close(w.done)
+		}
+	}
 
 	sh.mu.Lock()
 	sh.removeInflightLocked(fp, w)
 	if err != nil {
 		w.err = err
-		close(w.done)
+		finishWait()
 		sh.mu.Unlock()
 		return nil, err
 	}
 	if entry == nil {
 		w.cp = fallbackCP
-		close(w.done)
+		finishWait()
 		sh.mu.Unlock()
 		return fallbackCP, nil
 	}
 	if sh.closed {
 		entry.dropRef()
 		w.err = ErrCacheClosed
-		close(w.done)
+		finishWait()
 		sh.mu.Unlock()
 		return nil, ErrCacheClosed
 	}
@@ -483,7 +551,7 @@ func (c *CodeCache) compileVerified(vp *VerifiedProgram) (*CompiledProgram, erro
 			existing.refs.Add(w.waiters)
 		}
 		w.entry = existing
-		close(w.done)
+		finishWait()
 		sh.mu.Unlock()
 		return cp, nil
 	}
@@ -500,7 +568,7 @@ func (c *CodeCache) compileVerified(vp *VerifiedProgram) (*CompiledProgram, erro
 		entry.refs.Add(w.waiters)
 	}
 	w.entry = entry
-	close(w.done)
+	finishWait()
 	sh.mu.Unlock()
 	return cp, nil
 }
@@ -513,14 +581,19 @@ func (c *CodeCache) buildEntry(vp *VerifiedProgram) (*execEntry, *CompiledProgra
 		return nil, &CompiledProgram{vp: vp, info: info}, nil
 	}
 
-	// The input is already verified. Verify the optimized copy independently
-	// before emitting code, retaining the original for the oracle and cache key.
-	var nodes [MaxOps]Node
-	optP, _ := vp.Program.optimizeCore(nil, nodes[:0])
-	optVP, err := VerifyIR(&optP)
-	if err != nil {
-		optVP = vp
+	// The input is already verified. Only re-verify when the optimizer actually
+	// transforms the program, retaining the original for the oracle and cache key.
+	s := AcquireCompileScratch()
+	optP, _ := vp.Program.optimizeCore(nil, s.OptNodes[:0])
+	optVP := vp
+	if !optP.Equal(&vp.Program) {
+		var err error
+		optVP, err = verifyCold(&optP)
+		if err != nil {
+			optVP = vp
+		}
 	}
+	ReleaseCompileScratch(s)
 
 	raw, noNullRaw, info, err := optVP.emitAndVerifyHost()
 	if err != nil {
@@ -1090,7 +1163,7 @@ func (c *CodeCache) CompileBatch(progs ...*Program) ([]*CompiledProgram, error) 
 		}
 		sh.mu.RUnlock()
 
-		vp, err := VerifyIR(p)
+		vp, err := verifyCold(p)
 		if err != nil {
 			for _, h := range out {
 				if h != nil {
@@ -1105,12 +1178,15 @@ func (c *CodeCache) CompileBatch(progs ...*Program) ([]*CompiledProgram, error) 
 			out[i] = &CompiledProgram{vp: vp, info: info}
 			continue
 		}
-		var nodes [MaxOps]Node
-		optP, _ := vp.Program.optimizeCore(nil, nodes[:0])
-		optVP, err := VerifyIR(&optP)
-		if err != nil {
-			optVP = vp
+		s := AcquireCompileScratch()
+		optP, _ := vp.Program.optimizeCore(nil, s.OptNodes[:0])
+		optVP := vp
+		if !optP.Equal(&vp.Program) {
+			if ovp, oerr := verifyCold(&optP); oerr == nil {
+				optVP = ovp
+			}
 		}
+		ReleaseCompileScratch(s)
 		raw, noNullRaw, info, err := optVP.emitAndVerifyHost()
 		if err != nil {
 			if err == ErrUnsupported {
