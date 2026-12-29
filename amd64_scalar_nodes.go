@@ -79,6 +79,79 @@ func (a *x64Asm) emitColumn(i int, n Node) {
 	a.patchRel32(skipN, len(a.b))
 }
 
+// emitLoadCompressedU64 loads row idxReg's width-bit LSB-first unsigned integer
+// from args.CompressedCols[col] into RAX (zero-extended to 64 bits).
+// Clobbers RAX, RCX, RDX, R9. Preserves RDI, RSI, R8, R10, R11.
+func (a *x64Asm) emitLoadCompressedU64(col uint32, width uint64, idxReg uint8) error {
+	a.loadDisp32(x64R9, x64RDI, uint32(offCompressedCols)+col*8)
+	switch width {
+	case 2:
+		a.movRR(x64RCX, idxReg)
+		a.shrImm(x64RCX, 2)
+		a.loadZXByteIdx(x64RAX, x64R9, x64RCX)
+		a.movRR(x64RCX, idxReg)
+		a.movImm64(x64RDX, 3)
+		a.andRR(x64RCX, x64RDX)
+		a.shlImm(x64RCX, 1)
+		a.shrCL(x64RAX)
+		a.andRR(x64RAX, x64RDX)
+	case 4:
+		a.movRR(x64RCX, idxReg)
+		a.shrImm(x64RCX, 1)
+		a.loadZXByteIdx(x64RAX, x64R9, x64RCX)
+		a.movRR(x64RCX, idxReg)
+		a.movImm64(x64RDX, 1)
+		a.andRR(x64RCX, x64RDX)
+		a.shlImm(x64RCX, 2)
+		a.shrCL(x64RAX)
+		a.movImm64(x64RDX, 0xF)
+		a.andRR(x64RAX, x64RDX)
+	case 8:
+		a.loadZXByteIdx(x64RAX, x64R9, idxReg)
+	case 16:
+		a.loadZXWordIdx(x64RAX, x64R9, idxReg)
+	case 32:
+		a.loadDWordIdx(x64RAX, x64R9, idxReg)
+	default:
+		return ErrInvalidIR
+	}
+	return nil
+}
+
+func (a *x64Asm) emitCompressedColumn(i int, n Node) error {
+	c := uint32(n.Col)
+	if err := a.emitLoadCompressedU64(c, n.Mask, x64RSI); err != nil {
+		return err
+	}
+	switch n.Op {
+	case OpColRefZigZagW:
+		// (u >> 1) ^ -(u & 1)
+		a.movRR(x64RCX, x64RAX)
+		a.shrImm(x64RCX, 1)
+		a.movImm64(x64RDX, 1)
+		a.andRR(x64RAX, x64RDX)
+		a.negR(x64RAX)
+		a.xorRR(x64RAX, x64RCX)
+	case OpColRefFOR:
+		if n.Imm != 0 {
+			a.movImm64(x64RCX, n.Imm)
+			a.addRR(x64RAX, x64RCX)
+		}
+	}
+	a.storeNode(i, x64RAX)
+	a.loadDisp32(x64R9, x64RDI, offColNulls+c*8)
+	a.testRR(x64R9, x64R9)
+	skipN := a.jccRel32(x64CondE)
+	a.movRR(x64RCX, x64RSI)
+	a.shrImm(x64RCX, 6)
+	a.loadIdx8(x64RAX, x64R9, x64RCX)
+	a.movRR(x64RCX, x64RSI)
+	a.shrCL(x64RAX)
+	a.setNullBit(i, x64RAX)
+	a.patchRel32(skipN, len(a.b))
+	return nil
+}
+
 func (a *x64Asm) emitNeg(i int, n Node) {
 	a.loadNode(x64RAX, int(n.A))
 	a.negR(x64RAX)
@@ -419,6 +492,15 @@ func (a *x64Asm) emitIntScalarNode(i int, n Node) (bool, error) {
 	switch n.Op {
 	case OpColRef:
 		a.emitColumn(i, n)
+	case OpColRefBitPacked, OpColRefZigZagW, OpColRefFOR:
+		if err := a.emitCompressedColumn(i, n); err != nil {
+			return false, err
+		}
+	case OpHashProbeExists, OpHashProbeI64:
+		// Linear hash-probe loops require a dedicated verifier-recognized backward
+		// branch (like VerifyAMD64HashCode). Return (false, nil) so EmitAMD64()
+		// cleanly returns ErrUnsupported until wired into the probe verifier path.
+		return false, nil
 	case OpConstI64:
 		a.movImm64(x64RAX, n.Imm)
 		a.storeNode(i, x64RAX)
