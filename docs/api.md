@@ -104,5 +104,86 @@ Import path: `github.com/thesyncim/vibeexpr` (package name `exprjit`).
 
 ## v0.4.0 Additions
 
-- **Explicit `FloatMode` contract**: `Program.FloatMode` (`FloatStrict`, `FloatFast`, `FloatReproducible`) and `(*dsl.Query).WithFloatMode(...)`.
-- **Off-heap scratch & encoder pooling**: `DefaultOffHeapAllocator`, `OffHeapScratchPool`, `NewOffHeapPipelineScratch`, `dsl.NewOffHeapScratch`, and `dsl.NewOffHeapScratchPool`, backed by `github.com/thesyncim/vibemem` (off-heap Go jemalloc-style allocator) and `github.com/thesyncim/vibemem/memlife` (`memlife.NewPool`) for zero-GC off-heap scratch pooling and `jsonb.Encoder` pooling.
+- **Wide IR limits**: `MaxCols = 32`, `MaxParams = 16`, `MaxAggs = 16`.
+- **Explicit `FloatMode` contract**: `Program.FloatMode` (`FloatStrict`, `FloatFast`, `FloatReproducible`) and `(*dsl.Query).WithFloatMode(...)`:
+
+  | Mode | Behavior |
+  | --- | --- |
+  | `FloatStrict` *(default)* | Exact sequential interpreter order, bit-for-bit IEEE-754 parity on non-NaN results, zero tolerance. |
+  | `FloatFast` | Explicitly opts into SIMD lane reassociation for `float64` sums. |
+  | `FloatReproducible` | Deterministic cross-architecture sequential reduction across ARM64, AMD64, and portable backends. |
+
+- **Exact SQL 3VL `OpBetween` & `OpF64Between`**: `(x >= lo) AND (x <= hi)` (e.g., `5 BETWEEN 10 AND NULL -> FALSE`, `NOT (5 BETWEEN 10 AND NULL) -> TRUE`).
+- **Off-heap scratch & encoder pooling**: `DefaultOffHeapAllocator`, `OffHeapScratchPool`, `NewOffHeapScratchPool`, `NewOffHeapMultiAggScratchPool`, `NewOffHeapPipelineScratch`, `NewOffHeapMultiAggPipelineScratch`, `OffHeapInt128HashScratch`, `OffHeapStrView16HashScratch`, `dsl.NewOffHeapScratch`, and `dsl.NewOffHeapScratchPool`, backed by `github.com/thesyncim/vibemem` (off-heap Go jemalloc-style allocator) and `github.com/thesyncim/vibemem/memlife` (`memlife.NewPool`) for zero-GC off-heap scratch pooling and `jsonb.Encoder` pooling.
+- **Native `Int128`, `StringView16`, and W^X slab packing**: `CompileInt128`, `CompileStrView16`, and `(*CodeCache).CompileBatch`.
+
+## Cookbook Examples
+
+### Zero-Alloc Multi-Aggregate Wire Decode (`DecodeIRFrameAllInto`)
+
+```go
+raw, err := exprjit.EncodeIRFrame(nil, prog)
+if err != nil {
+	panic(err)
+}
+
+var nodeBuf [exprjit.MaxOps]exprjit.Node
+var aggBuf [exprjit.MaxAggs]exprjit.AggSpec
+vp, err := exprjit.DecodeIRFrameAllInto(raw, nodeBuf[:], aggBuf[:])
+if err != nil {
+	panic(err)
+}
+_ = vp // verified, 0 allocs/op on caller-owned buffers
+```
+
+### Off-Heap Scratch Pooling (`vibemem` + `memlife.NewPool`)
+
+```go
+pool := exprjit.NewOffHeapMultiAggScratchPool(
+	exprjit.DefaultOffHeapAllocator(),
+	1024, // maxGroups
+	4,    // maxAggs
+	0,    // topK
+)
+sc, err := pool.Get()
+if err != nil {
+	panic(err)
+}
+defer pool.Put(sc) // resets hash occupancy and returns slab to memlife.Pool
+```
+
+### Native `Int128` & `StringView16` Kernels
+
+```go
+// Int128 (DECIMAL(38,s) / UUID) range filter + exact 128-bit Min/Max/Sum/Count:
+c128, err := exprjit.CompileInt128(exprjit.Int128Query{
+	Op:   exprjit.Int128OpBetween,
+	Sink: exprjit.SinkMinMaxSumCount,
+})
+if err != nil {
+	panic(err)
+}
+defer c128.Release()
+
+// StringView16 (German-style inline/prefix string) prefix filter:
+cStr, err := exprjit.CompileStrView16(exprjit.StrView16Query{
+	Op:   exprjit.StrOpPrefix,
+	Sink: exprjit.SinkCount,
+})
+if err != nil {
+	panic(err)
+}
+defer cStr.Release()
+```
+
+### W^X Slab Batch Compilation (`CompileBatch`)
+
+```go
+compiled, err := cache.CompileBatch(progA, progB, progC)
+if err != nil {
+	panic(err)
+}
+for _, cp := range compiled {
+	defer cp.Release()
+}
+```

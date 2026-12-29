@@ -27,6 +27,8 @@ A statically verified ARM64 and AMD64 expression JIT compiler for Go, featuring 
 
 ## Quickstart
 
+### Raw IR (`exprjit`)
+
 ```go
 package main
 
@@ -72,6 +74,51 @@ func main() {
 	fmt.Printf("count=%d sum=%d\n", res.Count, res.Sum) // count=2 sum=500
 }
 ```
+
+### Typed DSL + `FloatMode` + Off-Heap `vibemem` Scratch Pool
+
+```go
+price := dsl.Float64("price")
+plan, err := dsl.Where(price.Gt(dsl.Float64Const(0))).
+	WithFloatMode(exprjit.FloatStrict). // default: bit-for-bit IEEE-754 parity
+	Sum(price).
+	Compile()
+if err != nil {
+	panic(err)
+}
+defer plan.Close()
+
+// Zero-GC off-heap scratch pool backed by vibemem + memlife.NewPool.
+pool := dsl.NewOffHeapScratchPool(exprjit.DefaultOffHeapAllocator(), 0)
+sc, err := pool.Get()
+if err != nil {
+	panic(err)
+}
+defer pool.Put(sc)
+```
+
+See [docs/api.md](docs/api.md) and [docs/dsl.md](docs/dsl.md) for full cookbook examples (`DecodeIRFrameAllInto`, `OffHeapScratchPool`, `CompileInt128`, `CompileStrView16`, and `CompileBatch` W^X slabs).
+
+## `FloatMode` Contract
+
+| Mode | Reduction Order | IEEE-754 Parity | Use Case |
+| --- | --- | --- | --- |
+| `FloatStrict` *(default)* | Exact sequential interpreter order | Bit-for-bit parity on non-NaN results (zero tolerance) | Exact SQL/financial parity |
+| `FloatFast` | SIMD lane reassociation for `float64` sums | Within floating-point reassociation | Maximum SIMD throughput |
+| `FloatReproducible` | Deterministic cross-architecture sequential reduction | Identical across ARM64, AMD64, and portable backends | Cross-platform determinism |
+
+## Verification Layers
+
+| Layer | Artifact / Suite | What It Verifies |
+| --- | --- | --- |
+| IR Static Verification | `VerifyIR` (`verify.go`) | Strict DAG order, types, `MaxCols=32`/`MaxParams=16`/`MaxAggs=16` bounds, non-zero divisors |
+| SMT Optimizer & 3VL Proofs | `proofs/` (`bash proofs/verify.sh`, Z3) | 11 SMT-LIB 2.6 files / 213 `unsat` checks for optimizer rewrites & exact SQL 3VL (`OpBetween`/`OpF64Between`) |
+| Symbolic Translation Validation | `tv_smt_test.go` (`REQUIRE_Z3=1`) | Independent straight-line SMT validation: 22 ARM64 + 22 AMD64 = 44/44 `unsat` |
+| Static ISA Verifiers | `VerifyARM64*`, `VerifyAMD64*` | Opcode/register allowlists, CFG instruction boundaries, bounded backward branches, pointer-provenance taint proof |
+| Differential Oracle Self-Check | `selfcheck.go` | Compares every newly compiled entry against unoptimized `EvalInterpreted`; fails closed on mismatch |
+| SQLite3 Cross-Check & Fuzz/Mutation | `formal_sota_test.go`, `formal_verify_test.go`, `FuzzDecodeIRFrame` | SQLite3 3VL cross-check, metamorphic & boundary tests, mutation soundness, adversarial attack matrix |
+
+> *Scope:* These layers provide defense-in-depth static, SMT, and differential verification, **not** an end-to-end machine-checked compiler proof (such as Rocq or Lean 4).
 
 ## Architecture Summary
 

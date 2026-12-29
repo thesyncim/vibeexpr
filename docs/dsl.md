@@ -61,6 +61,41 @@ scratch := dsl.NewScratch(0)
 res, err := plan.EvalInto(scratch, batch) // 0 B/op, 0 allocs/op warm
 ```
 
+## `FloatMode` & Off-Heap `vibemem` Scratch Pooling
+
+Use `(*Query).WithFloatMode` to control `float64` sum reduction semantics
+(`exprjit.FloatStrict` default for bit-for-bit IEEE-754 parity on non-NaN
+results, `exprjit.FloatFast` to opt into SIMD lane reassociation, or
+`exprjit.FloatReproducible` for deterministic cross-architecture sequential
+reduction):
+
+```go
+price := dsl.Float64("price")
+plan, err := dsl.Where(price.Gt(dsl.Float64Const(0))).
+	WithFloatMode(exprjit.FloatFast).
+	Sum(price).
+	Compile()
+if err != nil {
+	panic(err)
+}
+defer plan.Close()
+```
+
+For zero-GC-scan scratch buffers backed by `github.com/thesyncim/vibemem` and
+`github.com/thesyncim/vibemem/memlife` (`memlife.NewPool`), use
+`dsl.NewOffHeapScratchPool`:
+
+```go
+pool := dsl.NewOffHeapScratchPool(exprjit.DefaultOffHeapAllocator(), 1024)
+sc, err := pool.Get()
+if err != nil {
+	panic(err)
+}
+defer pool.Put(sc)
+
+res, err := plan.EvalInto(sc, batch) // 0 B/op, 0 allocs/op warm
+```
+
 ## Parameter Reuse & Diagnostics
 
 - Changing `Param` values between calls reuses the **same** compiled native

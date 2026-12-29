@@ -44,6 +44,15 @@ go test -fuzz=FuzzCompileTrigger -fuzztime=2s ./sqlfunc
 > constitute a machine-checked end-to-end proof of the entire compiler or
 > runtime (for example, Rocq or Lean 4).
 
+| Layer | Suite / File | Coverage |
+| --- | --- | --- |
+| IR Verification | `VerifyIR` (`verify.go`) | Topological DAG order, types, `MaxCols=32`/`MaxParams=16`/`MaxAggs=16` bounds, non-zero divisors |
+| SMT Optimizer & 3VL Proofs | `proofs/` (`bash proofs/verify.sh`) | 11 SMT-LIB 2.6 files / 213 `unsat` checks (parallel via `Z3_JOBS`) covering optimizer rewrites & exact SQL 3VL (`OpBetween`/`OpF64Between`) |
+| Symbolic Translation Validation | `tv_smt_test.go` (`REQUIRE_Z3=1`) | Independent straight-line SMT validation: 22 ARM64 + 22 AMD64 = 44/44 `unsat` |
+| Static ISA Verifiers | `VerifyARM64*`, `VerifyAMD64*`, `formal_verify_test.go` | Opcode/register allowlists, CFG boundaries, bounded backward branches, pointer-provenance taint proof, adversarial attack matrix |
+| Differential Oracle Self-Check | `selfcheck.go`, `TestSelfCheckCatchesCorruption` | Compares every newly compiled native entry against unoptimized `EvalInterpreted`; fails closed on mismatch |
+| SQLite3 Cross-Check & SOTA Suites | `formal_sota_test.go`, `arm64_emu_test.go`, `amd64_emu_test.go` | SQLite3 3VL cross-check, metamorphic & boundary tests, mutation soundness, cross-arch emulator parity & `FloatMode` |
+
 - `TestUnsafeStrictlyIsolated` (`formal_verify_test.go`) — parses AST imports
   for every `.go` file and verifies only `exec_unix.go` and `exec_windows.go`
   import `unsafe`.
@@ -52,11 +61,12 @@ go test -fuzz=FuzzCompileTrigger -fuzztime=2s ./sqlfunc
   fallback emitters.
 - `TestSelfCheckCatchesCorruption` — confirms oracle self-check fails closed on
   any mismatch.
-- `proofs/` (`bash proofs/verify.sh`) — Z3 SMT-LIB2 proof suite covering
-  optimizer rewrites and SQL 3VL semantics (including `OpBetween` /
-  `OpF64Between`).
+- `proofs/` (`bash proofs/verify.sh`) — parallel Z3 SMT-LIB 2.6 proof suite
+  (11 files / 213 `unsat` checks) covering optimizer rewrites and SQL 3VL
+  semantics (including `OpBetween` / `OpF64Between`).
 - `tv_smt_test.go` (`TestTranslationValidation`) — independent straight-line
-  symbolic translation validation against the IR semantics.
+  symbolic translation validation (22 ARM64 + 22 AMD64 = 44/44 `unsat`) against
+  the IR semantics.
 - `arm64_emu_test.go` / `amd64_emu_test.go` — software instruction emulators
   that execute emitted machine code for both architectures regardless of host
   CPU, verifying exact SQL 3VL parity and `FloatMode` semantics (`FloatStrict`
@@ -70,13 +80,16 @@ go test -fuzz=FuzzCompileTrigger -fuzztime=2s ./sqlfunc
 ## CI Jobs (`.github/workflows/ci.yml`)
 
 - `test` (`ubuntu-latest`, `macos-latest`): prints `sqlite3 --version`, runs
-  `go vet`, `-race`, `GOEXPERIMENT=simd`, `-tags nojit`, `-tags memguard`
-  (`TestOffHeap|TestCompileBatch`), and `FuzzDecodeIRFrame` (15s smoke).
-- `smt-proofs` (`ubuntu-latest`): installs `z3`, runs `bash proofs/verify.sh`,
-  and runs `REQUIRE_Z3=1` SMT optimizer and translation validation tests.
-- `test-windows` (`windows-latest`): runs native Windows x64 JIT tests.
-- `cross-build` (`ubuntu-latest`): cross-compiles Linux, 386, ARM64, and
-  Windows targets.
+  `go vet ./...`, `-race -short`, targeted `GOEXPERIMENT=simd -short` (`. ./jsonb`),
+  targeted `-tags nojit -short` (`. ./dsl`), `-tags memguard`
+  (`TestOffHeap|TestCompileBatch`), and `FuzzDecodeIRFrame` (10s smoke).
+- `smt-proofs` (`ubuntu-latest`): installs `z3`, runs parallel
+  `bash proofs/verify.sh` (11 SMT-LIB 2.6 files / 213 `unsat` checks), and runs
+  `REQUIRE_Z3=1` SMT optimizer and translation validation tests (44/44 `unsat`).
+- `test-windows` (`windows-latest`): runs native Windows x64 JIT tests (`-short`).
+- `cross-build` (`ubuntu-latest`): runs 6 cross-builds (`linux/amd64` with
+  `GOEXPERIMENT=simd`, `linux/arm64`, `linux/386`, `windows/386`, `windows/amd64`,
+  plus `windows/amd64` test binary compile).
 
 ## Cross-Compilation Matrix
 
