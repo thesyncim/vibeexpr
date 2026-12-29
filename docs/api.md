@@ -105,4 +105,4 @@ Import path: `github.com/thesyncim/vibeexpr` (package name `exprjit`).
 ## v0.4.0 Additions
 
 - **Explicit `FloatMode` contract**: `Program.FloatMode` (`FloatStrict`, `FloatFast`, `FloatReproducible`) and `(*dsl.Query).WithFloatMode(...)`.
-- **Off-heap scratch pooling**: `DefaultOffHeapAllocator`, `OffHeapScratchPool`, `NewOffHeapPipelineScratch`, `dsl.NewOffHeapScratch`, and `dsl.NewOffHeapScratchPool`, backed by `vibemem`'s pure-Go jemalloc-style allocator plus standard `sync.Pool` pooling (zero `vibemem/memlife.NewPool` usage).
+- **Off-heap scratch & encoder pooling**: `DefaultOffHeapAllocator`, `OffHeapScratchPool`, `NewOffHeapPipelineScratch`, `dsl.NewOffHeapScratch`, and `dsl.NewOffHeapScratchPool`, backed by `github.com/thesyncim/vibemem` (off-heap Go jemalloc-style allocator) and `github.com/thesyncim/vibemem/memlife` (`memlife.NewPool`) for zero-GC off-heap scratch pooling and `jsonb.Encoder` pooling.

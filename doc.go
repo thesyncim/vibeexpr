@@ -28,8 +28,10 @@
 //     0 allocs/op; DecodeIRFrameAllInto decodes multi-aggregate frames into
 //     caller-owned buffers with zero allocations.
 //   - Off-heap scratch pooling: DefaultOffHeapAllocator and OffHeapScratchPool
-//     (and dsl.NewOffHeapScratchPool) use vibemem's Go jemalloc-style allocator
-//     with standard sync.Pool pooling and zero vibemem/memlife.NewPool usage.
+//     (and dsl.NewOffHeapScratchPool) use github.com/thesyncim/vibemem
+//     (off-heap Go jemalloc-style allocator) and
+//     github.com/thesyncim/vibemem/memlife (memlife.NewPool) for zero-GC
+//     scratch and jsonb.Encoder pooling.
 //   - Security, verification scope & unsafe isolation: unsafe is permitted ONLY
 //     in exec_unix.go and exec_windows.go (enforced by
 //     TestUnsafeStrictlyIsolated). Every emitted stream passes its architecture
