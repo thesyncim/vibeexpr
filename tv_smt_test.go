@@ -2127,6 +2127,9 @@ func checkSMTProof(t *testing.T, z3Path, arch, name string, c *smtCtx, irVal, ir
 }
 
 func TestTranslationValidationARM64(t *testing.T) {
+	if os.Getenv("REQUIRE_Z3") != "1" && (testing.Short() || !NativeJITSupported()) {
+		t.Skip("skipping ARM64 translation validation under -short / nojit (run with REQUIRE_Z3=1 or full go test)")
+	}
 	z3Path := findZ3(t)
 	cases := tvCases()
 	validated := 0
@@ -2161,6 +2164,9 @@ func TestTranslationValidationARM64(t *testing.T) {
 }
 
 func TestTranslationValidationAMD64(t *testing.T) {
+	if os.Getenv("REQUIRE_Z3") != "1" && (testing.Short() || !NativeJITSupported()) {
+		t.Skip("skipping AMD64 translation validation under -short / nojit (run with REQUIRE_Z3=1 or full go test)")
+	}
 	z3Path := findZ3(t)
 	cases := tvCases()
 	validated := 0

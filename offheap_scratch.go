@@ -88,7 +88,7 @@ func NewOffHeapPipelineScratch(alloc *vibemem.Allocator, maxGroups, topK int) (*
 // including HashAggVals and HashAggCounts for up to maxAggs (clamped to
 // [0, MaxAggs]) hash aggregates. When alloc is nil, DefaultOffHeapAllocator()
 // is used. A runtime.AddCleanup hook guarantees the off-heap lease is released
-// even if Close() is omitted or the scratch is evicted from a sync.Pool.
+// even if Close() is omitted or the scratch is evicted from a memlife.Pool.
 func NewOffHeapMultiAggPipelineScratch(alloc *vibemem.Allocator, maxGroups, maxAggs, topK int) (*PipelineScratch, error) {
 	if alloc == nil {
 		alloc = DefaultOffHeapAllocator()

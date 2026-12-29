@@ -7,6 +7,8 @@ import (
 	"simd/archsimd"
 )
 
+const avx512SimdBuildEnabled = true
+
 // avx512ValPlan describes a supported 8-wide vector value expression.
 type avx512ValPlan struct {
 	op    Op // OpColRef, OpAdd, OpSub, OpMul, OpF64ColRef, OpF64Add, OpF64Sub, OpF64Mul

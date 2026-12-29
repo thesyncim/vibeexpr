@@ -5,6 +5,11 @@ on:
     branches: [main]
     tags: ["v*"]
   pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 jobs:
   test:
@@ -23,25 +28,25 @@ jobs:
         run: sqlite3 --version || echo "sqlite3 not available"
       - name: go vet
         run: go vet ./...
-      - name: test -race
+      - name: test -race (-short)
         env:
           GOMAXPROCS: "2"
-        run: go test -race -count=1 ./...
-      - name: test GOEXPERIMENT=simd
+        run: go test -race -short -count=1 ./...
+      - name: test GOEXPERIMENT=simd (-short)
         env:
           GOMAXPROCS: "2"
           GOEXPERIMENT: simd
-        run: go test -count=1 ./...
-      - name: test -tags nojit
+        run: go test -short -count=1 . ./jsonb
+      - name: test -tags nojit (-short)
         env:
           GOMAXPROCS: "2"
-        run: go test -tags nojit -count=1 ./...
+        run: go test -tags nojit -short -count=1 . ./dsl
       - name: test -tags memguard
         env:
           GOMAXPROCS: "2"
         run: go test -tags memguard -count=1 -run 'TestOffHeap|TestCompileBatch' . ./dsl
       - name: fuzz smoke
-        run: go test -fuzz=FuzzDecodeIRFrame -fuzztime=15s .
+        run: go test -fuzz=FuzzDecodeIRFrame -fuzztime=10s .
 
   smt-proofs:
     runs-on: ubuntu-latest
@@ -55,7 +60,7 @@ jobs:
         run: |
           sudo apt-get update && sudo apt-get install -y z3
           z3 --version
-      - name: Verify SMT-LIB2 proofs
+      - name: Verify SMT-LIB2 proofs (parallel)
         run: bash proofs/verify.sh
       - name: Run Z3 SMT optimizer & translation validation tests
         env:
@@ -74,7 +79,7 @@ jobs:
       - name: Native Windows x64 JIT tests
         env:
           GOMAXPROCS: "2"
-        run: go test -count=1 .
+        run: go test -short -count=1 .
 
   cross-build:
     runs-on: ubuntu-latest

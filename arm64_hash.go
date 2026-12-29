@@ -851,10 +851,6 @@ func (vp *VerifiedProgram) emitARM64HashMultiAggVariant(checkNulls bool) ([]uint
 	a.ldrOff(rCnts, a64Args, offHashCountsPtr)
 	a.ldrOff(rOutCnt, a64Args, offOutCount)
 	a.movZ(a64Row, 0, 0)
-	if !checkNulls {
-		a.movZ(a64NullLo, 0, 0)
-		a.movZ(a64NullHi, 0, 0)
-	}
 
 	loopHead := a.pos()
 	// PRFM PLDL1KEEP lookahead for row+8 hash bucket when row+8 < count.
@@ -878,10 +874,8 @@ func (vp *VerifiedProgram) emitARM64HashMultiAggVariant(checkNulls bool) ([]uint
 	a.prfmIdx8(rCnts, rSlot)
 	a.patchBCond(skipPref, a64CondHS, a.pos())
 
-	if checkNulls {
-		a.movZ(a64NullLo, 0, 0)
-		a.movZ(a64NullHi, 0, 0)
-	}
+	a.movZ(a64NullLo, 0, 0)
+	a.movZ(a64NullHi, 0, 0)
 	for i, n := range p.Nodes {
 		if err := a.spillEmitNode(i, n, checkNulls); err != nil {
 			return nil, nil, err

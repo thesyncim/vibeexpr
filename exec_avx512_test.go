@@ -128,9 +128,9 @@ func TestAVX512SimdFastAllSinksAndPreds(t *testing.T) {
 				inGot := makeIn()
 				var got EvalResult
 				ran := evalAVX512SimdFast(sc.prog, &inGot, &got)
-				if !hostHasAVX512() {
+				if !avx512SimdBuildEnabled || !hostHasAVX512() {
 					if ran {
-						t.Fatalf("evalAVX512SimdFast unexpectedly ran without AVX-512")
+						t.Fatalf("evalAVX512SimdFast unexpectedly ran without AVX-512 / GOEXPERIMENT=simd")
 					}
 					if got != (EvalResult{}) {
 						t.Fatalf("evalAVX512SimdFast mutated res when returning false: %+v", got)

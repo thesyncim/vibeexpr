@@ -8,6 +8,9 @@ import (
 )
 
 func TestSMTOptimizerAndSemanticsProofs(t *testing.T) {
+	if os.Getenv("REQUIRE_Z3") != "1" && (testing.Short() || !NativeJITSupported()) {
+		t.Skip("skipping Z3 SMT suite under -short / nojit (run with REQUIRE_Z3=1 or full go test)")
+	}
 	if _, err := exec.LookPath("z3"); err != nil {
 		if os.Getenv("REQUIRE_Z3") == "1" {
 			t.Fatalf("z3 required (REQUIRE_Z3=1) but not found in PATH: %v", err)

@@ -310,6 +310,9 @@ func EvalStrView16Fallback(q StrView16Query, in *StrView16Input, res *EvalResult
 	if in.RowCount == 0 {
 		return nil
 	}
+	if q.Sink == SinkFilterBitmask {
+		clear(in.OutBitmask[:(in.RowCount+63)>>6])
+	}
 
 	target := in.Target
 	targetLen := uint64(len(target))
