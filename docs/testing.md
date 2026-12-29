@@ -17,8 +17,17 @@ GOMAXPROCS=2 GOEXPERIMENT=simd go test -count=1 ./...
 # Pure-Go non-JIT fallback build & test
 GOMAXPROCS=2 go test -tags nojit -count=1 ./...
 
-# Fuzz smoke test on IR wire decoder
+# Fuzz smoke tests
 go test -fuzz=FuzzDecodeIRFrame -fuzztime=5s .
+go test -fuzz=FuzzEncode -fuzztime=2s ./jsonb
+go test -fuzz=FuzzDecode -fuzztime=2s ./jsonb
+go test -fuzz=FuzzJSONBSIMD -fuzztime=2s ./jsonb
+go test -fuzz=FuzzParseInterval -fuzztime=2s ./pginput
+go test -fuzz=FuzzParseDate -fuzztime=2s ./pginput
+go test -fuzz=FuzzParseTime -fuzztime=2s ./pginput
+go test -fuzz=FuzzAppendByteaHex -fuzztime=2s ./pginput
+go test -fuzz=FuzzParseCreateFunction -fuzztime=2s ./sqlfunc
+go test -fuzz=FuzzCompileTrigger -fuzztime=2s ./sqlfunc
 ```
 
 ## Key Safety & Correctness Suites

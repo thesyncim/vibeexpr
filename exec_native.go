@@ -49,6 +49,11 @@ func (cp *CompiledProgram) Release() {
 
 func (e *execEntry) newHandle() *CompiledProgram {
 	e.refs.Add(1)
+	return e.wrapHandle()
+}
+
+// wrapHandle constructs a CompiledProgram for a reference the caller already owns.
+func (e *execEntry) wrapHandle() *CompiledProgram {
 	cp := &CompiledProgram{entry: e, vp: e.vp, info: e.info}
 	runtime.SetFinalizer(cp, (*CompiledProgram).Release)
 	return cp
@@ -78,10 +83,11 @@ type execCacheSlot struct {
 }
 
 type compileWait struct {
-	done  chan struct{}
-	entry *execEntry
-	cp    *CompiledProgram // non-nil only on non-cached fallback/error-free return
-	err   error
+	done    chan struct{}
+	waiters int
+	entry   *execEntry
+	cp      *CompiledProgram // non-nil only on non-cached fallback/error-free return
+	err     error
 }
 
 type codeCacheShard struct {
@@ -312,6 +318,7 @@ func (c *CodeCache) compileVerified(vp *VerifiedProgram) (*CompiledProgram, erro
 		return cp, nil
 	}
 	if w := sh.inflight[fp]; w != nil {
+		w.waiters++
 		sh.mu.Unlock()
 		<-w.done
 		if w.err != nil {
@@ -319,7 +326,7 @@ func (c *CodeCache) compileVerified(vp *VerifiedProgram) (*CompiledProgram, erro
 		}
 		if w.entry != nil {
 			w.entry.accessed.Store(1)
-			return w.entry.newHandle(), nil
+			return w.entry.wrapHandle(), nil
 		}
 		return w.cp, nil
 	}
@@ -356,6 +363,9 @@ func (c *CodeCache) compileVerified(vp *VerifiedProgram) (*CompiledProgram, erro
 	if existing := sh.lookupLocked(fp); existing != nil {
 		entry.dropRef()
 		existing.accessed.Store(1)
+		if w.waiters > 0 {
+			existing.refs.Add(int64(w.waiters))
+		}
 		cp := existing.newHandle()
 		w.entry = existing
 		close(w.done)
@@ -393,6 +403,9 @@ func (c *CodeCache) compileVerified(vp *VerifiedProgram) (*CompiledProgram, erro
 	entry.accessed.Store(1)
 	sh.insertLocked(fp, entry)
 	sh.used += needed
+	if w.waiters > 0 {
+		entry.refs.Add(int64(w.waiters))
+	}
 	cp := entry.newHandle()
 	w.entry = entry
 	close(w.done)

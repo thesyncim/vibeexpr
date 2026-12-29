@@ -2,7 +2,7 @@
 
 Formally verified, strict W^X, zero-allocation expression JIT compiler for Go.
 
-`module github.com/thesyncim/vibeexpr` exports root package **`exprjit`** — drop-in compatible with `import exprjit "github.com/thesyncim/vibeexpr"`. Zero CGO. Zero external runtime dependencies beyond `golang.org/x/sys`, `github.com/cespare/xxhash/v2`, and `github.com/thesyncim/vibekit`.
+`module github.com/thesyncim/vibeexpr` exports root package **`exprjit`** — drop-in compatible with `import exprjit "github.com/thesyncim/vibeexpr"`. Zero CGO. Minimal dependencies: `golang.org/x/sys`, `github.com/cespare/xxhash/v2`, `github.com/thesyncim/vibekit`, and `github.com/thesyncim/vibejson` (zero-dep).
 
 ## Highlights
 
@@ -78,12 +78,14 @@ func main() {
 | Wire & Pipelines | `ir_wire.go`, `pipeline_compiler.go`, `pipeline_wire.go`, `packed.go`, `jsonb_tin_bridge.go` | CRC32C IR framing, fused pipelines, direct PGv3 DataRow emission, JSONB/BM25 builders |
 | Runtime & Ergonomics (`v0.3.0`) | `null_scan.go`, `explain.go`, `tiered.go`, `builder.go`, `arm64_multiagg.go`, `amd64_multiagg.go`, `dsl/` | Runtime `OpParamI64`/`OpParamF64`, adaptive per-sub-block NULL dispatch, 16-shard singleflight CLOCK `CodeCache`, `TieredExecutor`, `Explain()`, NEON `SinkMultiAgg`, `SinkHashGroupMinMaxSumCount` + `HashGroups`/`HashTouched`, 24-reg ARM64 NEON (`V0..V7,V16..V31`), NEON/AVX2 `MinMaxSumCount`/`FilterBitmask`/`FilterIndices`, stack `Builder`, typed `dsl` package |
 | SQL Scalar Packages (`v0.2.0`) | `sqldecimal/`, `sqltext/`, `sqldatetime/`, `sqlregex/`, `sqlarray/`, `sqlval/`, `sqljson/` | Pure, zero-`unsafe`, zero-alloc SQL decimal, text, datetime, Pike-VM regex, array, cast/3VL, and JSON scalar kernels |
+| Extracted Packages (`v0.3.0`) | `jsonb/`, `pginput/`, `sqlfunc/` | Pure, zero-`unsafe`, zero-CGO PostgreSQL 16 binary `jsonb`, textual input grammars/formatters, and SQL/PLpgSQL function compiler & VM |
 
 See [docs/](docs/README.md) for full details:
 - [docs/architecture.md](docs/architecture.md)
 - [docs/api.md](docs/api.md)
 - [docs/dsl.md](docs/dsl.md)
 - [docs/sql-scalar-packages.md](docs/sql-scalar-packages.md)
+- [docs/extracted-packages.md](docs/extracted-packages.md)
 - [docs/testing.md](docs/testing.md)
 
 ## Benchmarks (Apple M4 Max, `darwin/arm64`, `GOMAXPROCS=2`, `v0.3.0`)

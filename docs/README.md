@@ -16,6 +16,8 @@ verification, and compile-time differential oracle self-checks.
 - [SQL Scalar Packages](sql-scalar-packages.md) — pure, zero-alloc scalar
   evaluation packages added in `v0.2.0` (`sqldecimal`, `sqltext`,
   `sqldatetime`, `sqlregex`, `sqlarray`, `sqlval`, `sqljson`).
+- [Extracted Packages](extracted-packages.md) — pure, storage-independent
+  `jsonb`, `pginput`, and `sqlfunc` packages extracted in `v0.3.0`.
 - [Testing & Verification](testing.md) — unit, race, emulator, formal
   verifier, adversarial attack matrix, fuzzing, cross-build, and benchmark
   commands.
