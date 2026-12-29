@@ -522,7 +522,12 @@ func VerifyARM64Code(words []uint32) error {
 		}
 		visited[0] = true
 		changed := true
-		for iter := 0; changed && iter < 64; iter++ {
+		converged := false
+		for iter := 0; iter < 64; iter++ {
+			if !changed {
+				converged = true
+				break
+			}
 			changed = false
 			for pc, ef := range effects {
 				if !visited[pc] {
@@ -550,7 +555,7 @@ func VerifyARM64Code(words []uint32) error {
 					m &^= ef.clobMask
 				}
 				propagate := func(t int) {
-					if t == retPC || t >= len(effects) {
+					if t == retPC || t < 0 || t >= len(effects) {
 						return
 					}
 					if !visited[t] {
@@ -571,6 +576,12 @@ func VerifyARM64Code(words []uint32) error {
 					propagate(pc + 1)
 				}
 			}
+		}
+		if !converged && !changed {
+			converged = true
+		}
+		if !converged {
+			return fmt.Errorf("%w: abstract pointer-provenance fixpoint did not converge", ErrVerifyRejected)
 		}
 		for pc, ef := range effects {
 			if !visited[pc] {

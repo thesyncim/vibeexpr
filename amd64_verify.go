@@ -132,7 +132,7 @@ func VerifyAMD64Code(code []byte) error {
 
 		// Unconditional rel32 JMP (E9)
 		if b0 == 0xE9 {
-			if pos+5 > len(code) {
+			if pos+5 > len(code)-1 {
 				return fmt.Errorf("%w: pc=%d truncated JMP", ErrVerifyRejected, start)
 			}
 			rel := int32(binary.LittleEndian.Uint32(code[pos+1 : pos+5]))
@@ -146,7 +146,7 @@ func VerifyAMD64Code(code []byte) error {
 		}
 
 		// Conditional rel32 Jcc (0F 80..8F)
-		if b0 == 0x0F && pos+6 <= len(code) && code[pos+1] >= 0x80 && code[pos+1] <= 0x8F {
+		if b0 == 0x0F && pos+6 <= len(code)-1 && code[pos+1] >= 0x80 && code[pos+1] <= 0x8F {
 			rel := int32(binary.LittleEndian.Uint32(code[pos+2 : pos+6]))
 			t := pos + 6 + int(rel)
 			if t < 0 || t >= len(code) {
@@ -396,7 +396,7 @@ func VerifyAMD64Code(code []byte) error {
 		if ins.kind != x64KindJMP && ins.kind != x64KindJcc {
 			continue
 		}
-		if ins.target != retPC && (ins.target >= len(validTarget) || !validTarget[ins.target]) {
+		if ins.target != retPC && (ins.target < 0 || ins.target >= len(validTarget) || !validTarget[ins.target]) {
 			return fmt.Errorf("%w: pc=%d branch target %d not on instruction boundary", ErrVerifyRejected, ins.pc, ins.target)
 		}
 		if ins.isBack {
@@ -429,7 +429,12 @@ func VerifyAMD64Code(code []byte) error {
 		}
 		visited[0] = true
 		changed := true
-		for iter := 0; changed && iter < 64; iter++ {
+		converged := false
+		for iter := 0; iter < 64; iter++ {
+			if !changed {
+				converged = true
+				break
+			}
 			changed = false
 			for i, ins := range insts {
 				if !visited[i] {
@@ -463,11 +468,11 @@ func VerifyAMD64Code(code []byte) error {
 					m &^= ins.clobMask
 				}
 				propagate := func(off int) {
-					if off == retPC {
+					if off == retPC || off < 0 || off >= len(offsetToIdx) {
 						return
 					}
 					ti := offsetToIdx[off]
-					if ti < 0 {
+					if ti < 0 || ti >= len(insts) {
 						return
 					}
 					if !visited[ti] {
@@ -489,6 +494,12 @@ func VerifyAMD64Code(code []byte) error {
 					propagate(ins.next)
 				}
 			}
+		}
+		if !converged && !changed {
+			converged = true
+		}
+		if !converged {
+			return fmt.Errorf("%w: abstract pointer-provenance fixpoint did not converge", ErrVerifyRejected)
 		}
 		for i, ins := range insts {
 			if !visited[i] {
