@@ -24,6 +24,7 @@ A statically verified ARM64 and AMD64 expression JIT compiler for Go, featuring 
 - **Fused query pipelines**: compiles predicates/expressions directly into counts, sums, hash groups, Top-K float64, or PostgreSQL v3 DataRow (`'D'`) wire frames.
 - **Zero-decompression packed-column SIMD**: evaluates uint8/uint16 FOR/dictionary predicates and sums directly over compressed bytes.
 - **Zero-copy CRC32C IR wire framing**: `EncodeIRFrame`, `DecodeIRFrameInto`, and zero-alloc multi-aggregate `DecodeIRFrameAllInto` with caller-owned node and `AggSpec` buffers.
+- **v0.5.0 Wave C kernels** (see [docs/v0.5.0-sota.md](docs/v0.5.0-sota.md)): zero-decompression FSST exact/prefix matching (`OpColRefFSSTEq`/`Prefix`), zero-alloc binary `jsonb` field extraction (`OpJSONBGetI64`/`F64`), O(runs) RLE aggregation with exact overflow proofs (`EvalRLEAgg`, up to 129× faster at 315 GB/s on M4 Max), vertical MSB-first early-exit `ByteSlice` filtering (ARM64 NEON at 4.89 GB/s), and 2-pass off-heap `vibemem` `RadixParallelGroupAggExecutor` (4.6× vs single-table, 7.4× vs Go map at 1M rows / 524k groups, 0 allocs/op warm). SMT proof suite expanded to **21 files / 370 `unsat` checks**.
 
 ## Quickstart
 

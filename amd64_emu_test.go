@@ -2073,13 +2073,37 @@ func TestAMD64CoversAllOpsAndSinks(t *testing.T) {
 		if err != nil {
 			t.Fatalf("op %s VerifyIR failed: %v", m.Name, err)
 		}
-		if vp.UsesF64 {
-			if _, err := vp.EmitAMD64F64(); err != nil {
-				t.Fatalf("op %s EmitAMD64F64 failed: %v", m.Name, err)
+		switch op {
+		case OpColRefFSSTEq, OpColRefFSSTPrefix:
+			var tbl FSSTTable
+			tbl.NumSyms = 1
+			tbl.Syms[0] = uint64('a')
+			tbl.Lens[0] = 1
+			pat := CompileFSSTPattern(&tbl, []byte("a"))
+			if _, err := EmitAMD64FSSTMatch(pat, op == OpColRefFSSTPrefix); err != nil {
+				t.Fatalf("op %s EmitAMD64FSSTMatch failed: %v", m.Name, err)
 			}
-		} else {
-			if _, err := vp.EmitAMD64(); err != nil {
-				t.Fatalf("op %s EmitAMD64 failed: %v", m.Name, err)
+		case OpJSONBGetI64, OpJSONBGetF64:
+			if _, err := vp.EmitAMD64(); err == nil {
+				t.Fatalf("op %s EmitAMD64 unexpectedly succeeded", m.Name)
+			}
+		case OpColRefRLE:
+			if _, err := EmitAMD64RLEAgg(); err != nil {
+				t.Fatalf("op %s EmitAMD64RLEAgg failed: %v", m.Name, err)
+			}
+		case OpColRefByteSlice:
+			if _, err := EmitAMD64ByteSliceRange(0, 10, true, true); err != nil {
+				t.Fatalf("op %s EmitAMD64ByteSliceRange failed: %v", m.Name, err)
+			}
+		default:
+			if vp.UsesF64 {
+				if _, err := vp.EmitAMD64F64(); err != nil {
+					t.Fatalf("op %s EmitAMD64F64 failed: %v", m.Name, err)
+				}
+			} else {
+				if _, err := vp.EmitAMD64(); err != nil {
+					t.Fatalf("op %s EmitAMD64 failed: %v", m.Name, err)
+				}
 			}
 		}
 	}
@@ -2153,6 +2177,13 @@ func TestAMD64CoversAllOpsAndSinks(t *testing.T) {
 		case s == SinkTopKF64 || s == SinkTopKI64:
 			if _, err := vp.EmitAMD64F64(); err == nil {
 				t.Fatalf("sink %s EmitAMD64F64 unexpectedly succeeded", sm.Name)
+			}
+		case s == SinkRadixPartition:
+			if _, err := EmitAMD64RadixHash(0, 15); err != nil {
+				t.Fatalf("sink %s EmitAMD64RadixHash failed: %v", sm.Name, err)
+			}
+			if _, err := vp.EmitAMD64(); err == nil {
+				t.Fatalf("sink %s EmitAMD64 unexpectedly succeeded", sm.Name)
 			}
 		case vp.UsesF64:
 			if _, err := vp.EmitAMD64F64(); err != nil {

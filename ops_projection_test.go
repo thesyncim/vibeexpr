@@ -29,19 +29,53 @@ func TestAllBackendsCoverAllOpsAndSinks(t *testing.T) {
 			t.Fatalf("op %s EvalInterpreted failed: %v", m.Name, err)
 		}
 		// Check ARM64 and AMD64 emission & static verification.
-		if vp.UsesF64 {
-			if _, _, err := vp.EmitARM64F64(); err != nil {
-				t.Fatalf("op %s EmitARM64F64 failed: %v", m.Name, err)
+		switch op {
+		case OpColRefFSSTEq, OpColRefFSSTPrefix:
+			var tbl FSSTTable
+			tbl.NumSyms = 1
+			tbl.Syms[0] = uint64('a')
+			tbl.Lens[0] = 1
+			pat := CompileFSSTPattern(&tbl, []byte("a"))
+			if _, _, err := EmitARM64FSSTMatch(pat, op == OpColRefFSSTPrefix); err != nil {
+				t.Fatalf("op %s EmitARM64FSSTMatch failed: %v", m.Name, err)
 			}
-			if _, err := vp.EmitAMD64F64(); err != nil {
-				t.Fatalf("op %s EmitAMD64F64 failed: %v", m.Name, err)
+			if _, err := EmitAMD64FSSTMatch(pat, op == OpColRefFSSTPrefix); err != nil {
+				t.Fatalf("op %s EmitAMD64FSSTMatch failed: %v", m.Name, err)
 			}
-		} else {
-			if _, _, err := vp.EmitARM64(); err != nil {
-				t.Fatalf("op %s EmitARM64 failed: %v", m.Name, err)
+		case OpJSONBGetI64, OpJSONBGetF64:
+			// JSONB key lookup runs via zero-alloc EvalJSONBGet{I64,F64}Batch / EvalInterpreted.
+			if _, _, err := vp.EmitARM64(); err == nil {
+				t.Fatalf("op %s EmitARM64 unexpectedly succeeded", m.Name)
 			}
-			if _, err := vp.EmitAMD64(); err != nil {
-				t.Fatalf("op %s EmitAMD64 failed: %v", m.Name, err)
+		case OpColRefRLE:
+			if _, _, err := EmitARM64RLEAgg(); err != nil {
+				t.Fatalf("op %s EmitARM64RLEAgg failed: %v", m.Name, err)
+			}
+			if _, err := EmitAMD64RLEAgg(); err != nil {
+				t.Fatalf("op %s EmitAMD64RLEAgg failed: %v", m.Name, err)
+			}
+		case OpColRefByteSlice:
+			if _, _, err := EmitARM64ByteSliceRange16(); err != nil {
+				t.Fatalf("op %s EmitARM64ByteSliceRange16 failed: %v", m.Name, err)
+			}
+			if _, err := EmitAMD64ByteSliceRange(0, 10, true, true); err != nil {
+				t.Fatalf("op %s EmitAMD64ByteSliceRange failed: %v", m.Name, err)
+			}
+		default:
+			if vp.UsesF64 {
+				if _, _, err := vp.EmitARM64F64(); err != nil {
+					t.Fatalf("op %s EmitARM64F64 failed: %v", m.Name, err)
+				}
+				if _, err := vp.EmitAMD64F64(); err != nil {
+					t.Fatalf("op %s EmitAMD64F64 failed: %v", m.Name, err)
+				}
+			} else {
+				if _, _, err := vp.EmitARM64(); err != nil {
+					t.Fatalf("op %s EmitARM64 failed: %v", m.Name, err)
+				}
+				if _, err := vp.EmitAMD64(); err != nil {
+					t.Fatalf("op %s EmitAMD64 failed: %v", m.Name, err)
+				}
 			}
 		}
 		// Check fallback path runs cleanly (either 4x fast or full interpreter).
@@ -130,6 +164,19 @@ func TestAllBackendsCoverAllOpsAndSinks(t *testing.T) {
 			}
 		case s == SinkTopKI64:
 			// SinkTopKI64 executes via verified inline-heap EvalInterpreted / DynamicTopKExecutor.
+			if _, _, err := vp.EmitARM64(); err == nil {
+				t.Fatalf("sink %s EmitARM64 unexpectedly succeeded", sm.Name)
+			}
+			if _, err := vp.EmitAMD64(); err == nil {
+				t.Fatalf("sink %s EmitAMD64 unexpectedly succeeded", sm.Name)
+			}
+		case s == SinkRadixPartition:
+			if _, _, err := EmitARM64RadixScatter(0, 4); err != nil {
+				t.Fatalf("sink %s EmitARM64RadixScatter failed: %v", sm.Name, err)
+			}
+			if _, err := EmitAMD64RadixHash(0, 15); err != nil {
+				t.Fatalf("sink %s EmitAMD64RadixHash failed: %v", sm.Name, err)
+			}
 			if _, _, err := vp.EmitARM64(); err == nil {
 				t.Fatalf("sink %s EmitARM64 unexpectedly succeeded", sm.Name)
 			}
@@ -227,6 +274,9 @@ func buildCanonicalOpProgram(op Op) *Program {
 	case OpBitsetSlot:
 		a := getI64(0)
 		nodes = append(nodes, BitsetSlot(3, a))
+		opIdx = len(nodes) - 1
+	case OpColRefFSSTEq, OpColRefFSSTPrefix, OpJSONBGetI64, OpJSONBGetF64, OpColRefRLE, OpColRefByteSlice:
+		nodes = append(nodes, Node{Op: op, Col: 0, A: -1, B: -1, C: -1, Imm: 0})
 		opIdx = len(nodes) - 1
 	case OpSelect:
 		c := getBool()
@@ -382,6 +432,52 @@ func buildCanonicalInput(vp *VerifiedProgram, rows int) EvalInput {
 				in.Bitsets[s] = []uint64{0x55 ^ (uint64(s) * 0x0f)}
 				in.BitsetSlotsBits[s] = 64
 			}
+		}
+	}
+	if vp.FSSTColMask != 0 {
+		var tbl FSSTTable
+		tbl.NumSyms = 1
+		tbl.Syms[0] = uint64('a')
+		tbl.Lens[0] = 1
+		raw := make([][]byte, rows)
+		for r := range rows {
+			raw[r] = []byte("a")
+		}
+		in.FSSTCols[0] = EncodeFSST(&tbl, raw)
+		in.FSSTPatterns[0] = CompileFSSTPattern(&tbl, []byte("a"))
+	}
+	if vp.JSONBColMask != 0 {
+		in.JSONBKeys[0] = []byte("k")
+		doc := []byte{0x00} // empty/non-object valid fallback -> NULL
+		offs := make([]uint32, rows+1)
+		data := make([]byte, 0, rows*len(doc))
+		for r := range rows {
+			offs[r] = uint32(len(data))
+			data = append(data, doc...)
+		}
+		offs[rows] = uint32(len(data))
+		in.JSONBCols[0] = JSONBCol{Data: data, Offsets: offs}
+	}
+	if vp.RLEColMask != 0 && rows > 0 {
+		in.RLECols[0] = RLECol{Values: []int64{42}, RunLens: []uint32{uint32(rows)}, TotalRows: rows}
+	}
+	if vp.ByteSliceColMask != 0 {
+		vals := make([]int64, rows)
+		for r := range rows {
+			vals[r] = int64(r - 5)
+		}
+		in.ByteSliceCols[0] = EncodeByteSliceInt64(vals)
+	}
+	if vp.Program.Sink == SinkRadixPartition {
+		in.RadixBits = 4
+		in.RadixShift = 0
+		parts := 1 << in.RadixBits
+		in.RadixOutKeys = make([][]int64, parts)
+		in.RadixOutVals = make([][]int64, parts)
+		in.RadixOutCounts = make([]int, parts)
+		for p := range parts {
+			in.RadixOutKeys[p] = make([]int64, rows)
+			in.RadixOutVals[p] = make([]int64, rows)
 		}
 	}
 	switch vp.Program.Sink {

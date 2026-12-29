@@ -150,6 +150,10 @@ func evalFSSTMatch(col FSSTCol, pat FSSTPattern, row int, prefix bool) bool {
 	if len(pat.Literal) == 0 {
 		return prefix || len(comp) == 0
 	}
+	t := col.Table
+	if t == nil {
+		return false
+	}
 	if pat.Direct && len(comp) >= len(pat.Compressed) {
 		if !prefix && len(comp) == len(pat.Compressed) && bytes.Equal(comp, pat.Compressed) {
 			return true
@@ -159,10 +163,6 @@ func evalFSSTMatch(col FSSTCol, pat FSSTPattern, row int, prefix bool) bool {
 		}
 	}
 	// Exact streaming symbol-by-symbol comparison (zero heap allocation).
-	t := col.Table
-	if t == nil {
-		return false
-	}
 	pos := 0
 	lit := pat.Literal
 	var symBuf [8]byte

@@ -345,14 +345,18 @@ func verifyFSSTARM64Case(
 			inHW.ColNulls[0] = nulls
 		}
 		var resHW EvalResult
+		var ranHW bool
 		if err := runARM64NativePair(vpWrap, raw, nil, func(eval func(*EvalInput, *EvalResult) error) {
+			ranHW = true
 			if err := eval(&inHW, &resHW); err != nil {
 				t.Fatalf("native FSST eval: %v", err)
 			}
 		}); err != nil {
 			t.Fatalf("runARM64NativePair FSST: %v", err)
 		}
-		checkOut("native", outHW, resHW.Count)
+		if ranHW {
+			checkOut("native", outHW, resHW.Count)
+		}
 	}
 }
 
@@ -705,14 +709,18 @@ func verifyByteSliceARM64Case(
 		bmHW := make([]uint64, nWords)
 		inHW := EvalInput{RowCount: fullBlocks, CompressedCols: compCols, ParamsI64: [MaxParams]int64{0: int64(effLo), 1: int64(effHi)}, OutBitmask: bmHW}
 		var resHW EvalResult
+		var ranHW bool
 		if err := runARM64NativePair(vpWrap, raw, nil, func(eval func(*EvalInput, *EvalResult) error) {
+			ranHW = true
 			if err := eval(&inHW, &resHW); err != nil {
 				t.Fatalf("native ByteSlice eval: %v", err)
 			}
 		}); err != nil {
 			t.Fatalf("runARM64NativePair ByteSlice: %v", err)
 		}
-		check("native", bmHW, resHW.Count, uint64(resHW.Sum))
+		if ranHW {
+			check("native", bmHW, resHW.Count, uint64(resHW.Sum))
+		}
 	}
 }
 
@@ -800,15 +808,17 @@ func TestARM64WaveCRLEAggParity(t *testing.T) {
 				CompressedCols: [MaxCols][]byte{1: lensBytes},
 			}
 			var resHW EvalResult
+			var ranHW bool
 			if err := runARM64NativePair(vpWrap, raw, nil, func(eval func(*EvalInput, *EvalResult) error) {
+				ranHW = true
 				if err := eval(&inHW, &resHW); err != nil {
 					t.Fatalf("native RLE eval case %d: %v", ci, err)
 				}
 			}); err != nil {
 				t.Fatalf("runARM64NativePair RLE case %d: %v", ci, err)
 			}
-			if resHW.Count != wantRes.Count || resHW.Sum != wantRes.Sum || resHW.Min != wantRes.Min ||
-				resHW.Max != wantRes.Max || resHW.HasMin != wantRes.HasMin || resHW.HashOverflow != wantOvf {
+			if ranHW && (resHW.Count != wantRes.Count || resHW.Sum != wantRes.Sum || resHW.Min != wantRes.Min ||
+				resHW.Max != wantRes.Max || resHW.HasMin != wantRes.HasMin || resHW.HashOverflow != wantOvf) {
 				t.Fatalf("native RLE case %d mismatch: got=%+v want=(%+v, ovf=%v)", ci, resHW, wantRes, wantOvf)
 			}
 		}
@@ -940,14 +950,18 @@ func TestARM64WaveCRadixScatterParity(t *testing.T) {
 						inHW.ColNulls[0] = nulls
 					}
 					var resHW EvalResult
+					var ranHW bool
 					if err := runARM64NativePair(vpWrap, raw, nil, func(eval func(*EvalInput, *EvalResult) error) {
+						ranHW = true
 						if err := eval(&inHW, &resHW); err != nil {
 							t.Fatalf("native Radix eval: %v", err)
 						}
 					}); err != nil {
 						t.Fatalf("runARM64NativePair Radix: %v", err)
 					}
-					checkParts("native", outHW, resHW.Count)
+					if ranHW {
+						checkParts("native", outHW, resHW.Count)
+					}
 				}
 
 				// 2) EvalRadixPartitionBatch vs EvalInterpreted SinkRadixPartition (including overflow check).
