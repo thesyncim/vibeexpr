@@ -162,6 +162,12 @@ const (
 	OpHashProbeSlotI64    // read-only multi-slot hash-join payload lookup (Imm in 0..3)
 	OpBloomProbe          // cache-line blocked 8-word Bloom filter probe (Imm in 0..3)
 	OpColRefALP           // zero-decompression ALP float64 column (Mask=width, Imm=FOR base)
+	OpColRefFSSTEq        // zero-decompression FSST exact string match (Col=slot, Imm=pattern slot)
+	OpColRefFSSTPrefix    // zero-decompression FSST prefix match (Col=slot, Imm=pattern slot)
+	OpJSONBGetI64         // native binary JSONB field extract as int64 (Col=doc slot, Imm=key slot)
+	OpJSONBGetF64         // native binary JSONB field extract as float64 (Col=doc slot, Imm=key slot)
+	OpColRefRLE           // run-length encoded int64 column (Col=rle slot)
+	OpColRefByteSlice     // vertical MSB-first 64-bit ByteSlice column (Col=byteslice slot)
 	opMax
 )
 
@@ -189,6 +195,7 @@ const (
 	SinkHashGroupMultiAgg       // 1-col or 2-col hash GROUP BY with 1..MaxAggs mixed I64/F64 aggs
 	SinkGroupMultiAgg           // direct-indexed dense 0..MaxGroups-1 GROUP BY with 1..MaxAggs mixed I64/F64 aggs
 	SinkTopKI64                 // inline min/max-heap keeping top-K int64 scores (ties: lowest row index)
+	SinkRadixPartition          // scatter (GroupCol key, ValueNode val) into 2^RadixBits partitions
 	sinkMax
 )
 
@@ -301,6 +308,12 @@ var opMeta = [opMax]OpMeta{
 	OpHashProbeSlotI64:    {Name: "HashProbeSlotI64", Arity: 1, ArgTypes: [3]ValueType{TypeInt64}, RetType: TypeInt64, Pure: true, NullRule: NullStrict},
 	OpBloomProbe:          {Name: "BloomProbe", Arity: 1, ArgTypes: [3]ValueType{TypeInt64}, RetType: TypeBool, Pure: true, NullRule: NullStrict},
 	OpColRefALP:           {Name: "ColRefALP", Arity: 0, RetType: TypeFloat64, Pure: true, NullRule: NullSpecial, SIMDEligible: true, FPEligible: true},
+	OpColRefFSSTEq:        {Name: "ColRefFSSTEq", Arity: 0, RetType: TypeBool, Pure: true, NullRule: NullSpecial},
+	OpColRefFSSTPrefix:    {Name: "ColRefFSSTPrefix", Arity: 0, RetType: TypeBool, Pure: true, NullRule: NullSpecial},
+	OpJSONBGetI64:         {Name: "JSONBGetI64", Arity: 0, RetType: TypeInt64, Pure: true, NullRule: NullSpecial},
+	OpJSONBGetF64:         {Name: "JSONBGetF64", Arity: 0, RetType: TypeFloat64, Pure: true, NullRule: NullSpecial, FPEligible: true},
+	OpColRefRLE:           {Name: "ColRefRLE", Arity: 0, RetType: TypeInt64, Pure: true, NullRule: NullSpecial},
+	OpColRefByteSlice:     {Name: "ColRefByteSlice", Arity: 0, RetType: TypeInt64, Pure: true, NullRule: NullSpecial},
 }
 
 var sinkMeta = [sinkMax]SinkMeta{
@@ -323,6 +336,7 @@ var sinkMeta = [sinkMax]SinkMeta{
 	SinkHashGroupMultiAgg:       {Name: "HashGroupMultiAgg", NeedsValue: false, ValueType: TypeInvalid, NeedsGroup: true},
 	SinkGroupMultiAgg:           {Name: "GroupMultiAgg", NeedsValue: false, ValueType: TypeInvalid, NeedsGroup: true},
 	SinkTopKI64:                 {Name: "TopKI64", NeedsValue: true, ValueType: TypeInt64},
+	SinkRadixPartition:          {Name: "RadixPartition", NeedsValue: true, ValueType: TypeInt64, NeedsGroup: true},
 }
 
 // AggOp selects one reduction inside a fused SinkMultiAgg program.
@@ -452,6 +466,17 @@ type EvalInput struct {
 	TopK              int                      // maximum retained rows for SinkTopKF64
 	OutTopKIdx        []int32                  // min-heap row indices for SinkTopKF64 (len >= TopK)
 	OutTopKScore      []float64                // min-heap float64 scores for SinkTopKF64 (len >= TopK)
+	FSSTCols          [MaxFSSTCols]FSSTCol     // borrowed FSST compressed string columns
+	FSSTPatterns      [MaxFSSTCols]FSSTPattern // precompiled FSST literal/prefix patterns
+	JSONBCols         [MaxJSONBCols]JSONBCol   // borrowed vibeexpr/jsonb binary document columns
+	JSONBKeys         [MaxJSONBCols][]byte     // object field keys indexed by OpJSONBGet*.Imm
+	RLECols           [MaxRLECols]RLECol       // borrowed RLE-encoded int64 columns
+	ByteSliceCols     [MaxByteSliceCols]ByteSliceCol
+	RadixBits         uint8     // partition count = 1 << RadixBits (1..8)
+	RadixShift        uint8     // hash right shift before masking
+	RadixOutKeys      [][]int64 // per-partition output key buffers for SinkRadixPartition
+	RadixOutVals      [][]int64 // per-partition output value buffers for SinkRadixPartition
+	RadixOutCounts    []int     // per-partition written tuple counts for SinkRadixPartition
 }
 
 // EvalResult receives scalar aggregate outputs or written index count.
@@ -914,6 +939,17 @@ func (p *Program) checkBoundsWithMetaV2(in *EvalInput, usedColMask, f64Mask, com
 		}
 	case SinkTopKI64:
 		if in.TopK < 0 || (in.TopK > 0 && (len(in.OutTopKIdx) < in.TopK || len(in.OutTopKI64Score) < in.TopK)) {
+			return ErrBounds
+		}
+	case SinkRadixPartition:
+		if in.RadixBits == 0 || in.RadixBits > 8 {
+			return ErrBounds
+		}
+		parts := 1 << in.RadixBits
+		if len(in.RadixOutKeys) < parts || len(in.RadixOutVals) < parts || len(in.RadixOutCounts) < parts {
+			return ErrBounds
+		}
+		if p.GroupCol < 0 || p.GroupCol >= p.NumCols || len(in.Cols[p.GroupCol]) < in.RowCount {
 			return ErrBounds
 		}
 	case SinkMultiAgg:

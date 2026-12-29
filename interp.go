@@ -258,6 +258,52 @@ func evalNode(n *Node, i, r, wordIdx int, bitMask uint64, in *EvalInput, bitsetB
 		}
 		s := int(n.Imm)
 		vals[i], nulls[i] = b2i64(evalBloomProbe(in.BloomBlocks[s], in.BloomBlockMask[s], vals[n.A])), false
+	case OpColRefFSSTEq, OpColRefFSSTPrefix:
+		c := int(n.Col)
+		nulls[i] = evalColNull(in.ColNulls[c], wordIdx, bitMask)
+		if !nulls[i] {
+			vals[i] = b2i64(evalFSSTMatch(in.FSSTCols[c], in.FSSTPatterns[n.Imm], r, n.Op == OpColRefFSSTPrefix))
+		} else {
+			vals[i] = 0
+		}
+	case OpJSONBGetI64:
+		c := int(n.Col)
+		if evalColNull(in.ColNulls[c], wordIdx, bitMask) {
+			vals[i], nulls[i] = 0, true
+		} else if v, ok := evalJSONBGetI64(in.JSONBCols[c], r, in.JSONBKeys[n.Imm]); ok {
+			vals[i], nulls[i] = v, false
+		} else {
+			vals[i], nulls[i] = 0, true
+		}
+	case OpJSONBGetF64:
+		c := int(n.Col)
+		if evalColNull(in.ColNulls[c], wordIdx, bitMask) {
+			vals[i], nulls[i] = 0, true
+		} else if v, ok := evalJSONBGetF64(in.JSONBCols[c], r, in.JSONBKeys[n.Imm]); ok {
+			vals[i], nulls[i] = int64(math.Float64bits(v)), false
+		} else {
+			vals[i], nulls[i] = 0, true
+		}
+	case OpColRefRLE:
+		c := int(n.Col)
+		nulls[i] = evalColNull(in.ColNulls[c], wordIdx, bitMask)
+		if !nulls[i] {
+			if v, ok := evalRLERow(in.RLECols[c], r); ok {
+				vals[i] = v
+			} else {
+				vals[i], nulls[i] = 0, true
+			}
+		} else {
+			vals[i] = 0
+		}
+	case OpColRefByteSlice:
+		c := int(n.Col)
+		nulls[i] = evalColNull(in.ColNulls[c], wordIdx, bitMask)
+		if !nulls[i] {
+			vals[i] = int64(in.ByteSliceCols[c].DecodeRow(r))
+		} else {
+			vals[i] = 0
+		}
 	case OpColRefALP:
 		c := int(n.Col)
 		nulls[i] = evalColNull(in.ColNulls[c], wordIdx, bitMask)
@@ -799,6 +845,23 @@ func (p *Program) applyRowSink(in *EvalInput, res *EvalResult, r, wordIdx int, b
 	case SinkTopKI64:
 		if !nulls[valIdx] && in.TopK > 0 {
 			in.topKI64Insert(res, int64(rowBase+uint32(r)), vals[valIdx])
+		}
+	case SinkRadixPartition:
+		if evalColNull(in.ColNulls[p.GroupCol], wordIdx, bitMask) || nulls[valIdx] || in.RadixBits == 0 {
+			break
+		}
+		gVal := in.Cols[p.GroupCol][r]
+		parts := 1 << in.RadixBits
+		h := HashMix64(uint64(gVal))
+		part := int((h >> in.RadixShift) & uint64(parts-1))
+		idx := in.RadixOutCounts[part]
+		if idx < len(in.RadixOutKeys[part]) && idx < len(in.RadixOutVals[part]) {
+			in.RadixOutKeys[part][idx] = gVal
+			in.RadixOutVals[part][idx] = vals[valIdx]
+			in.RadixOutCounts[part] = idx + 1
+			res.Count++
+		} else {
+			res.HashOverflow = true
 		}
 	}
 }

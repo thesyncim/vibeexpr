@@ -512,9 +512,10 @@ func (c *CodeCache) compileVerified(vp *VerifiedProgram) (*CompiledProgram, erro
 }
 
 func (c *CodeCache) buildEntry(vp *VerifiedProgram) (*execEntry, *CompiledProgram, error) {
-	if vp.Program.Sink == SinkTopKF64 || vp.Program.Sink == SinkTopKI64 {
+	if vp.Program.Sink == SinkTopKF64 || vp.Program.Sink == SinkTopKI64 || vp.Program.Sink == SinkRadixPartition ||
+		vp.FSSTColMask != 0 || vp.JSONBColMask != 0 || vp.RLEColMask != 0 || vp.ByteSliceColMask != 0 {
 		info := baseCompileInfo(vp)
-		info.SIMDRejectReason = "TopK uses specialized pure-Go heap kernel (use DynamicTopKExecutor for NEON/AVX2 cutoff pruning)"
+		info.SIMDRejectReason = "specialized Wave C / TopK kernel (use dedicated native executor or interpreter)"
 		return nil, &CompiledProgram{vp: vp, info: info}, nil
 	}
 

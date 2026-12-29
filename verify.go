@@ -22,6 +22,10 @@ type VerifiedProgram struct {
 	ProbeSlotValMask   uint8  // bit s = 1 iff OpHashProbeSlotI64 references slot s
 	BloomSlotMask      uint8  // bit s = 1 iff OpBloomProbe references slot s
 	BitsetSlotMask     uint8  // bit s = 1 iff OpBitsetSlot references slot s
+	FSSTColMask        uint8  // bit s = 1 iff OpColRefFSST* references slot s
+	JSONBColMask       uint8  // bit s = 1 iff OpJSONBGet* references slot s
+	RLEColMask         uint8  // bit s = 1 iff OpColRefRLE references slot s
+	ByteSliceColMask   uint8  // bit s = 1 iff OpColRefByteSlice references slot s
 	ParamMask          uint16 // bit s = 1 iff OpParamI64 or OpParamF64 references slot s
 	F64ParamMask       uint16 // bit s = 1 iff OpParamF64 references slot s
 	ParamCount         int    // popcount(ParamMask)
@@ -129,6 +133,7 @@ func (p *Program) verify(vp *VerifiedProgram, detailed bool) error {
 	var probeSlotMask uint8
 	var probeSlotValMask uint8
 	var bloomSlotMask uint8
+	var fsstColMask, jsonbColMask, rleColMask, byteSliceColMask uint8
 	var bitsetSlotMask uint8
 	var paramMask uint16
 	var f64ParamMask uint16
@@ -238,6 +243,38 @@ func (p *Program) verify(vp *VerifiedProgram, detailed bool) error {
 				return fmt.Errorf("%w: node %d bloom slot %d out of [0,%d)", ErrInvalidIR, i, n.Imm, MaxBlooms)
 			}
 			bloomSlotMask |= 1 << uint8(n.Imm)
+		case OpColRefFSSTEq, OpColRefFSSTPrefix:
+			if int(n.Col) >= MaxFSSTCols || n.Imm < 0 || n.Imm >= MaxFSSTCols {
+				if !detailed {
+					return ErrInvalidIR
+				}
+				return fmt.Errorf("%w: node %d FSST slot/pattern out of [0,%d)", ErrInvalidIR, i, MaxFSSTCols)
+			}
+			fsstColMask |= 1 << n.Col
+		case OpJSONBGetI64, OpJSONBGetF64:
+			if int(n.Col) >= MaxJSONBCols || n.Imm < 0 || n.Imm >= MaxJSONBCols {
+				if !detailed {
+					return ErrInvalidIR
+				}
+				return fmt.Errorf("%w: node %d JSONB slot/key out of [0,%d)", ErrInvalidIR, i, MaxJSONBCols)
+			}
+			jsonbColMask |= 1 << n.Col
+		case OpColRefRLE:
+			if int(n.Col) >= MaxRLECols {
+				if !detailed {
+					return ErrInvalidIR
+				}
+				return fmt.Errorf("%w: node %d RLE slot %d out of [0,%d)", ErrInvalidIR, i, n.Col, MaxRLECols)
+			}
+			rleColMask |= 1 << n.Col
+		case OpColRefByteSlice:
+			if int(n.Col) >= MaxByteSliceCols {
+				if !detailed {
+					return ErrInvalidIR
+				}
+				return fmt.Errorf("%w: node %d ByteSlice slot %d out of [0,%d)", ErrInvalidIR, i, n.Col, MaxByteSliceCols)
+			}
+			byteSliceColMask |= 1 << n.Col
 		case OpSelect:
 			if !validRef(int(n.C), i, types[n.B]) {
 				return badRef(int(n.C), i, types[n.B])
@@ -357,7 +394,7 @@ func (p *Program) verify(vp *VerifiedProgram, detailed bool) error {
 			}
 			return fmt.Errorf("%w: GroupCol %d out of [0,%d)", ErrInvalidIR, p.GroupCol, p.NumCols)
 		}
-		if p.Sink != SinkHashGroupSum && p.Sink != SinkHashGroupMinMaxSumCount && p.Sink != SinkHashGroupMultiAgg && (p.MaxGroups <= 0 || p.MaxGroups > MaxGroups) {
+		if p.Sink != SinkHashGroupSum && p.Sink != SinkHashGroupMinMaxSumCount && p.Sink != SinkHashGroupMultiAgg && p.Sink != SinkRadixPartition && (p.MaxGroups <= 0 || p.MaxGroups > MaxGroups) {
 			if !detailed {
 				return ErrInvalidIR
 			}
@@ -430,6 +467,10 @@ func (p *Program) verify(vp *VerifiedProgram, detailed bool) error {
 	vp.ProbeSlotValMask = probeSlotValMask
 	vp.BloomSlotMask = bloomSlotMask
 	vp.BitsetSlotMask = bitsetSlotMask
+	vp.FSSTColMask = fsstColMask
+	vp.JSONBColMask = jsonbColMask
+	vp.RLEColMask = rleColMask
+	vp.ByteSliceColMask = byteSliceColMask
 	vp.ParamMask = paramMask
 	vp.F64ParamMask = f64ParamMask
 	vp.ParamCount = bits.OnesCount16(paramMask)
