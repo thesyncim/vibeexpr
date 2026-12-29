@@ -460,6 +460,15 @@ func init() {
 		unsafe.Offsetof(a.ProbeValsPtr) != offProbeValsPtr ||
 		unsafe.Offsetof(a.ProbeOccupiedPtr) != offProbeOccupiedPtr ||
 		unsafe.Offsetof(a.ProbeCap) != offProbeCap ||
+		unsafe.Offsetof(a.ProbeSlotKeysPtr) != offProbeSlotKeysPtr ||
+		unsafe.Offsetof(a.ProbeSlotValsPtr) != offProbeSlotValsPtr ||
+		unsafe.Offsetof(a.ProbeSlotOccPtr) != offProbeSlotOccPtr ||
+		unsafe.Offsetof(a.ProbeSlotCap) != offProbeSlotCap ||
+		unsafe.Offsetof(a.BloomBlocksPtr) != offBloomBlocksPtr ||
+		unsafe.Offsetof(a.BloomBlockMask) != offBloomBlockMask ||
+		unsafe.Offsetof(a.ALPScale) != offALPScale ||
+		unsafe.Offsetof(a.ALPExcBitmapPtr) != offALPExcBitmapPtr ||
+		unsafe.Offsetof(a.ALPExcValsPtr) != offALPExcValsPtr ||
 		unsafe.Sizeof(a) != batchArgsSize {
 		panic("exprjit: batchArgs ABI offset mismatch")
 	}
@@ -699,6 +708,35 @@ func evalNativeCore(entry *execEntry, vp *VerifiedProgram, in *EvalInput, res *E
 		}
 		args.ProbeCap = uint64(len(in.ProbeKeys))
 	}
+	if vp.ProbeSlotMask != 0 {
+		for s := range MaxProbeTables {
+			bit := uint8(1) << uint8(s)
+			if (vp.ProbeSlotMask&bit) != 0 && len(in.ProbeSlotKeys[s]) > 0 {
+				args.ProbeSlotKeysPtr[s] = uintptr(unsafe.Pointer(&in.ProbeSlotKeys[s][0]))
+				args.ProbeSlotOccPtr[s] = uintptr(unsafe.Pointer(&in.ProbeSlotOccupied[s][0]))
+				args.ProbeSlotCap[s] = uint64(len(in.ProbeSlotKeys[s]))
+				if (vp.ProbeSlotValMask&bit) != 0 && len(in.ProbeSlotVals[s]) > 0 {
+					args.ProbeSlotValsPtr[s] = uintptr(unsafe.Pointer(&in.ProbeSlotVals[s][0]))
+				}
+			}
+		}
+	}
+	if vp.BloomSlotMask != 0 {
+		for s := range MaxBlooms {
+			if (vp.BloomSlotMask&(1<<uint8(s))) != 0 && len(in.BloomBlocks[s]) > 0 {
+				args.BloomBlocksPtr[s] = uintptr(unsafe.Pointer(&in.BloomBlocks[s][0]))
+				args.BloomBlockMask[s] = uint64(in.BloomBlockMask[s])
+			}
+		}
+	}
+	if vp.ALPColMask != 0 {
+		rem := vp.ALPColMask
+		for rem != 0 {
+			c := bits.TrailingZeros32(rem)
+			rem &^= uint32(1) << uint(c)
+			args.ALPScale[c] = math.Float64bits(in.ALPScale[c])
+		}
+	}
 	if vp.BitsetSlotMask != 0 {
 		for s := range MaxBitsets {
 			if (vp.BitsetSlotMask&(1<<uint8(s))) != 0 && len(in.Bitsets[s]) > 0 {
@@ -802,6 +840,7 @@ func evalNativeCore(entry *execEntry, vp *VerifiedProgram, in *EvalInput, res *E
 	usedCol := vp.UsedCol
 	f64Col := vp.F64ColMask
 	compCol := vp.CompressedColMask
+	alpCol := vp.ALPColMask
 	compWidth := vp.CompressedColWidth
 	noNullMask := in.ColNoNullMask
 	total := in.RowCount
@@ -839,6 +878,15 @@ func evalNativeCore(entry *execEntry, vp *VerifiedProgram, in *EvalInput, res *E
 			} else if (compCol & bit) != 0 {
 				byteOff := (off * int(compWidth[c])) >> 3
 				args.CompressedCols[c] = uintptr(unsafe.Pointer(&in.CompressedCols[c][byteOff]))
+				if (alpCol & bit) != 0 {
+					if len(in.ALPExcBitmap[c]) > 0 {
+						args.ALPExcBitmapPtr[c] = uintptr(unsafe.Pointer(&in.ALPExcBitmap[c][wordOff]))
+						args.ALPExcValsPtr[c] = uintptr(unsafe.Pointer(&in.ALPExcVals[c][off]))
+					} else {
+						args.ALPExcBitmapPtr[c] = 0
+						args.ALPExcValsPtr[c] = 0
+					}
+				}
 			} else {
 				args.Cols[c] = uintptr(unsafe.Pointer(&in.Cols[c][off]))
 			}

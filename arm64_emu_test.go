@@ -18,6 +18,12 @@ const (
 	a64EmuProbeKeysBase   uint64 = 0xD000_0000
 	a64EmuProbeValsBase   uint64 = 0xD100_0000
 	a64EmuProbeOccBase    uint64 = 0xD200_0000
+	a64EmuProbeSKeysBase  uint64 = 0xE000_0000
+	a64EmuProbeSValsBase  uint64 = 0xE400_0000
+	a64EmuProbeSOccBase   uint64 = 0xE800_0000
+	a64EmuBloomBase       uint64 = 0xEC00_0000
+	a64EmuALPExcBMBase    uint64 = 0xF000_0000
+	a64EmuALPExcValBase   uint64 = 0x1_0000_0000
 )
 
 type a64EmuMemIF interface {
@@ -79,6 +85,29 @@ func newARM64EmuMem(p *Program, in *EvalInput, res *EvalResult) *a64EmuMem {
 		put(offProbeCap, uint64(len(in.ProbeKeys)))
 		if len(in.ProbeVals) > 0 {
 			put(offProbeValsPtr, a64EmuProbeValsBase)
+		}
+	}
+	for s := range MaxProbeTables {
+		if len(in.ProbeSlotKeys[s]) > 0 {
+			put(offProbeSlotKeysPtr+s*8, a64EmuProbeSKeysBase+uint64(s)*emuStride)
+			put(offProbeSlotOccPtr+s*8, a64EmuProbeSOccBase+uint64(s)*emuStride)
+			put(offProbeSlotCap+s*8, uint64(len(in.ProbeSlotKeys[s])))
+			if len(in.ProbeSlotVals[s]) > 0 {
+				put(offProbeSlotValsPtr+s*8, a64EmuProbeSValsBase+uint64(s)*emuStride)
+			}
+		}
+	}
+	for s := range MaxBlooms {
+		if len(in.BloomBlocks[s]) > 0 {
+			put(offBloomBlocksPtr+s*8, a64EmuBloomBase+uint64(s)*emuStride)
+			put(offBloomBlockMask+s*8, uint64(in.BloomBlockMask[s]))
+		}
+	}
+	for c := range p.NumCols {
+		put(offALPScale+c*8, math.Float64bits(in.ALPScale[c]))
+		if len(in.ALPExcBitmap[c]) > 0 {
+			put(offALPExcBitmapPtr+c*8, a64EmuALPExcBMBase+uint64(c)*emuStride)
+			put(offALPExcValsPtr+c*8, a64EmuALPExcValBase+uint64(c)*emuStride)
 		}
 	}
 	if (p.Sink == SinkHashGroupSum || p.Sink == SinkHashGroupMinMaxSumCount || p.Sink == SinkHashGroupMultiAgg) && len(in.HashKeys) > 0 {
@@ -184,6 +213,41 @@ func (m *a64EmuMem) readU64(addr uint64) (uint64, error) {
 		return uint64(m.in.ProbeVals[(addr-a64EmuProbeValsBase)/8]), nil
 	case addr >= a64EmuProbeOccBase && addr < a64EmuProbeOccBase+uint64(len(m.in.ProbeOccupied))*8:
 		return m.in.ProbeOccupied[(addr-a64EmuProbeOccBase)/8], nil
+	case addr >= a64EmuProbeSKeysBase && addr < a64EmuProbeSKeysBase+MaxProbeTables*emuStride:
+		s := (addr - a64EmuProbeSKeysBase) / emuStride
+		off := (addr - a64EmuProbeSKeysBase) % emuStride
+		if off%8 != 0 || int(off/8) >= len(m.in.ProbeSlotKeys[s]) {
+			return 0, fmt.Errorf("OOB probe slot key read s=%d off=%d", s, off)
+		}
+		return uint64(m.in.ProbeSlotKeys[s][off/8]), nil
+	case addr >= a64EmuProbeSValsBase && addr < a64EmuProbeSValsBase+MaxProbeTables*emuStride:
+		s := (addr - a64EmuProbeSValsBase) / emuStride
+		off := (addr - a64EmuProbeSValsBase) % emuStride
+		if off%8 != 0 || int(off/8) >= len(m.in.ProbeSlotVals[s]) {
+			return 0, fmt.Errorf("OOB probe slot val read s=%d off=%d", s, off)
+		}
+		return uint64(m.in.ProbeSlotVals[s][off/8]), nil
+	case addr >= a64EmuProbeSOccBase && addr < a64EmuProbeSOccBase+MaxProbeTables*emuStride:
+		s := (addr - a64EmuProbeSOccBase) / emuStride
+		off := (addr - a64EmuProbeSOccBase) % emuStride
+		if off%8 != 0 || int(off/8) >= len(m.in.ProbeSlotOccupied[s]) {
+			return 0, fmt.Errorf("OOB probe slot occ read s=%d off=%d", s, off)
+		}
+		return m.in.ProbeSlotOccupied[s][off/8], nil
+	case addr >= a64EmuALPExcBMBase && addr < a64EmuALPExcBMBase+MaxCols*emuStride:
+		c := (addr - a64EmuALPExcBMBase) / emuStride
+		off := (addr - a64EmuALPExcBMBase) % emuStride
+		if int(c) >= m.p.NumCols || off%8 != 0 || int(off/8) >= len(m.in.ALPExcBitmap[c]) {
+			return 0, fmt.Errorf("OOB alp exc bitmap read c=%d off=%d", c, off)
+		}
+		return m.in.ALPExcBitmap[c][off/8], nil
+	case addr >= a64EmuALPExcValBase && addr < a64EmuALPExcValBase+MaxCols*emuStride:
+		c := (addr - a64EmuALPExcValBase) / emuStride
+		off := (addr - a64EmuALPExcValBase) % emuStride
+		if int(c) >= m.p.NumCols || off%8 != 0 || int(off/8) >= len(m.in.ALPExcVals[c]) {
+			return 0, fmt.Errorf("OOB alp exc val read c=%d off=%d", c, off)
+		}
+		return math.Float64bits(m.in.ALPExcVals[c][off/8]), nil
 	}
 	return m.emuMem.readU64(addr)
 }
@@ -213,6 +277,14 @@ func (m *a64EmuMem) readU16(addr uint64) (uint16, error) {
 }
 
 func (m *a64EmuMem) readU32(addr uint64) (uint32, error) {
+	if addr >= a64EmuBloomBase && addr < a64EmuBloomBase+MaxBlooms*emuStride {
+		s := (addr - a64EmuBloomBase) / emuStride
+		off := (addr - a64EmuBloomBase) % emuStride
+		if off%4 != 0 || int(off/4) >= len(m.in.BloomBlocks[s]) {
+			return 0, fmt.Errorf("OOB bloom read32 s=%d off=%d", s, off)
+		}
+		return m.in.BloomBlocks[s][off/4], nil
+	}
 	if addr >= a64EmuCompColsBase && addr < a64EmuCompColsBase+MaxCols*emuStride {
 		c := (addr - a64EmuCompColsBase) / emuStride
 		off := (addr - a64EmuCompColsBase) % emuStride

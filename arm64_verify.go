@@ -18,7 +18,10 @@ func isARM64ArgsPtrOffset(off uint32) bool {
 		off == offHashKeys2Ptr ||
 		(off >= offHashAggValsPtr && off < offCompressedCols && off%8 == 0) ||
 		(off >= offCompressedCols && off < offProbeKeysPtr && off%8 == 0) ||
-		off == offProbeKeysPtr || off == offProbeValsPtr || off == offProbeOccupiedPtr
+		off == offProbeKeysPtr || off == offProbeValsPtr || off == offProbeOccupiedPtr ||
+		(off >= offProbeSlotKeysPtr && off < offProbeSlotCap && off%8 == 0) ||
+		off >= offBloomBlocksPtr && off < offBloomBlockMask && off%8 == 0 ||
+		(off >= offALPExcBitmapPtr && off < batchArgsSize && off%8 == 0)
 }
 
 // VerifyARM64Code statically decodes and validates every 32-bit ARM64 instruction
@@ -260,7 +263,7 @@ func VerifyARM64Code(words []uint32) error {
 					ef.isPtrLoad = ePtr
 					ef.dst = rd
 				} else {
-					if off == offProbeCap && rd == a64TmpB {
+					if (off == offProbeCap || (off >= offProbeSlotCap && off < offBloomBlocksPtr && off%8 == 0)) && rd == a64TmpB {
 						probeCapSeen = true
 					}
 					ef.clobMask = 1 << rd

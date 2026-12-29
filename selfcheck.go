@@ -122,6 +122,50 @@ func (cp *CompiledProgram) VerifyAgainstOracle(vp *VerifiedProgram) error {
 		}
 		probeKeys, probeVals, probeOcc = BuildHashProbeTable(srcKeys, srcVals)
 	}
+	var probeSlotKeys, probeSlotVals [MaxProbeTables][]int64
+	var probeSlotOcc [MaxProbeTables][]uint64
+	if vp.ProbeSlotMask != 0 {
+		for s := range MaxProbeTables {
+			if (vp.ProbeSlotMask & (1 << uint8(s))) == 0 {
+				continue
+			}
+			srcKeys := []int64{math.MinInt64, -7, -1, 0, 1, 2, 7, 63, 100, math.MaxInt64}
+			var srcVals []int64
+			if (vp.ProbeSlotValMask & (1 << uint8(s))) != 0 {
+				srcVals = []int64{-1000 + int64(s), 11 + int64(s), 22, 33, 44, 55, 66, 77, 88, 999}
+			}
+			probeSlotKeys[s], probeSlotVals[s], probeSlotOcc[s] = BuildHashProbeTable(srcKeys, srcVals)
+		}
+	}
+	var bloomBlocks [MaxBlooms][]uint32
+	var bloomBlockMask [MaxBlooms]uint32
+	if vp.BloomSlotMask != 0 {
+		srcKeys := []int64{-7, 0, 1, 7, 63, 100}
+		for s := range MaxBlooms {
+			if (vp.BloomSlotMask & (1 << uint8(s))) != 0 {
+				bloomBlocks[s], bloomBlockMask[s] = BuildBlockedBloom(srcKeys)
+			}
+		}
+	}
+	var alpScale [MaxCols]float64
+	var alpExcBitmap [MaxCols][]uint64
+	var alpExcVals [MaxCols][]float64
+	if vp.ALPColMask != 0 {
+		for c := range p.NumCols {
+			if (vp.ALPColMask & (uint32(1) << uint(c))) == 0 {
+				continue
+			}
+			alpScale[c] = 0.01
+			bm := make([]uint64, (maxLen+63)>>6)
+			ev := make([]float64, maxLen)
+			bm[0] = 1 | (1 << 5) | (1 << 63)
+			ev[0] = -99.5
+			ev[5] = math.Inf(1)
+			ev[63] = math.NaN()
+			alpExcBitmap[c] = bm
+			alpExcVals[c] = ev
+		}
+	}
 	var bitset []uint64
 	var bitsetBits uint64
 	if vp.UsesBitset {
@@ -206,6 +250,7 @@ func (cp *CompiledProgram) VerifyAgainstOracle(vp *VerifiedProgram) error {
 		outBitmask    []uint64
 		topKIdx       []int32
 		topKScore     []float64
+		topKI64Score  []int64
 		hashAggVals   [MaxAggs][]int64
 		hashAggCounts [MaxAggs][]uint64
 	}
@@ -262,6 +307,9 @@ func (cp *CompiledProgram) VerifyAgainstOracle(vp *VerifiedProgram) error {
 		case SinkTopKF64:
 			s.topKIdx = make([]int32, 4)
 			s.topKScore = make([]float64, 4)
+		case SinkTopKI64:
+			s.topKIdx = make([]int32, 4)
+			s.topKI64Score = make([]int64, 4)
 		}
 		return s
 	}
@@ -288,17 +336,30 @@ func (cp *CompiledProgram) VerifyAgainstOracle(vp *VerifiedProgram) error {
 		}
 		makeInput := func(s *oracleScratch) EvalInput {
 			in := EvalInput{
-				RowCount:        rowCount,
-				RowBase:         17,
-				ParamsI64:       paramsI64,
-				ParamsF64:       paramsF64,
-				Bitset:          bitset,
-				BitsetBits:      bitsetBits,
-				Bitsets:         bitsets,
-				BitsetSlotsBits: bitsetSlotsBits,
-				ProbeKeys:       probeKeys,
-				ProbeVals:       probeVals,
-				ProbeOccupied:   probeOcc,
+				RowCount:          rowCount,
+				RowBase:           17,
+				ParamsI64:         paramsI64,
+				ParamsF64:         paramsF64,
+				Bitset:            bitset,
+				BitsetBits:        bitsetBits,
+				Bitsets:           bitsets,
+				BitsetSlotsBits:   bitsetSlotsBits,
+				ProbeKeys:         probeKeys,
+				ProbeVals:         probeVals,
+				ProbeOccupied:     probeOcc,
+				ProbeSlotKeys:     probeSlotKeys,
+				ProbeSlotVals:     probeSlotVals,
+				ProbeSlotOccupied: probeSlotOcc,
+				BloomBlocks:       bloomBlocks,
+				BloomBlockMask:    bloomBlockMask,
+				ALPScale:          alpScale,
+			}
+			for c := range p.NumCols {
+				if (vp.ALPColMask&(uint32(1)<<uint(c))) != 0 && rowCount > 0 {
+					nw := (rowCount + 63) >> 6
+					in.ALPExcBitmap[c] = alpExcBitmap[c][:nw]
+					in.ALPExcVals[c] = alpExcVals[c][:rowCount]
+				}
 			}
 			for c := range p.NumCols {
 				if (vp.F64ColMask & (uint32(1) << uint(c))) != 0 {
@@ -385,6 +446,13 @@ func (cp *CompiledProgram) VerifyAgainstOracle(vp *VerifiedProgram) error {
 				in.TopK = 4
 				in.OutTopKIdx = s.topKIdx
 				in.OutTopKScore = s.topKScore
+			}
+			if p.Sink == SinkTopKI64 {
+				clear(s.topKIdx)
+				clear(s.topKI64Score)
+				in.TopK = 4
+				in.OutTopKIdx = s.topKIdx
+				in.OutTopKI64Score = s.topKI64Score
 			}
 			return in
 		}
@@ -523,6 +591,14 @@ func (cp *CompiledProgram) VerifyAgainstOracle(vp *VerifiedProgram) error {
 				if inGot.OutTopKIdx[k] != inWant.OutTopKIdx[k] || !f64Match(inGot.OutTopKScore[k], inWant.OutTopKScore[k], false) {
 					return fmt.Errorf("selfcheck %s: topK[%d] got=(%d,%g) want=(%d,%g)",
 						caseName(), k, inGot.OutTopKIdx[k], inGot.OutTopKScore[k], inWant.OutTopKIdx[k], inWant.OutTopKScore[k])
+				}
+			}
+		}
+		if p.Sink == SinkTopKI64 {
+			for k := range int(want.Count) {
+				if inGot.OutTopKIdx[k] != inWant.OutTopKIdx[k] || inGot.OutTopKI64Score[k] != inWant.OutTopKI64Score[k] {
+					return fmt.Errorf("selfcheck %s: topKI64[%d] got=(%d,%d) want=(%d,%d)",
+						caseName(), k, inGot.OutTopKIdx[k], inGot.OutTopKI64Score[k], inWant.OutTopKIdx[k], inWant.OutTopKI64Score[k])
 				}
 			}
 		}

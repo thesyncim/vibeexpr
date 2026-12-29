@@ -24,7 +24,10 @@ func isArgsPtrOffset(off uint32) bool {
 		off == offMultiAggOutPtr || off == offHashKeys2Ptr ||
 		(off >= offHashAggValsPtr && off < offCompressedCols && off%8 == 0) ||
 		(off >= offCompressedCols && off < offProbeKeysPtr && off%8 == 0) ||
-		off == offProbeKeysPtr || off == offProbeValsPtr || off == offProbeOccupiedPtr
+		off == offProbeKeysPtr || off == offProbeValsPtr || off == offProbeOccupiedPtr ||
+		(off >= offProbeSlotKeysPtr && off < offProbeSlotCap && off%8 == 0) ||
+		(off >= offBloomBlocksPtr && off < offBloomBlockMask && off%8 == 0) ||
+		(off >= offALPExcBitmapPtr && off < batchArgsSize && off%8 == 0)
 }
 
 type x64InstKind uint8
@@ -468,7 +471,7 @@ func VerifyAMD64Code(code []byte) error {
 			rdxIsCap = false
 		} else if inst.kind == x64KindLoadArgs && inst.dst == x64RDX {
 			disp := binary.LittleEndian.Uint32(code[pos-4 : pos])
-			rdxIsCap = disp == offProbeCap
+			rdxIsCap = disp == offProbeCap || (disp >= offProbeSlotCap && disp < offBloomBlocksPtr && disp%8 == 0)
 		}
 		inst.next = pos
 		insts = append(insts, inst)

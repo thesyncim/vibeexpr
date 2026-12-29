@@ -11,12 +11,16 @@ type VerifiedProgram struct {
 	Types              []ValueType
 	UsedCol            uint32         // bitmask of referenced columns
 	F64ColMask         uint32         // bitmask of float64 columns referenced by OpF64ColRef
-	CompressedColMask  uint32         // bitmask of compressed columns referenced by OpColRefBitPacked/ZigZagW/FOR
+	CompressedColMask  uint32         // bitmask of compressed columns referenced by OpColRefBitPacked/ZigZagW/FOR/ALP
 	CompressedColWidth [MaxCols]uint8 // bit width (2, 4, 8, 16, or 32) for each bit set in CompressedColMask
+	ALPColMask         uint32         // bitmask of ALP float64 columns referenced by OpColRefALP
 	UsesF64            bool
 	UsesBitset         bool
 	UsesProbe          bool
 	UsesProbeVals      bool
+	ProbeSlotMask      uint8  // bit s = 1 iff OpHashProbeSlot* references slot s
+	ProbeSlotValMask   uint8  // bit s = 1 iff OpHashProbeSlotI64 references slot s
+	BloomSlotMask      uint8  // bit s = 1 iff OpBloomProbe references slot s
 	BitsetSlotMask     uint8  // bit s = 1 iff OpBitsetSlot references slot s
 	ParamMask          uint16 // bit s = 1 iff OpParamI64 or OpParamF64 references slot s
 	F64ParamMask       uint16 // bit s = 1 iff OpParamF64 references slot s
@@ -36,7 +40,7 @@ func (vp *VerifiedProgram) CheckBounds(in *EvalInput) error {
 	if in.RowCount == 0 {
 		return nil
 	}
-	return vp.Program.checkBoundsWithMetaExt(in, vp.UsedCol, vp.F64ColMask, vp.CompressedColMask, vp.CompressedColWidth, vp.UsesBitset, vp.BitsetSlotMask, vp.UsesProbe, vp.UsesProbeVals)
+	return vp.Program.checkBoundsWithMetaV2(in, vp.UsedCol, vp.F64ColMask, vp.CompressedColMask, vp.ALPColMask, vp.CompressedColWidth, vp.UsesBitset, vp.BitsetSlotMask, vp.UsesProbe, vp.UsesProbeVals, vp.ProbeSlotMask, vp.ProbeSlotValMask, vp.BloomSlotMask)
 }
 
 // VerifyIR performs static eBPF-style validation on p driven directly by the
@@ -116,11 +120,15 @@ func (p *Program) verify(vp *VerifiedProgram, detailed bool) error {
 	var usedCols uint32
 	var f64Cols uint32
 	var compCols uint32
+	var alpCols uint32
 	var compWidths [MaxCols]uint8
 	usesF64 := sm.NeedsF64
 	usesBitset := false
 	usesProbe := false
 	usesProbeVals := false
+	var probeSlotMask uint8
+	var probeSlotValMask uint8
+	var bloomSlotMask uint8
 	var bitsetSlotMask uint8
 	var paramMask uint16
 	var f64ParamMask uint16
@@ -179,7 +187,7 @@ func (p *Program) verify(vp *VerifiedProgram, detailed bool) error {
 			if isF64 {
 				f64Cols |= mask
 			}
-		case OpColRefBitPacked, OpColRefZigZagW, OpColRefFOR:
+		case OpColRefBitPacked, OpColRefZigZagW, OpColRefFOR, OpColRefALP:
 			if int(n.Col) >= p.NumCols {
 				if !detailed {
 					return ErrInvalidIR
@@ -193,7 +201,8 @@ func (p *Program) verify(vp *VerifiedProgram, detailed bool) error {
 				return fmt.Errorf("%w: node %d invalid packed width %d (want 2,4,8,16,32)", ErrInvalidIR, i, n.Mask)
 			}
 			mask := uint32(1) << uint(n.Col)
-			if usedCols&mask != 0 && ((compCols&mask == 0) || compWidths[n.Col] != uint8(n.Mask)) {
+			isALP := n.Op == OpColRefALP
+			if usedCols&mask != 0 && ((compCols&mask == 0) || compWidths[n.Col] != uint8(n.Mask) || (alpCols&mask != 0) != isALP) {
 				if !detailed {
 					return ErrInvalidIR
 				}
@@ -202,11 +211,33 @@ func (p *Program) verify(vp *VerifiedProgram, detailed bool) error {
 			usedCols |= mask
 			compCols |= mask
 			compWidths[n.Col] = uint8(n.Mask)
+			if isALP {
+				alpCols |= mask
+			}
 		case OpHashProbeExists:
 			usesProbe = true
 		case OpHashProbeI64:
 			usesProbe = true
 			usesProbeVals = true
+		case OpHashProbeSlotExists, OpHashProbeSlotI64:
+			if n.Imm < 0 || n.Imm >= MaxProbeTables {
+				if !detailed {
+					return ErrInvalidIR
+				}
+				return fmt.Errorf("%w: node %d probe slot %d out of [0,%d)", ErrInvalidIR, i, n.Imm, MaxProbeTables)
+			}
+			probeSlotMask |= 1 << uint8(n.Imm)
+			if n.Op == OpHashProbeSlotI64 {
+				probeSlotValMask |= 1 << uint8(n.Imm)
+			}
+		case OpBloomProbe:
+			if n.Imm < 0 || n.Imm >= MaxBlooms {
+				if !detailed {
+					return ErrInvalidIR
+				}
+				return fmt.Errorf("%w: node %d bloom slot %d out of [0,%d)", ErrInvalidIR, i, n.Imm, MaxBlooms)
+			}
+			bloomSlotMask |= 1 << uint8(n.Imm)
 		case OpSelect:
 			if !validRef(int(n.C), i, types[n.B]) {
 				return badRef(int(n.C), i, types[n.B])
@@ -389,11 +420,15 @@ func (p *Program) verify(vp *VerifiedProgram, detailed bool) error {
 	vp.UsedCol = usedCols
 	vp.F64ColMask = f64Cols
 	vp.CompressedColMask = compCols
+	vp.ALPColMask = alpCols
 	vp.CompressedColWidth = compWidths
 	vp.UsesF64 = usesF64
 	vp.UsesBitset = usesBitset
 	vp.UsesProbe = usesProbe
 	vp.UsesProbeVals = usesProbeVals
+	vp.ProbeSlotMask = probeSlotMask
+	vp.ProbeSlotValMask = probeSlotValMask
+	vp.BloomSlotMask = bloomSlotMask
 	vp.BitsetSlotMask = bitsetSlotMask
 	vp.ParamMask = paramMask
 	vp.F64ParamMask = f64ParamMask

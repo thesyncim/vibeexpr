@@ -71,6 +71,93 @@ func evalHashProbe(keys []int64, occ []uint64, key int64) (int, bool) {
 	return 0, false
 }
 
+func evalBloomProbe(blocks []uint32, blockMask uint32, key int64) bool {
+	if len(blocks) == 0 {
+		return true
+	}
+	h := HashMix64(uint64(key))
+	base := uint64(uint32(h)&blockMask) << 3
+	h2 := uint32(h >> 32)
+	for p := range uint(4) {
+		w := uint64((h2 >> (p * 3)) & 7)
+		b := (h2 >> (12 + p*5)) & 31
+		if (blocks[base+w] & (uint32(1) << b)) == 0 {
+			return false
+		}
+	}
+	return true
+}
+
+func (in *EvalInput) topKI64Insert(res *EvalResult, rowID, score int64) {
+	k := in.TopK
+	if k <= 0 {
+		return
+	}
+	worse := func(i, j int) bool {
+		// In DESC mode (TopKMinMode=false), root holds smallest retained score (evict smallest).
+		// In ASC mode (TopKMinMode=true), root holds largest retained score (evict largest).
+		si, sj := in.OutTopKI64Score[i], in.OutTopKI64Score[j]
+		if in.TopKMinMode {
+			return si > sj || (si == sj && in.OutTopKIdx[i] > in.OutTopKIdx[j])
+		}
+		return si < sj || (si == sj && in.OutTopKIdx[i] > in.OutTopKIdx[j])
+	}
+	betterThanRoot := func() bool {
+		sr := in.OutTopKI64Score[0]
+		if in.TopKMinMode {
+			return score < sr || (score == sr && int32(rowID) < in.OutTopKIdx[0])
+		}
+		return score > sr || (score == sr && int32(rowID) < in.OutTopKIdx[0])
+	}
+	n := int(res.Count)
+	if n < k {
+		in.OutTopKIdx[n] = int32(rowID)
+		in.OutTopKI64Score[n] = score
+		// Sift up
+		idx := n
+		for idx > 0 {
+			parent := (idx - 1) >> 1
+			if !worse(idx, parent) {
+				break
+			}
+			in.OutTopKIdx[idx], in.OutTopKIdx[parent] = in.OutTopKIdx[parent], in.OutTopKIdx[idx]
+			in.OutTopKI64Score[idx], in.OutTopKI64Score[parent] = in.OutTopKI64Score[parent], in.OutTopKI64Score[idx]
+			idx = parent
+		}
+		res.Count++
+		if int(res.Count) == k {
+			res.TopKCutoffI64 = in.OutTopKI64Score[0]
+			res.HasTopKCutoff = true
+		}
+		return
+	}
+	if !betterThanRoot() {
+		return
+	}
+	in.OutTopKIdx[0] = int32(rowID)
+	in.OutTopKI64Score[0] = score
+	// Sift down
+	idx := 0
+	for {
+		l := idx*2 + 1
+		if l >= k {
+			break
+		}
+		best := l
+		if r := l + 1; r < k && worse(r, l) {
+			best = r
+		}
+		if !worse(best, idx) {
+			break
+		}
+		in.OutTopKIdx[idx], in.OutTopKIdx[best] = in.OutTopKIdx[best], in.OutTopKIdx[idx]
+		in.OutTopKI64Score[idx], in.OutTopKI64Score[best] = in.OutTopKI64Score[best], in.OutTopKI64Score[idx]
+		idx = best
+	}
+	res.TopKCutoffI64 = in.OutTopKI64Score[0]
+	res.HasTopKCutoff = true
+}
+
 func (p *Program) evalRows(in *EvalInput, res *EvalResult) error {
 	var vals [MaxOps]int64
 	var nulls [MaxOps]bool
@@ -143,6 +230,46 @@ func evalNode(n *Node, i, r, wordIdx int, bitMask uint64, in *EvalInput, bitsetB
 			vals[i], nulls[i] = 0, true
 		} else {
 			vals[i], nulls[i] = in.ProbeVals[slot], false
+		}
+	case OpHashProbeSlotExists:
+		if nulls[n.A] {
+			vals[i], nulls[i] = 0, true
+			break
+		}
+		s := int(n.Imm)
+		_, ok := evalHashProbe(in.ProbeSlotKeys[s], in.ProbeSlotOccupied[s], vals[n.A])
+		vals[i], nulls[i] = b2i64(ok), false
+	case OpHashProbeSlotI64:
+		if nulls[n.A] {
+			vals[i], nulls[i] = 0, true
+			break
+		}
+		s := int(n.Imm)
+		slot, ok := evalHashProbe(in.ProbeSlotKeys[s], in.ProbeSlotOccupied[s], vals[n.A])
+		if !ok {
+			vals[i], nulls[i] = 0, true
+		} else {
+			vals[i], nulls[i] = in.ProbeSlotVals[s][slot], false
+		}
+	case OpBloomProbe:
+		if nulls[n.A] {
+			vals[i], nulls[i] = 0, true
+			break
+		}
+		s := int(n.Imm)
+		vals[i], nulls[i] = b2i64(evalBloomProbe(in.BloomBlocks[s], in.BloomBlockMask[s], vals[n.A])), false
+	case OpColRefALP:
+		c := int(n.Col)
+		nulls[i] = evalColNull(in.ColNulls[c], wordIdx, bitMask)
+		if !nulls[i] {
+			if len(in.ALPExcBitmap[c]) > 0 && (in.ALPExcBitmap[c][wordIdx]&bitMask) != 0 {
+				vals[i] = int64(math.Float64bits(in.ALPExcVals[c][r]))
+			} else {
+				u := readPackedUint(in.CompressedCols[c], r, uint(n.Mask))
+				vals[i] = int64(math.Float64bits(float64(int64(u)+n.Imm) * in.ALPScale[c]))
+			}
+		} else {
+			vals[i] = 0
 		}
 	case OpF64ColRef:
 		c := int(n.Col)
@@ -664,6 +791,14 @@ func (p *Program) applyRowSink(in *EvalInput, res *EvalResult, r, wordIdx int, b
 	case SinkTopKF64:
 		if !nulls[valIdx] && in.TopK > 0 {
 			in.topKF64Insert(res, int32(rowBase+uint32(r)), f64bits(vals[valIdx]))
+			if int(res.Count) >= in.TopK {
+				res.TopKCutoffF64 = in.OutTopKScore[0]
+				res.HasTopKCutoff = true
+			}
+		}
+	case SinkTopKI64:
+		if !nulls[valIdx] && in.TopK > 0 {
+			in.topKI64Insert(res, int64(rowBase+uint32(r)), vals[valIdx])
 		}
 	}
 }

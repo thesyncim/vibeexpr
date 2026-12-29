@@ -15,6 +15,10 @@ const (
 	MaxCols = 32
 	// MaxBitsets bounds the number of multi-bitmap slots probed by OpBitsetSlot.
 	MaxBitsets = 8
+	// MaxProbeTables bounds the number of multi-table hash-join probe slots.
+	MaxProbeTables = 4
+	// MaxBlooms bounds the number of blocked Bloom filter slots for OpBloomProbe.
+	MaxBlooms = 4
 	// MaxParams bounds the number of runtime scalar parameter slots per program.
 	MaxParams = 16
 	// MaxAggs bounds the number of fused aggregates in a SinkMultiAgg program.
@@ -132,28 +136,32 @@ const (
 	OpF64Gt
 	OpF64Ge
 	OpI64ToF64
-	OpPrefixEq        // 8-byte big-endian prefix equality: uint64(A) == uint64(B)
-	OpPrefixLt        // 8-byte big-endian prefix unsigned less-than: uint64(A) < uint64(B)
-	OpHashMix64       // SplitMix64 bijective 64-bit hash mix
-	OpNullIf          // NULLIF(A, B): NULL if both non-null and A == B, else A
-	OpIsDistinctFrom  // A IS DISTINCT FROM B (NULL-safe, always non-null bool)
-	OpF64Between      // float64 (A >= B) AND (A <= C) (IEEE-754 ordered, exact SQL 3VL)
-	OpF64Min2         // float64 min(A, B): if A <= B { A } else { B }
-	OpF64Max2         // float64 max(A, B): if A >= B { A } else { B }
-	OpF64Sqrt         // float64 hardware sqrt(A) (IEEE-754)
-	OpF64Select       // branchless float64 CASE WHEN A THEN B ELSE C END
-	OpF64Coalesce     // float64 COALESCE(A, B)
-	OpF64IsNull       // float64 A IS NULL (always non-null bool)
-	OpF64IsNotNull    // float64 A IS NOT NULL (always non-null bool)
-	OpF64ToI64Trunc   // float64 -> int64 NaN/Inf/overflow-safe truncation
-	OpBitsetSlot      // bounds-checked multi-bitmap probe on EvalInput.Bitsets[Imm] (Imm in 0..7)
-	OpParamI64        // runtime int64 scalar parameter EvalInput.ParamsI64[Imm] (Imm in 0..7)
-	OpParamF64        // runtime float64 scalar parameter EvalInput.ParamsF64[Imm] (Imm in 0..15)
-	OpColRefBitPacked // zero-decompression unsigned bit-packed column (Mask in {2,4,8,16,32})
-	OpColRefZigZagW   // zero-decompression zigzag-encoded packed column (Mask in {2,4,8,16,32})
-	OpColRefFOR       // zero-decompression frame-of-reference packed column (Mask in {2,4,8,16,32}, Imm=base)
-	OpHashProbeExists // read-only open-addressed semi-join hash probe returning bool
-	OpHashProbeI64    // read-only open-addressed hash-join lookup returning int64 or SQL NULL
+	OpPrefixEq            // 8-byte big-endian prefix equality: uint64(A) == uint64(B)
+	OpPrefixLt            // 8-byte big-endian prefix unsigned less-than: uint64(A) < uint64(B)
+	OpHashMix64           // SplitMix64 bijective 64-bit hash mix
+	OpNullIf              // NULLIF(A, B): NULL if both non-null and A == B, else A
+	OpIsDistinctFrom      // A IS DISTINCT FROM B (NULL-safe, always non-null bool)
+	OpF64Between          // float64 (A >= B) AND (A <= C) (IEEE-754 ordered, exact SQL 3VL)
+	OpF64Min2             // float64 min(A, B): if A <= B { A } else { B }
+	OpF64Max2             // float64 max(A, B): if A >= B { A } else { B }
+	OpF64Sqrt             // float64 hardware sqrt(A) (IEEE-754)
+	OpF64Select           // branchless float64 CASE WHEN A THEN B ELSE C END
+	OpF64Coalesce         // float64 COALESCE(A, B)
+	OpF64IsNull           // float64 A IS NULL (always non-null bool)
+	OpF64IsNotNull        // float64 A IS NOT NULL (always non-null bool)
+	OpF64ToI64Trunc       // float64 -> int64 NaN/Inf/overflow-safe truncation
+	OpBitsetSlot          // bounds-checked multi-bitmap probe on EvalInput.Bitsets[Imm] (Imm in 0..7)
+	OpParamI64            // runtime int64 scalar parameter EvalInput.ParamsI64[Imm] (Imm in 0..7)
+	OpParamF64            // runtime float64 scalar parameter EvalInput.ParamsF64[Imm] (Imm in 0..15)
+	OpColRefBitPacked     // zero-decompression unsigned bit-packed column (Mask in {2,4,8,16,32})
+	OpColRefZigZagW       // zero-decompression zigzag-encoded packed column (Mask in {2,4,8,16,32})
+	OpColRefFOR           // zero-decompression frame-of-reference packed column (Mask in {2,4,8,16,32}, Imm=base)
+	OpHashProbeExists     // read-only open-addressed semi-join hash probe returning bool
+	OpHashProbeI64        // read-only open-addressed hash-join lookup returning int64 or SQL NULL
+	OpHashProbeSlotExists // read-only multi-slot hash-join membership probe (Imm in 0..3)
+	OpHashProbeSlotI64    // read-only multi-slot hash-join payload lookup (Imm in 0..3)
+	OpBloomProbe          // cache-line blocked 8-word Bloom filter probe (Imm in 0..3)
+	OpColRefALP           // zero-decompression ALP float64 column (Mask=width, Imm=FOR base)
 	opMax
 )
 
@@ -180,6 +188,7 @@ const (
 	SinkMultiAgg                // fused single-pass multi-aggregate evaluation over Program.Aggs
 	SinkHashGroupMultiAgg       // 1-col or 2-col hash GROUP BY with 1..MaxAggs mixed I64/F64 aggs
 	SinkGroupMultiAgg           // direct-indexed dense 0..MaxGroups-1 GROUP BY with 1..MaxAggs mixed I64/F64 aggs
+	SinkTopKI64                 // inline min/max-heap keeping top-K int64 scores (ties: lowest row index)
 	sinkMax
 )
 
@@ -219,75 +228,79 @@ type SinkMeta struct {
 }
 
 var opMeta = [opMax]OpMeta{
-	OpColRef:          {Name: "ColRef", Arity: 0, RetType: TypeInt64, Pure: true, NullRule: NullSpecial, SIMDEligible: true},
-	OpConstI64:        {Name: "ConstI64", Arity: 0, RetType: TypeInt64, Pure: true, NullRule: NullNever, SIMDEligible: true},
-	OpAdd:             {Name: "Add", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeInt64, Pure: true, Commutative: true, NullRule: NullStrict, SIMDEligible: true},
-	OpSub:             {Name: "Sub", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeInt64, Pure: true, NullRule: NullStrict, SIMDEligible: true},
-	OpMul:             {Name: "Mul", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeInt64, Pure: true, Commutative: true, NullRule: NullStrict},
-	OpBitAnd:          {Name: "BitAnd", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeInt64, Pure: true, Commutative: true, NullRule: NullStrict, SIMDEligible: true},
-	OpBitOr:           {Name: "BitOr", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeInt64, Pure: true, Commutative: true, NullRule: NullStrict, SIMDEligible: true},
-	OpBitXor:          {Name: "BitXor", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeInt64, Pure: true, Commutative: true, NullRule: NullStrict, SIMDEligible: true},
-	OpShl:             {Name: "Shl", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeInt64, Pure: true, NullRule: NullStrict},
-	OpShr:             {Name: "Shr", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeInt64, Pure: true, NullRule: NullStrict},
-	OpNeg:             {Name: "Neg", Arity: 1, ArgTypes: [3]ValueType{TypeInt64}, RetType: TypeInt64, Pure: true, NullRule: NullStrict},
-	OpAbs:             {Name: "Abs", Arity: 1, ArgTypes: [3]ValueType{TypeInt64}, RetType: TypeInt64, Pure: true, NullRule: NullStrict},
-	OpEq:              {Name: "Eq", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeBool, Pure: true, Commutative: true, NullRule: NullStrict, SIMDEligible: true},
-	OpNe:              {Name: "Ne", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeBool, Pure: true, Commutative: true, NullRule: NullStrict, SIMDEligible: true},
-	OpLt:              {Name: "Lt", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeBool, Pure: true, NullRule: NullStrict, SIMDEligible: true},
-	OpLe:              {Name: "Le", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeBool, Pure: true, NullRule: NullStrict, SIMDEligible: true},
-	OpGt:              {Name: "Gt", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeBool, Pure: true, NullRule: NullStrict, SIMDEligible: true},
-	OpGe:              {Name: "Ge", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeBool, Pure: true, NullRule: NullStrict, SIMDEligible: true},
-	OpBetween:         {Name: "Between", Arity: 3, ArgTypes: [3]ValueType{TypeInt64, TypeInt64, TypeInt64}, RetType: TypeBool, Pure: true, NullRule: NullSpecial, SIMDEligible: true},
-	OpAnd:             {Name: "And", Arity: 2, ArgTypes: [3]ValueType{TypeBool, TypeBool}, RetType: TypeBool, Pure: true, Commutative: true, NullRule: NullSpecial, SIMDEligible: true},
-	OpOr:              {Name: "Or", Arity: 2, ArgTypes: [3]ValueType{TypeBool, TypeBool}, RetType: TypeBool, Pure: true, Commutative: true, NullRule: NullSpecial, SIMDEligible: true},
-	OpNot:             {Name: "Not", Arity: 1, ArgTypes: [3]ValueType{TypeBool}, RetType: TypeBool, Pure: true, NullRule: NullStrict, SIMDEligible: true},
-	OpSelect:          {Name: "Select", Arity: 3, ArgTypes: [3]ValueType{TypeBool, TypeInvalid, TypeInvalid}, RetType: TypeInvalid, Pure: true, NullRule: NullSpecial},
-	OpCoalesce:        {Name: "Coalesce", Arity: 2, ArgTypes: [3]ValueType{TypeInvalid, TypeInvalid}, RetType: TypeInvalid, Pure: true, NullRule: NullSpecial},
-	OpIsNull:          {Name: "IsNull", Arity: 1, ArgTypes: [3]ValueType{TypeInvalid}, RetType: TypeBool, Pure: true, NullRule: NullNever},
-	OpIsNotNull:       {Name: "IsNotNull", Arity: 1, ArgTypes: [3]ValueType{TypeInvalid}, RetType: TypeBool, Pure: true, NullRule: NullNever},
-	OpMin2:            {Name: "Min2", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeInt64, Pure: true, Commutative: true, NullRule: NullStrict},
-	OpMax2:            {Name: "Max2", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeInt64, Pure: true, Commutative: true, NullRule: NullStrict},
-	OpDivConst:        {Name: "DivConst", Arity: 1, ArgTypes: [3]ValueType{TypeInt64}, RetType: TypeInt64, Pure: true, NullRule: NullStrict},
-	OpModConst:        {Name: "ModConst", Arity: 1, ArgTypes: [3]ValueType{TypeInt64}, RetType: TypeInt64, Pure: true, NullRule: NullStrict},
-	OpInBitset64:      {Name: "InBitset64", Arity: 1, ArgTypes: [3]ValueType{TypeInt64}, RetType: TypeBool, Pure: true, NullRule: NullStrict, SIMDEligible: true},
-	OpBitsetLookup:    {Name: "BitsetLookup", Arity: 1, ArgTypes: [3]ValueType{TypeInt64}, RetType: TypeBool, Pure: true, NullRule: NullStrict},
-	OpF64ColRef:       {Name: "F64ColRef", Arity: 0, RetType: TypeFloat64, Pure: true, NullRule: NullSpecial, SIMDEligible: true, FPEligible: true},
-	OpF64Const:        {Name: "F64Const", Arity: 0, RetType: TypeFloat64, Pure: true, NullRule: NullNever, SIMDEligible: true, FPEligible: true},
-	OpF64Add:          {Name: "F64Add", Arity: 2, ArgTypes: [3]ValueType{TypeFloat64, TypeFloat64}, RetType: TypeFloat64, Pure: true, Commutative: true, NullRule: NullStrict, SIMDEligible: true, FPEligible: true},
-	OpF64Sub:          {Name: "F64Sub", Arity: 2, ArgTypes: [3]ValueType{TypeFloat64, TypeFloat64}, RetType: TypeFloat64, Pure: true, NullRule: NullStrict, SIMDEligible: true, FPEligible: true},
-	OpF64Mul:          {Name: "F64Mul", Arity: 2, ArgTypes: [3]ValueType{TypeFloat64, TypeFloat64}, RetType: TypeFloat64, Pure: true, Commutative: true, NullRule: NullStrict, SIMDEligible: true, FPEligible: true},
-	OpF64Div:          {Name: "F64Div", Arity: 2, ArgTypes: [3]ValueType{TypeFloat64, TypeFloat64}, RetType: TypeFloat64, Pure: true, NullRule: NullStrict, SIMDEligible: true, FPEligible: true},
-	OpF64Neg:          {Name: "F64Neg", Arity: 1, ArgTypes: [3]ValueType{TypeFloat64}, RetType: TypeFloat64, Pure: true, NullRule: NullStrict, SIMDEligible: true, FPEligible: true},
-	OpF64Abs:          {Name: "F64Abs", Arity: 1, ArgTypes: [3]ValueType{TypeFloat64}, RetType: TypeFloat64, Pure: true, NullRule: NullStrict, SIMDEligible: true, FPEligible: true},
-	OpF64Eq:           {Name: "F64Eq", Arity: 2, ArgTypes: [3]ValueType{TypeFloat64, TypeFloat64}, RetType: TypeBool, Pure: true, Commutative: true, NullRule: NullStrict, SIMDEligible: true, FPEligible: true},
-	OpF64Ne:           {Name: "F64Ne", Arity: 2, ArgTypes: [3]ValueType{TypeFloat64, TypeFloat64}, RetType: TypeBool, Pure: true, Commutative: true, NullRule: NullStrict, SIMDEligible: true, FPEligible: true},
-	OpF64Lt:           {Name: "F64Lt", Arity: 2, ArgTypes: [3]ValueType{TypeFloat64, TypeFloat64}, RetType: TypeBool, Pure: true, NullRule: NullStrict, SIMDEligible: true, FPEligible: true},
-	OpF64Le:           {Name: "F64Le", Arity: 2, ArgTypes: [3]ValueType{TypeFloat64, TypeFloat64}, RetType: TypeBool, Pure: true, NullRule: NullStrict, SIMDEligible: true, FPEligible: true},
-	OpF64Gt:           {Name: "F64Gt", Arity: 2, ArgTypes: [3]ValueType{TypeFloat64, TypeFloat64}, RetType: TypeBool, Pure: true, NullRule: NullStrict, SIMDEligible: true, FPEligible: true},
-	OpF64Ge:           {Name: "F64Ge", Arity: 2, ArgTypes: [3]ValueType{TypeFloat64, TypeFloat64}, RetType: TypeBool, Pure: true, NullRule: NullStrict, SIMDEligible: true, FPEligible: true},
-	OpI64ToF64:        {Name: "I64ToF64", Arity: 1, ArgTypes: [3]ValueType{TypeInt64}, RetType: TypeFloat64, Pure: true, NullRule: NullStrict, FPEligible: true},
-	OpPrefixEq:        {Name: "PrefixEq", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeBool, Pure: true, Commutative: true, NullRule: NullStrict},
-	OpPrefixLt:        {Name: "PrefixLt", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeBool, Pure: true, NullRule: NullStrict},
-	OpHashMix64:       {Name: "HashMix64", Arity: 1, ArgTypes: [3]ValueType{TypeInt64}, RetType: TypeInt64, Pure: true, NullRule: NullStrict},
-	OpNullIf:          {Name: "NullIf", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeInt64, Pure: true, NullRule: NullSpecial},
-	OpIsDistinctFrom:  {Name: "IsDistinctFrom", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeBool, Pure: true, Commutative: true, NullRule: NullNever},
-	OpF64Between:      {Name: "F64Between", Arity: 3, ArgTypes: [3]ValueType{TypeFloat64, TypeFloat64, TypeFloat64}, RetType: TypeBool, Pure: true, NullRule: NullSpecial, FPEligible: true},
-	OpF64Min2:         {Name: "F64Min2", Arity: 2, ArgTypes: [3]ValueType{TypeFloat64, TypeFloat64}, RetType: TypeFloat64, Pure: true, NullRule: NullStrict, FPEligible: true},
-	OpF64Max2:         {Name: "F64Max2", Arity: 2, ArgTypes: [3]ValueType{TypeFloat64, TypeFloat64}, RetType: TypeFloat64, Pure: true, NullRule: NullStrict, FPEligible: true},
-	OpF64Sqrt:         {Name: "F64Sqrt", Arity: 1, ArgTypes: [3]ValueType{TypeFloat64}, RetType: TypeFloat64, Pure: true, NullRule: NullStrict, FPEligible: true},
-	OpF64Select:       {Name: "F64Select", Arity: 3, ArgTypes: [3]ValueType{TypeBool, TypeFloat64, TypeFloat64}, RetType: TypeFloat64, Pure: true, NullRule: NullSpecial, FPEligible: true},
-	OpF64Coalesce:     {Name: "F64Coalesce", Arity: 2, ArgTypes: [3]ValueType{TypeFloat64, TypeFloat64}, RetType: TypeFloat64, Pure: true, NullRule: NullSpecial, FPEligible: true},
-	OpF64IsNull:       {Name: "F64IsNull", Arity: 1, ArgTypes: [3]ValueType{TypeFloat64}, RetType: TypeBool, Pure: true, NullRule: NullNever, FPEligible: true},
-	OpF64IsNotNull:    {Name: "F64IsNotNull", Arity: 1, ArgTypes: [3]ValueType{TypeFloat64}, RetType: TypeBool, Pure: true, NullRule: NullNever, FPEligible: true},
-	OpF64ToI64Trunc:   {Name: "F64ToI64Trunc", Arity: 1, ArgTypes: [3]ValueType{TypeFloat64}, RetType: TypeInt64, Pure: true, NullRule: NullStrict, FPEligible: true},
-	OpBitsetSlot:      {Name: "BitsetSlot", Arity: 1, ArgTypes: [3]ValueType{TypeInt64}, RetType: TypeBool, Pure: true, NullRule: NullStrict},
-	OpParamI64:        {Name: "ParamI64", Arity: 0, RetType: TypeInt64, Pure: true, NullRule: NullNever, SIMDEligible: true},
-	OpParamF64:        {Name: "ParamF64", Arity: 0, RetType: TypeFloat64, Pure: true, NullRule: NullNever, SIMDEligible: true, FPEligible: true},
-	OpColRefBitPacked: {Name: "ColRefBitPacked", Arity: 0, RetType: TypeInt64, Pure: true, NullRule: NullSpecial, SIMDEligible: true},
-	OpColRefZigZagW:   {Name: "ColRefZigZagW", Arity: 0, RetType: TypeInt64, Pure: true, NullRule: NullSpecial, SIMDEligible: true},
-	OpColRefFOR:       {Name: "ColRefFOR", Arity: 0, RetType: TypeInt64, Pure: true, NullRule: NullSpecial, SIMDEligible: true},
-	OpHashProbeExists: {Name: "HashProbeExists", Arity: 1, ArgTypes: [3]ValueType{TypeInt64}, RetType: TypeBool, Pure: true, NullRule: NullStrict},
-	OpHashProbeI64:    {Name: "HashProbeI64", Arity: 1, ArgTypes: [3]ValueType{TypeInt64}, RetType: TypeInt64, Pure: true, NullRule: NullStrict},
+	OpColRef:              {Name: "ColRef", Arity: 0, RetType: TypeInt64, Pure: true, NullRule: NullSpecial, SIMDEligible: true},
+	OpConstI64:            {Name: "ConstI64", Arity: 0, RetType: TypeInt64, Pure: true, NullRule: NullNever, SIMDEligible: true},
+	OpAdd:                 {Name: "Add", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeInt64, Pure: true, Commutative: true, NullRule: NullStrict, SIMDEligible: true},
+	OpSub:                 {Name: "Sub", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeInt64, Pure: true, NullRule: NullStrict, SIMDEligible: true},
+	OpMul:                 {Name: "Mul", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeInt64, Pure: true, Commutative: true, NullRule: NullStrict},
+	OpBitAnd:              {Name: "BitAnd", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeInt64, Pure: true, Commutative: true, NullRule: NullStrict, SIMDEligible: true},
+	OpBitOr:               {Name: "BitOr", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeInt64, Pure: true, Commutative: true, NullRule: NullStrict, SIMDEligible: true},
+	OpBitXor:              {Name: "BitXor", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeInt64, Pure: true, Commutative: true, NullRule: NullStrict, SIMDEligible: true},
+	OpShl:                 {Name: "Shl", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeInt64, Pure: true, NullRule: NullStrict},
+	OpShr:                 {Name: "Shr", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeInt64, Pure: true, NullRule: NullStrict},
+	OpNeg:                 {Name: "Neg", Arity: 1, ArgTypes: [3]ValueType{TypeInt64}, RetType: TypeInt64, Pure: true, NullRule: NullStrict},
+	OpAbs:                 {Name: "Abs", Arity: 1, ArgTypes: [3]ValueType{TypeInt64}, RetType: TypeInt64, Pure: true, NullRule: NullStrict},
+	OpEq:                  {Name: "Eq", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeBool, Pure: true, Commutative: true, NullRule: NullStrict, SIMDEligible: true},
+	OpNe:                  {Name: "Ne", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeBool, Pure: true, Commutative: true, NullRule: NullStrict, SIMDEligible: true},
+	OpLt:                  {Name: "Lt", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeBool, Pure: true, NullRule: NullStrict, SIMDEligible: true},
+	OpLe:                  {Name: "Le", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeBool, Pure: true, NullRule: NullStrict, SIMDEligible: true},
+	OpGt:                  {Name: "Gt", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeBool, Pure: true, NullRule: NullStrict, SIMDEligible: true},
+	OpGe:                  {Name: "Ge", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeBool, Pure: true, NullRule: NullStrict, SIMDEligible: true},
+	OpBetween:             {Name: "Between", Arity: 3, ArgTypes: [3]ValueType{TypeInt64, TypeInt64, TypeInt64}, RetType: TypeBool, Pure: true, NullRule: NullSpecial, SIMDEligible: true},
+	OpAnd:                 {Name: "And", Arity: 2, ArgTypes: [3]ValueType{TypeBool, TypeBool}, RetType: TypeBool, Pure: true, Commutative: true, NullRule: NullSpecial, SIMDEligible: true},
+	OpOr:                  {Name: "Or", Arity: 2, ArgTypes: [3]ValueType{TypeBool, TypeBool}, RetType: TypeBool, Pure: true, Commutative: true, NullRule: NullSpecial, SIMDEligible: true},
+	OpNot:                 {Name: "Not", Arity: 1, ArgTypes: [3]ValueType{TypeBool}, RetType: TypeBool, Pure: true, NullRule: NullStrict, SIMDEligible: true},
+	OpSelect:              {Name: "Select", Arity: 3, ArgTypes: [3]ValueType{TypeBool, TypeInvalid, TypeInvalid}, RetType: TypeInvalid, Pure: true, NullRule: NullSpecial},
+	OpCoalesce:            {Name: "Coalesce", Arity: 2, ArgTypes: [3]ValueType{TypeInvalid, TypeInvalid}, RetType: TypeInvalid, Pure: true, NullRule: NullSpecial},
+	OpIsNull:              {Name: "IsNull", Arity: 1, ArgTypes: [3]ValueType{TypeInvalid}, RetType: TypeBool, Pure: true, NullRule: NullNever},
+	OpIsNotNull:           {Name: "IsNotNull", Arity: 1, ArgTypes: [3]ValueType{TypeInvalid}, RetType: TypeBool, Pure: true, NullRule: NullNever},
+	OpMin2:                {Name: "Min2", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeInt64, Pure: true, Commutative: true, NullRule: NullStrict},
+	OpMax2:                {Name: "Max2", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeInt64, Pure: true, Commutative: true, NullRule: NullStrict},
+	OpDivConst:            {Name: "DivConst", Arity: 1, ArgTypes: [3]ValueType{TypeInt64}, RetType: TypeInt64, Pure: true, NullRule: NullStrict},
+	OpModConst:            {Name: "ModConst", Arity: 1, ArgTypes: [3]ValueType{TypeInt64}, RetType: TypeInt64, Pure: true, NullRule: NullStrict},
+	OpInBitset64:          {Name: "InBitset64", Arity: 1, ArgTypes: [3]ValueType{TypeInt64}, RetType: TypeBool, Pure: true, NullRule: NullStrict, SIMDEligible: true},
+	OpBitsetLookup:        {Name: "BitsetLookup", Arity: 1, ArgTypes: [3]ValueType{TypeInt64}, RetType: TypeBool, Pure: true, NullRule: NullStrict},
+	OpF64ColRef:           {Name: "F64ColRef", Arity: 0, RetType: TypeFloat64, Pure: true, NullRule: NullSpecial, SIMDEligible: true, FPEligible: true},
+	OpF64Const:            {Name: "F64Const", Arity: 0, RetType: TypeFloat64, Pure: true, NullRule: NullNever, SIMDEligible: true, FPEligible: true},
+	OpF64Add:              {Name: "F64Add", Arity: 2, ArgTypes: [3]ValueType{TypeFloat64, TypeFloat64}, RetType: TypeFloat64, Pure: true, Commutative: true, NullRule: NullStrict, SIMDEligible: true, FPEligible: true},
+	OpF64Sub:              {Name: "F64Sub", Arity: 2, ArgTypes: [3]ValueType{TypeFloat64, TypeFloat64}, RetType: TypeFloat64, Pure: true, NullRule: NullStrict, SIMDEligible: true, FPEligible: true},
+	OpF64Mul:              {Name: "F64Mul", Arity: 2, ArgTypes: [3]ValueType{TypeFloat64, TypeFloat64}, RetType: TypeFloat64, Pure: true, Commutative: true, NullRule: NullStrict, SIMDEligible: true, FPEligible: true},
+	OpF64Div:              {Name: "F64Div", Arity: 2, ArgTypes: [3]ValueType{TypeFloat64, TypeFloat64}, RetType: TypeFloat64, Pure: true, NullRule: NullStrict, SIMDEligible: true, FPEligible: true},
+	OpF64Neg:              {Name: "F64Neg", Arity: 1, ArgTypes: [3]ValueType{TypeFloat64}, RetType: TypeFloat64, Pure: true, NullRule: NullStrict, SIMDEligible: true, FPEligible: true},
+	OpF64Abs:              {Name: "F64Abs", Arity: 1, ArgTypes: [3]ValueType{TypeFloat64}, RetType: TypeFloat64, Pure: true, NullRule: NullStrict, SIMDEligible: true, FPEligible: true},
+	OpF64Eq:               {Name: "F64Eq", Arity: 2, ArgTypes: [3]ValueType{TypeFloat64, TypeFloat64}, RetType: TypeBool, Pure: true, Commutative: true, NullRule: NullStrict, SIMDEligible: true, FPEligible: true},
+	OpF64Ne:               {Name: "F64Ne", Arity: 2, ArgTypes: [3]ValueType{TypeFloat64, TypeFloat64}, RetType: TypeBool, Pure: true, Commutative: true, NullRule: NullStrict, SIMDEligible: true, FPEligible: true},
+	OpF64Lt:               {Name: "F64Lt", Arity: 2, ArgTypes: [3]ValueType{TypeFloat64, TypeFloat64}, RetType: TypeBool, Pure: true, NullRule: NullStrict, SIMDEligible: true, FPEligible: true},
+	OpF64Le:               {Name: "F64Le", Arity: 2, ArgTypes: [3]ValueType{TypeFloat64, TypeFloat64}, RetType: TypeBool, Pure: true, NullRule: NullStrict, SIMDEligible: true, FPEligible: true},
+	OpF64Gt:               {Name: "F64Gt", Arity: 2, ArgTypes: [3]ValueType{TypeFloat64, TypeFloat64}, RetType: TypeBool, Pure: true, NullRule: NullStrict, SIMDEligible: true, FPEligible: true},
+	OpF64Ge:               {Name: "F64Ge", Arity: 2, ArgTypes: [3]ValueType{TypeFloat64, TypeFloat64}, RetType: TypeBool, Pure: true, NullRule: NullStrict, SIMDEligible: true, FPEligible: true},
+	OpI64ToF64:            {Name: "I64ToF64", Arity: 1, ArgTypes: [3]ValueType{TypeInt64}, RetType: TypeFloat64, Pure: true, NullRule: NullStrict, FPEligible: true},
+	OpPrefixEq:            {Name: "PrefixEq", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeBool, Pure: true, Commutative: true, NullRule: NullStrict},
+	OpPrefixLt:            {Name: "PrefixLt", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeBool, Pure: true, NullRule: NullStrict},
+	OpHashMix64:           {Name: "HashMix64", Arity: 1, ArgTypes: [3]ValueType{TypeInt64}, RetType: TypeInt64, Pure: true, NullRule: NullStrict},
+	OpNullIf:              {Name: "NullIf", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeInt64, Pure: true, NullRule: NullSpecial},
+	OpIsDistinctFrom:      {Name: "IsDistinctFrom", Arity: 2, ArgTypes: [3]ValueType{TypeInt64, TypeInt64}, RetType: TypeBool, Pure: true, Commutative: true, NullRule: NullNever},
+	OpF64Between:          {Name: "F64Between", Arity: 3, ArgTypes: [3]ValueType{TypeFloat64, TypeFloat64, TypeFloat64}, RetType: TypeBool, Pure: true, NullRule: NullSpecial, FPEligible: true},
+	OpF64Min2:             {Name: "F64Min2", Arity: 2, ArgTypes: [3]ValueType{TypeFloat64, TypeFloat64}, RetType: TypeFloat64, Pure: true, NullRule: NullStrict, FPEligible: true},
+	OpF64Max2:             {Name: "F64Max2", Arity: 2, ArgTypes: [3]ValueType{TypeFloat64, TypeFloat64}, RetType: TypeFloat64, Pure: true, NullRule: NullStrict, FPEligible: true},
+	OpF64Sqrt:             {Name: "F64Sqrt", Arity: 1, ArgTypes: [3]ValueType{TypeFloat64}, RetType: TypeFloat64, Pure: true, NullRule: NullStrict, FPEligible: true},
+	OpF64Select:           {Name: "F64Select", Arity: 3, ArgTypes: [3]ValueType{TypeBool, TypeFloat64, TypeFloat64}, RetType: TypeFloat64, Pure: true, NullRule: NullSpecial, FPEligible: true},
+	OpF64Coalesce:         {Name: "F64Coalesce", Arity: 2, ArgTypes: [3]ValueType{TypeFloat64, TypeFloat64}, RetType: TypeFloat64, Pure: true, NullRule: NullSpecial, FPEligible: true},
+	OpF64IsNull:           {Name: "F64IsNull", Arity: 1, ArgTypes: [3]ValueType{TypeFloat64}, RetType: TypeBool, Pure: true, NullRule: NullNever, FPEligible: true},
+	OpF64IsNotNull:        {Name: "F64IsNotNull", Arity: 1, ArgTypes: [3]ValueType{TypeFloat64}, RetType: TypeBool, Pure: true, NullRule: NullNever, FPEligible: true},
+	OpF64ToI64Trunc:       {Name: "F64ToI64Trunc", Arity: 1, ArgTypes: [3]ValueType{TypeFloat64}, RetType: TypeInt64, Pure: true, NullRule: NullStrict, FPEligible: true},
+	OpBitsetSlot:          {Name: "BitsetSlot", Arity: 1, ArgTypes: [3]ValueType{TypeInt64}, RetType: TypeBool, Pure: true, NullRule: NullStrict},
+	OpParamI64:            {Name: "ParamI64", Arity: 0, RetType: TypeInt64, Pure: true, NullRule: NullNever, SIMDEligible: true},
+	OpParamF64:            {Name: "ParamF64", Arity: 0, RetType: TypeFloat64, Pure: true, NullRule: NullNever, SIMDEligible: true, FPEligible: true},
+	OpColRefBitPacked:     {Name: "ColRefBitPacked", Arity: 0, RetType: TypeInt64, Pure: true, NullRule: NullSpecial, SIMDEligible: true},
+	OpColRefZigZagW:       {Name: "ColRefZigZagW", Arity: 0, RetType: TypeInt64, Pure: true, NullRule: NullSpecial, SIMDEligible: true},
+	OpColRefFOR:           {Name: "ColRefFOR", Arity: 0, RetType: TypeInt64, Pure: true, NullRule: NullSpecial, SIMDEligible: true},
+	OpHashProbeExists:     {Name: "HashProbeExists", Arity: 1, ArgTypes: [3]ValueType{TypeInt64}, RetType: TypeBool, Pure: true, NullRule: NullStrict},
+	OpHashProbeI64:        {Name: "HashProbeI64", Arity: 1, ArgTypes: [3]ValueType{TypeInt64}, RetType: TypeInt64, Pure: true, NullRule: NullStrict},
+	OpHashProbeSlotExists: {Name: "HashProbeSlotExists", Arity: 1, ArgTypes: [3]ValueType{TypeInt64}, RetType: TypeBool, Pure: true, NullRule: NullStrict},
+	OpHashProbeSlotI64:    {Name: "HashProbeSlotI64", Arity: 1, ArgTypes: [3]ValueType{TypeInt64}, RetType: TypeInt64, Pure: true, NullRule: NullStrict},
+	OpBloomProbe:          {Name: "BloomProbe", Arity: 1, ArgTypes: [3]ValueType{TypeInt64}, RetType: TypeBool, Pure: true, NullRule: NullStrict},
+	OpColRefALP:           {Name: "ColRefALP", Arity: 0, RetType: TypeFloat64, Pure: true, NullRule: NullSpecial, SIMDEligible: true, FPEligible: true},
 }
 
 var sinkMeta = [sinkMax]SinkMeta{
@@ -309,6 +322,7 @@ var sinkMeta = [sinkMax]SinkMeta{
 	SinkMultiAgg:                {Name: "MultiAgg", NeedsValue: false, ValueType: TypeInvalid},
 	SinkHashGroupMultiAgg:       {Name: "HashGroupMultiAgg", NeedsValue: false, ValueType: TypeInvalid, NeedsGroup: true},
 	SinkGroupMultiAgg:           {Name: "GroupMultiAgg", NeedsValue: false, ValueType: TypeInvalid, NeedsGroup: true},
+	SinkTopKI64:                 {Name: "TopKI64", NeedsValue: true, ValueType: TypeInt64},
 }
 
 // AggOp selects one reduction inside a fused SinkMultiAgg program.
@@ -391,43 +405,53 @@ type Program struct {
 // EvalInput supplies borrowed columnar buffers and optional output slices.
 // Lengths are verified before every call (both interpreted and native).
 type EvalInput struct {
-	RowCount        int
-	RowBase         int
-	Cols            [MaxCols][]int64
-	F64Cols         [MaxCols][]float64   // optional float64 columns for OpF64ColRef
-	CompressedCols  [MaxCols][]byte      // LSB-first packed byte pages for OpColRefBitPacked/ZigZagW/FOR
-	ProbeKeys       []int64              // read-only power-of-2 open-addressed hash table keys (OpHashProbe*)
-	ProbeVals       []int64              // read-only payload values for OpHashProbeI64
-	ProbeOccupied   []uint64             // occupancy bitset (1 bit/slot) for OpHashProbe*
-	ColNulls        [MaxCols][]uint64    // optional LSB-first 64-bit word null masks (1 = NULL)
-	ColNoNullMask   uint32               // optional storage hint: bit c=1 guarantees ColNulls[c] has zero set bits
-	ParamsI64       [MaxParams]int64     // runtime int64 scalar parameters for OpParamI64
-	ParamsF64       [MaxParams]float64   // runtime float64 scalar parameters for OpParamF64
-	Bitset          []uint64             // read-only semi-join bitmap for OpBitsetLookup
-	BitsetBits      uint64               // logical bit length (0 => len(Bitset)*64)
-	Bitsets         [MaxBitsets][]uint64 // read-only posting bitmaps for OpBitsetSlot
-	BitsetSlotsBits [MaxBitsets]uint64   // logical bit lengths per slot (0 => len(Bitsets[s])*64)
-	OutIndices      []uint32             // required for SinkFilterIndices (len >= RowCount)
-	GroupSums       []int64              // required for SinkGroupCodeSum / SinkGroupMinMaxSumCount / SinkGroupCodeSumF64 (float64 bits)
-	GroupCounts     []uint64             // required for SinkGroupCodeSum / SinkGroupMinMaxSumCount / SinkGroupCodeSumF64
-	GroupMins       []int64              // required for SinkGroupMinMaxSumCount
-	GroupMaxs       []int64              // required for SinkGroupMinMaxSumCount
-	HashKeys        []int64              // power-of-2 flat table for SinkHashGroupSum / SinkHashGroupMinMaxSumCount
-	HashKeys2       []int64              // optional second key column when Program.HasGroupCol2 is true
-	HashSums        []int64              // power-of-2 sums for SinkHashGroupSum / SinkHashGroupMinMaxSumCount
-	HashCounts      []uint64             // power-of-2 counts (0 = empty sentinel, no reserved key!)
-	HashMins        []int64              // power-of-2 mins for SinkHashGroupMinMaxSumCount
-	HashMaxs        []int64              // power-of-2 maxs for SinkHashGroupMinMaxSumCount
-	HashTouched     []uint32             // optional touched-slot indices for O(groups) clearing
-	HashAggVals     [MaxAggs][]int64     // per-agg values (f64 bits for F64 aggs) for SinkHashGroupMultiAgg / SinkGroupMultiAgg
-	HashAggCounts   [MaxAggs][]uint64    // per-agg non-null counts (0 = unset) for SinkHashGroupMultiAgg / SinkGroupMultiAgg
-	OutI64          []int64              // output column for SinkProjectI64 (len >= RowCount)
-	OutF64          []float64            // output column for SinkProjectF64 (len >= RowCount)
-	OutNulls        []uint64             // optional LSB-first null bitmap for SinkProjectI64/F64
-	OutBitmask      []uint64             // packed LSB-first selection bitmask for SinkFilterBitmask
-	TopK            int                  // maximum retained rows for SinkTopKF64
-	OutTopKIdx      []int32              // min-heap row indices for SinkTopKF64 (len >= TopK)
-	OutTopKScore    []float64            // min-heap float64 scores for SinkTopKF64 (len >= TopK)
+	RowCount          int
+	RowBase           int
+	Cols              [MaxCols][]int64
+	F64Cols           [MaxCols][]float64       // optional float64 columns for OpF64ColRef
+	CompressedCols    [MaxCols][]byte          // LSB-first packed byte pages for OpColRefBitPacked/ZigZagW/FOR
+	ProbeKeys         []int64                  // read-only power-of-2 open-addressed hash table keys (OpHashProbe*)
+	ProbeVals         []int64                  // read-only payload values for OpHashProbeI64
+	ProbeOccupied     []uint64                 // occupancy bitset (1 bit/slot) for OpHashProbe*
+	ProbeSlotKeys     [MaxProbeTables][]int64  // multi-table hash-join probe keys (OpHashProbeSlot*)
+	ProbeSlotVals     [MaxProbeTables][]int64  // multi-table hash-join probe values (OpHashProbeSlotI64)
+	ProbeSlotOccupied [MaxProbeTables][]uint64 // multi-table occupancy bitsets (OpHashProbeSlot*)
+	BloomBlocks       [MaxBlooms][]uint32      // cache-line blocked Bloom 8-word blocks (OpBloomProbe)
+	BloomBlockMask    [MaxBlooms]uint32        // power-of-2 minus 1 block mask (OpBloomProbe)
+	ALPScale          [MaxCols]float64         // per-column float64 scale multiplier for OpColRefALP
+	ALPExcBitmap      [MaxCols][]uint64        // optional sparse exception bitmap for OpColRefALP
+	ALPExcVals        [MaxCols][]float64       // optional sparse exception float64 values for OpColRefALP
+	OutTopKI64Score   []int64                  // inline heap int64 scores for SinkTopKI64 (len >= TopK)
+	TopKMinMode       bool                     // false = top-K largest (DESC), true = bottom-K smallest (ASC)
+	ColNulls          [MaxCols][]uint64        // optional LSB-first 64-bit word null masks (1 = NULL)
+	ColNoNullMask     uint32                   // optional storage hint: bit c=1 guarantees ColNulls[c] has zero set bits
+	ParamsI64         [MaxParams]int64         // runtime int64 scalar parameters for OpParamI64
+	ParamsF64         [MaxParams]float64       // runtime float64 scalar parameters for OpParamF64
+	Bitset            []uint64                 // read-only semi-join bitmap for OpBitsetLookup
+	BitsetBits        uint64                   // logical bit length (0 => len(Bitset)*64)
+	Bitsets           [MaxBitsets][]uint64     // read-only posting bitmaps for OpBitsetSlot
+	BitsetSlotsBits   [MaxBitsets]uint64       // logical bit lengths per slot (0 => len(Bitsets[s])*64)
+	OutIndices        []uint32                 // required for SinkFilterIndices (len >= RowCount)
+	GroupSums         []int64                  // required for SinkGroupCodeSum / SinkGroupMinMaxSumCount / SinkGroupCodeSumF64 (float64 bits)
+	GroupCounts       []uint64                 // required for SinkGroupCodeSum / SinkGroupMinMaxSumCount / SinkGroupCodeSumF64
+	GroupMins         []int64                  // required for SinkGroupMinMaxSumCount
+	GroupMaxs         []int64                  // required for SinkGroupMinMaxSumCount
+	HashKeys          []int64                  // power-of-2 flat table for SinkHashGroupSum / SinkHashGroupMinMaxSumCount
+	HashKeys2         []int64                  // optional second key column when Program.HasGroupCol2 is true
+	HashSums          []int64                  // power-of-2 sums for SinkHashGroupSum / SinkHashGroupMinMaxSumCount
+	HashCounts        []uint64                 // power-of-2 counts (0 = empty sentinel, no reserved key!)
+	HashMins          []int64                  // power-of-2 mins for SinkHashGroupMinMaxSumCount
+	HashMaxs          []int64                  // power-of-2 maxs for SinkHashGroupMinMaxSumCount
+	HashTouched       []uint32                 // optional touched-slot indices for O(groups) clearing
+	HashAggVals       [MaxAggs][]int64         // per-agg values (f64 bits for F64 aggs) for SinkHashGroupMultiAgg / SinkGroupMultiAgg
+	HashAggCounts     [MaxAggs][]uint64        // per-agg non-null counts (0 = unset) for SinkHashGroupMultiAgg / SinkGroupMultiAgg
+	OutI64            []int64                  // output column for SinkProjectI64 (len >= RowCount)
+	OutF64            []float64                // output column for SinkProjectF64 (len >= RowCount)
+	OutNulls          []uint64                 // optional LSB-first null bitmap for SinkProjectI64/F64
+	OutBitmask        []uint64                 // packed LSB-first selection bitmask for SinkFilterBitmask
+	TopK              int                      // maximum retained rows for SinkTopKF64
+	OutTopKIdx        []int32                  // min-heap row indices for SinkTopKF64 (len >= TopK)
+	OutTopKScore      []float64                // min-heap float64 scores for SinkTopKF64 (len >= TopK)
 }
 
 // EvalResult receives scalar aggregate outputs or written index count.
@@ -443,60 +467,72 @@ type EvalResult struct {
 	HashOverflow   bool
 	HashGroups     uint64 // incremental distinct-group count for hash sinks
 	HashTouchedLen uint64 // touched slot indices recorded (valid iff <= cap/len of HashTouched and !HashOverflow)
+	TopKCutoffI64  int64  // live K-th cutoff score for SinkTopKI64
+	TopKCutoffF64  float64
+	HasTopKCutoff  bool
 	AggResults     [MaxAggs]AggResult
 }
 
 // batchArgs matches the fixed ABI layout shared by emit_arm64.go, emit_amd64.go,
 // and exec_unix.go. Every field is 8-byte aligned and contains zero Go pointers.
 type batchArgs struct {
-	RowCount         uint64              // offset 0
-	RowBase          uint64              // offset 8
-	Cols             [MaxCols]uintptr    // offset 16 (256 B)
-	ColNulls         [MaxCols]uintptr    // offset 272 (256 B)
-	OutCount         uint64              // offset 528
-	OutSum           int64               // offset 536
-	OutMin           int64               // offset 544
-	OutMax           int64               // offset 552
-	OutIndices       uintptr             // offset 560
-	GroupSums        uintptr             // offset 568
-	GroupCounts      uintptr             // offset 576
-	MaxGroups        uint64              // offset 584
-	Spill            uintptr             // offset 592
-	NullFlagPtr      uintptr             // offset 600 (unused when bitmask)
-	ColHasNull       uint64              // offset 608 (bit c = 1 iff ColNulls[c] != 0)
-	HasMin           uint64              // offset 616 (1 iff OutMin/OutMax initialized)
-	GroupMins        uintptr             // offset 624
-	GroupMaxs        uintptr             // offset 632
-	BitsetPtr        uintptr             // offset 640 (read-only semi-join bitmap)
-	BitsetBits       uint64              // offset 648 (bounds limit in bits)
-	F64Cols          [MaxCols]uintptr    // offset 656 (256 B)
-	HashKeysPtr      uintptr             // offset 912 (SinkHashGroupSum)
-	HashSumsPtr      uintptr             // offset 920 (SinkHashGroupSum)
-	HashCountsPtr    uintptr             // offset 928 (SinkHashGroupSum)
-	HashCap          uint64              // offset 936 (power of 2)
-	HashOverflow     uint64              // offset 944 (1 if table full)
-	OutI64Ptr        uintptr             // offset 952 (SinkProjectI64)
-	OutF64Ptr        uintptr             // offset 960 (SinkProjectF64)
-	OutNullsPtr      uintptr             // offset 968 (optional SinkProjectI64/F64 null bitmap)
-	OutBitmaskPtr    uintptr             // offset 976 (SinkFilterBitmask)
-	BitsetSlotsPtr   [MaxBitsets]uintptr // offset 984 (64 B, OpBitsetSlot)
-	BitsetSlotsBits  [MaxBitsets]uint64  // offset 1048 (64 B, OpBitsetSlot)
-	Params           [MaxParams]uint64   // offset 1112 (128 B, OpParamI64/OpParamF64)
-	HashGroups       uint64              // offset 1240 (incremental distinct group count)
-	HashTouchedPtr   uintptr             // offset 1248 (optional []uint32 touched-slot log)
-	HashTouchedLen   uint64              // offset 1256
-	HashTouchedCap   uint64              // offset 1264
-	HashMinsPtr      uintptr             // offset 1272 (SinkHashGroupMinMaxSumCount)
-	HashMaxsPtr      uintptr             // offset 1280 (SinkHashGroupMinMaxSumCount)
-	MultiAggOutPtr   uintptr             // offset 1288 ([MaxAggs]multiAggSlot)
-	HashKeys2Ptr     uintptr             // offset 1296 (optional 2nd key column when HasGroupCol2)
-	HashAggValsPtr   [MaxAggs]uintptr    // offset 1304 (128 B, per-agg values for grouped multi-agg)
-	HashAggCountsPtr [MaxAggs]uintptr    // offset 1432 (128 B, per-agg counts for grouped multi-agg)
-	CompressedCols   [MaxCols]uintptr    // offset 1560 (256 B, OpColRefBitPacked/ZigZagW/FOR)
-	ProbeKeysPtr     uintptr             // offset 1816 (OpHashProbe*)
-	ProbeValsPtr     uintptr             // offset 1824 (OpHashProbeI64)
-	ProbeOccupiedPtr uintptr             // offset 1832 (OpHashProbe*)
-	ProbeCap         uint64              // offset 1840 (power of 2, scalar — NOT a pointer!)
+	RowCount         uint64                  // offset 0
+	RowBase          uint64                  // offset 8
+	Cols             [MaxCols]uintptr        // offset 16 (256 B)
+	ColNulls         [MaxCols]uintptr        // offset 272 (256 B)
+	OutCount         uint64                  // offset 528
+	OutSum           int64                   // offset 536
+	OutMin           int64                   // offset 544
+	OutMax           int64                   // offset 552
+	OutIndices       uintptr                 // offset 560
+	GroupSums        uintptr                 // offset 568
+	GroupCounts      uintptr                 // offset 576
+	MaxGroups        uint64                  // offset 584
+	Spill            uintptr                 // offset 592
+	NullFlagPtr      uintptr                 // offset 600 (unused when bitmask)
+	ColHasNull       uint64                  // offset 608 (bit c = 1 iff ColNulls[c] != 0)
+	HasMin           uint64                  // offset 616 (1 iff OutMin/OutMax initialized)
+	GroupMins        uintptr                 // offset 624
+	GroupMaxs        uintptr                 // offset 632
+	BitsetPtr        uintptr                 // offset 640 (read-only semi-join bitmap)
+	BitsetBits       uint64                  // offset 648 (bounds limit in bits)
+	F64Cols          [MaxCols]uintptr        // offset 656 (256 B)
+	HashKeysPtr      uintptr                 // offset 912 (SinkHashGroupSum)
+	HashSumsPtr      uintptr                 // offset 920 (SinkHashGroupSum)
+	HashCountsPtr    uintptr                 // offset 928 (SinkHashGroupSum)
+	HashCap          uint64                  // offset 936 (power of 2)
+	HashOverflow     uint64                  // offset 944 (1 if table full)
+	OutI64Ptr        uintptr                 // offset 952 (SinkProjectI64)
+	OutF64Ptr        uintptr                 // offset 960 (SinkProjectF64)
+	OutNullsPtr      uintptr                 // offset 968 (optional SinkProjectI64/F64 null bitmap)
+	OutBitmaskPtr    uintptr                 // offset 976 (SinkFilterBitmask)
+	BitsetSlotsPtr   [MaxBitsets]uintptr     // offset 984 (64 B, OpBitsetSlot)
+	BitsetSlotsBits  [MaxBitsets]uint64      // offset 1048 (64 B, OpBitsetSlot)
+	Params           [MaxParams]uint64       // offset 1112 (128 B, OpParamI64/OpParamF64)
+	HashGroups       uint64                  // offset 1240 (incremental distinct group count)
+	HashTouchedPtr   uintptr                 // offset 1248 (optional []uint32 touched-slot log)
+	HashTouchedLen   uint64                  // offset 1256
+	HashTouchedCap   uint64                  // offset 1264
+	HashMinsPtr      uintptr                 // offset 1272 (SinkHashGroupMinMaxSumCount)
+	HashMaxsPtr      uintptr                 // offset 1280 (SinkHashGroupMinMaxSumCount)
+	MultiAggOutPtr   uintptr                 // offset 1288 ([MaxAggs]multiAggSlot)
+	HashKeys2Ptr     uintptr                 // offset 1296 (optional 2nd key column when HasGroupCol2)
+	HashAggValsPtr   [MaxAggs]uintptr        // offset 1304 (128 B, per-agg values for grouped multi-agg)
+	HashAggCountsPtr [MaxAggs]uintptr        // offset 1432 (128 B, per-agg counts for grouped multi-agg)
+	CompressedCols   [MaxCols]uintptr        // offset 1560 (256 B, OpColRefBitPacked/ZigZagW/FOR)
+	ProbeKeysPtr     uintptr                 // offset 1816 (OpHashProbe*)
+	ProbeValsPtr     uintptr                 // offset 1824 (OpHashProbeI64)
+	ProbeOccupiedPtr uintptr                 // offset 1832 (OpHashProbe*)
+	ProbeCap         uint64                  // offset 1840 (power of 2, scalar — NOT a pointer!)
+	ProbeSlotKeysPtr [MaxProbeTables]uintptr // offset 1848 (32 B, OpHashProbeSlot*)
+	ProbeSlotValsPtr [MaxProbeTables]uintptr // offset 1880 (32 B, OpHashProbeSlotI64)
+	ProbeSlotOccPtr  [MaxProbeTables]uintptr // offset 1912 (32 B, OpHashProbeSlot*)
+	ProbeSlotCap     [MaxProbeTables]uint64  // offset 1944 (32 B, power of 2, scalar — NOT pointers!)
+	BloomBlocksPtr   [MaxBlooms]uintptr      // offset 1976 (32 B, OpBloomProbe)
+	BloomBlockMask   [MaxBlooms]uint64       // offset 2008 (32 B, scalar — NOT pointers!)
+	ALPScale         [MaxCols]uint64         // offset 2040 (256 B, float64 bits, scalar — NOT pointers!)
+	ALPExcBitmapPtr  [MaxCols]uintptr        // offset 2296 (256 B, OpColRefALP)
+	ALPExcValsPtr    [MaxCols]uintptr        // offset 2552 (256 B, OpColRefALP)
 }
 
 const (
@@ -547,7 +583,16 @@ const (
 	offProbeValsPtr     = 1824
 	offProbeOccupiedPtr = 1832
 	offProbeCap         = 1840
-	batchArgsSize       = 1848
+	offProbeSlotKeysPtr = 1848
+	offProbeSlotValsPtr = 1880
+	offProbeSlotOccPtr  = 1912
+	offProbeSlotCap     = 1944
+	offBloomBlocksPtr   = 1976
+	offBloomBlockMask   = 2008
+	offALPScale         = 2040
+	offALPExcBitmapPtr  = 2296
+	offALPExcValsPtr    = 2552
+	batchArgsSize       = 2808
 )
 
 // Fingerprint returns a canonical 64-bit xxHash64 digest of the IR program.
@@ -641,6 +686,10 @@ func (p *Program) CheckBounds(in *EvalInput) error {
 	var compMask uint32
 	var compWidth [MaxCols]uint8
 	var slotMask uint8
+	var probeSlotMask uint8
+	var probeSlotValMask uint8
+	var bloomSlotMask uint8
+	var alpMask uint32
 	usesBitset := false
 	usesProbe := false
 	usesProbeVals := false
@@ -648,7 +697,7 @@ func (p *Program) CheckBounds(in *EvalInput) error {
 		switch p.Nodes[i].Op {
 		case OpF64ColRef:
 			f64Mask |= uint32(1) << uint(p.Nodes[i].Col)
-		case OpColRefBitPacked, OpColRefZigZagW, OpColRefFOR:
+		case OpColRefBitPacked, OpColRefZigZagW, OpColRefFOR, OpColRefALP:
 			c := p.Nodes[i].Col
 			w := p.Nodes[i].Mask
 			if !isValidPackedWidth(w) || int(c) >= p.NumCols {
@@ -656,6 +705,9 @@ func (p *Program) CheckBounds(in *EvalInput) error {
 			}
 			compMask |= uint32(1) << uint(c)
 			compWidth[c] = uint8(w)
+			if p.Nodes[i].Op == OpColRefALP {
+				alpMask |= uint32(1) << uint(c)
+			}
 		case OpBitsetLookup:
 			usesBitset = true
 		case OpBitsetSlot:
@@ -669,6 +721,25 @@ func (p *Program) CheckBounds(in *EvalInput) error {
 		case OpHashProbeI64:
 			usesProbe = true
 			usesProbeVals = true
+		case OpHashProbeSlotExists:
+			s := p.Nodes[i].Imm
+			if s < 0 || s >= MaxProbeTables {
+				return ErrInvalidIR
+			}
+			probeSlotMask |= 1 << uint8(s)
+		case OpHashProbeSlotI64:
+			s := p.Nodes[i].Imm
+			if s < 0 || s >= MaxProbeTables {
+				return ErrInvalidIR
+			}
+			probeSlotMask |= 1 << uint8(s)
+			probeSlotValMask |= 1 << uint8(s)
+		case OpBloomProbe:
+			s := p.Nodes[i].Imm
+			if s < 0 || s >= MaxBlooms {
+				return ErrInvalidIR
+			}
+			bloomSlotMask |= 1 << uint8(s)
 		}
 	}
 	var allCols uint32
@@ -677,7 +748,7 @@ func (p *Program) CheckBounds(in *EvalInput) error {
 	} else {
 		allCols = (uint32(1) << uint(p.NumCols)) - 1
 	}
-	return p.checkBoundsWithMetaExt(in, allCols, f64Mask, compMask, compWidth, usesBitset, slotMask, usesProbe, usesProbeVals)
+	return p.checkBoundsWithMetaV2(in, allCols, f64Mask, compMask, alpMask, compWidth, usesBitset, slotMask, usesProbe, usesProbeVals, probeSlotMask, probeSlotValMask, bloomSlotMask)
 }
 
 func isValidPackedWidth(w uint64) bool {
@@ -686,10 +757,14 @@ func isValidPackedWidth(w uint64) bool {
 
 func (p *Program) checkBoundsWithMeta(in *EvalInput, usedColMask, f64Mask uint32, usesBitset bool, slotMask uint8) error {
 	var zeroW [MaxCols]uint8
-	return p.checkBoundsWithMetaExt(in, usedColMask, f64Mask, 0, zeroW, usesBitset, slotMask, false, false)
+	return p.checkBoundsWithMetaV2(in, usedColMask, f64Mask, 0, 0, zeroW, usesBitset, slotMask, false, false, 0, 0, 0)
 }
 
 func (p *Program) checkBoundsWithMetaExt(in *EvalInput, usedColMask, f64Mask, compMask uint32, compWidth [MaxCols]uint8, usesBitset bool, slotMask uint8, usesProbe, usesProbeVals bool) error {
+	return p.checkBoundsWithMetaV2(in, usedColMask, f64Mask, compMask, 0, compWidth, usesBitset, slotMask, usesProbe, usesProbeVals, 0, 0, 0)
+}
+
+func (p *Program) checkBoundsWithMetaV2(in *EvalInput, usedColMask, f64Mask, compMask, alpMask uint32, compWidth [MaxCols]uint8, usesBitset bool, slotMask uint8, usesProbe, usesProbeVals bool, probeSlotMask, probeSlotValMask, bloomSlotMask uint8) error {
 	needWords := (in.RowCount + 63) >> 6
 	for c := range p.NumCols {
 		bit := uint32(1) << uint(c)
@@ -704,6 +779,11 @@ func (p *Program) checkBoundsWithMetaExt(in *EvalInput, usedColMask, f64Mask, co
 			needBytes := (in.RowCount*int(compWidth[c]) + 7) >> 3
 			if len(in.CompressedCols[c]) < needBytes {
 				return ErrBounds
+			}
+			if (alpMask & bit) != 0 {
+				if len(in.ALPExcBitmap[c]) > 0 && (len(in.ALPExcBitmap[c]) < needWords || len(in.ALPExcVals[c]) < in.RowCount) {
+					return ErrBounds
+				}
 			}
 		} else if len(in.Cols[c]) < in.RowCount {
 			return ErrBounds
@@ -723,6 +803,46 @@ func (p *Program) checkBoundsWithMetaExt(in *EvalInput, usedColMask, f64Mask, co
 		}
 		if usesProbeVals && len(in.ProbeVals) < pc {
 			return ErrBounds
+		}
+	}
+	if probeSlotMask != 0 {
+		for s := range MaxProbeTables {
+			bit := uint8(1) << uint8(s)
+			if (probeSlotMask & bit) == 0 {
+				continue
+			}
+			pc := len(in.ProbeSlotKeys[s])
+			if pc == 0 {
+				continue
+			}
+			if (pc & (pc - 1)) != 0 {
+				return ErrBounds
+			}
+			needOcc := (pc + 63) >> 6
+			if len(in.ProbeSlotOccupied[s]) < needOcc {
+				return ErrBounds
+			}
+			if (probeSlotValMask&bit) != 0 && len(in.ProbeSlotVals[s]) < pc {
+				return ErrBounds
+			}
+		}
+	}
+	if bloomSlotMask != 0 {
+		for s := range MaxBlooms {
+			if (bloomSlotMask & (1 << uint8(s))) == 0 {
+				continue
+			}
+			nb := len(in.BloomBlocks[s])
+			if nb == 0 {
+				continue
+			}
+			if nb&7 != 0 {
+				return ErrBounds
+			}
+			numBlocks := uint32(nb >> 3)
+			if (numBlocks&(numBlocks-1)) != 0 || in.BloomBlockMask[s] >= numBlocks {
+				return ErrBounds
+			}
 		}
 	}
 	if usesBitset && in.BitsetBits > uint64(len(in.Bitset))*64 {
@@ -790,6 +910,10 @@ func (p *Program) checkBoundsWithMetaExt(in *EvalInput, usedColMask, f64Mask, co
 		}
 	case SinkTopKF64:
 		if in.TopK < 0 || (in.TopK > 0 && (len(in.OutTopKIdx) < in.TopK || len(in.OutTopKScore) < in.TopK)) {
+			return ErrBounds
+		}
+	case SinkTopKI64:
+		if in.TopK < 0 || (in.TopK > 0 && (len(in.OutTopKIdx) < in.TopK || len(in.OutTopKI64Score) < in.TopK)) {
 			return ErrBounds
 		}
 	case SinkMultiAgg:
@@ -919,6 +1043,55 @@ func HashProbeExists(key int32) Node {
 // Returns SQL NULL when key is NULL or not found.
 func HashProbeI64(key int32) Node {
 	return Node{Op: OpHashProbeI64, A: key, B: -1, C: -1}
+}
+
+// HashProbeSlotExists returns a multi-table semi-join hash probe on slot (0..MaxProbeTables-1).
+func HashProbeSlotExists(slot uint8, key int32) Node {
+	return Node{Op: OpHashProbeSlotExists, Imm: int64(slot), A: key, B: -1, C: -1}
+}
+
+// HashProbeSlotI64 returns a multi-table hash-join payload lookup on slot (0..MaxProbeTables-1).
+func HashProbeSlotI64(slot uint8, key int32) Node {
+	return Node{Op: OpHashProbeSlotI64, Imm: int64(slot), A: key, B: -1, C: -1}
+}
+
+// BloomProbe returns a single-cache-line blocked Bloom filter membership test on slot (0..MaxBlooms-1).
+func BloomProbe(slot uint8, key int32) Node {
+	return Node{Op: OpBloomProbe, Imm: int64(slot), A: key, B: -1, C: -1}
+}
+
+// ColRefALP returns a zero-decompression ALP float64 column load node reading
+// width-bit (2,4,8,16,32) unsigned integers from CompressedCols[col], adding base,
+// multiplying by EvalInput.ALPScale[col], and overriding exception rows via ALPExcBitmap/ALPExcVals.
+func ColRefALP(col uint8, width uint64, base int64) Node {
+	return Node{Op: OpColRefALP, Col: col, Mask: width, Imm: base, A: -1, B: -1, C: -1}
+}
+
+// BuildBlockedBloom builds a cache-line-aligned blocked Bloom filter (8 uint32 words
+// per block, 4 probes per key, power-of-2 block count) matching OpBloomProbe exactly.
+func BuildBlockedBloom(keys []int64) (blocks []uint32, blockMask uint32) {
+	if len(keys) == 0 {
+		return nil, 0
+	}
+	wantBits := len(keys) * 16
+	wantBlocks := max((wantBits+255)/256, 1)
+	numBlocks := 1
+	for numBlocks < wantBlocks {
+		numBlocks <<= 1
+	}
+	blocks = make([]uint32, numBlocks*8)
+	blockMask = uint32(numBlocks - 1)
+	for _, k := range keys {
+		h := HashMix64(uint64(k))
+		base := uint64(uint32(h)&blockMask) << 3
+		h2 := uint32(h >> 32)
+		for p := range uint(4) {
+			w := uint64((h2 >> (p * 3)) & 7)
+			b := (h2 >> (12 + p*5)) & 31
+			blocks[base+w] |= uint32(1) << b
+		}
+	}
+	return blocks, blockMask
 }
 
 // BuildHashProbeTable constructs a power-of-2 open-addressed read-only hash table

@@ -43,6 +43,12 @@ const (
 	emuProbeKeysBase   uint64 = 0xD000_0000
 	emuProbeValsBase   uint64 = 0xD100_0000
 	emuProbeOccBase    uint64 = 0xD200_0000
+	emuProbeSKeysBase  uint64 = 0xE000_0000
+	emuProbeSValsBase  uint64 = 0xE400_0000
+	emuProbeSOccBase   uint64 = 0xE800_0000
+	emuBloomBase       uint64 = 0xEC00_0000
+	emuALPExcBMBase    uint64 = 0xF000_0000
+	emuALPExcValBase   uint64 = 0x1_0000_0000
 	emuStride          uint64 = 0x0010_0000 // 1 MiB per column slot
 )
 
@@ -149,6 +155,41 @@ func (m *emuMem) readU64(addr uint64) (uint64, error) {
 		return uint64(m.in.ProbeVals[(addr-emuProbeValsBase)/8]), nil
 	case addr >= emuProbeOccBase && addr < emuProbeOccBase+uint64(len(m.in.ProbeOccupied))*8:
 		return m.in.ProbeOccupied[(addr-emuProbeOccBase)/8], nil
+	case addr >= emuProbeSKeysBase && addr < emuProbeSKeysBase+MaxProbeTables*emuStride:
+		s := (addr - emuProbeSKeysBase) / emuStride
+		off := (addr - emuProbeSKeysBase) % emuStride
+		if off%8 != 0 || int(off/8) >= len(m.in.ProbeSlotKeys[s]) {
+			return 0, fmt.Errorf("OOB probe slot key read s=%d off=%d", s, off)
+		}
+		return uint64(m.in.ProbeSlotKeys[s][off/8]), nil
+	case addr >= emuProbeSValsBase && addr < emuProbeSValsBase+MaxProbeTables*emuStride:
+		s := (addr - emuProbeSValsBase) / emuStride
+		off := (addr - emuProbeSValsBase) % emuStride
+		if off%8 != 0 || int(off/8) >= len(m.in.ProbeSlotVals[s]) {
+			return 0, fmt.Errorf("OOB probe slot val read s=%d off=%d", s, off)
+		}
+		return uint64(m.in.ProbeSlotVals[s][off/8]), nil
+	case addr >= emuProbeSOccBase && addr < emuProbeSOccBase+MaxProbeTables*emuStride:
+		s := (addr - emuProbeSOccBase) / emuStride
+		off := (addr - emuProbeSOccBase) % emuStride
+		if off%8 != 0 || int(off/8) >= len(m.in.ProbeSlotOccupied[s]) {
+			return 0, fmt.Errorf("OOB probe slot occ read s=%d off=%d", s, off)
+		}
+		return m.in.ProbeSlotOccupied[s][off/8], nil
+	case addr >= emuALPExcBMBase && addr < emuALPExcBMBase+MaxCols*emuStride:
+		c := (addr - emuALPExcBMBase) / emuStride
+		off := (addr - emuALPExcBMBase) % emuStride
+		if int(c) >= m.p.NumCols || off%8 != 0 || int(off/8) >= len(m.in.ALPExcBitmap[c]) {
+			return 0, fmt.Errorf("OOB alp exc bitmap read c=%d off=%d", c, off)
+		}
+		return m.in.ALPExcBitmap[c][off/8], nil
+	case addr >= emuALPExcValBase && addr < emuALPExcValBase+MaxCols*emuStride:
+		c := (addr - emuALPExcValBase) / emuStride
+		off := (addr - emuALPExcValBase) % emuStride
+		if int(c) >= m.p.NumCols || off%8 != 0 || int(off/8) >= len(m.in.ALPExcVals[c]) {
+			return 0, fmt.Errorf("OOB alp exc val read c=%d off=%d", c, off)
+		}
+		return math.Float64bits(m.in.ALPExcVals[c][off/8]), nil
 	}
 	return 0, fmt.Errorf("OOB read64 addr=%#x", addr)
 }
@@ -178,6 +219,14 @@ func (m *emuMem) readU16(addr uint64) (uint16, error) {
 }
 
 func (m *emuMem) readU32(addr uint64) (uint32, error) {
+	if addr >= emuBloomBase && addr < emuBloomBase+MaxBlooms*emuStride {
+		s := (addr - emuBloomBase) / emuStride
+		off := (addr - emuBloomBase) % emuStride
+		if off%4 != 0 || int(off/4) >= len(m.in.BloomBlocks[s]) {
+			return 0, fmt.Errorf("OOB bloom read32 s=%d off=%d", s, off)
+		}
+		return m.in.BloomBlocks[s][off/4], nil
+	}
 	if addr >= emuCompColsBase && addr < emuCompColsBase+MaxCols*emuStride {
 		c := (addr - emuCompColsBase) / emuStride
 		off := (addr - emuCompColsBase) % emuStride
@@ -304,6 +353,29 @@ func newEmuMem(p *Program, in *EvalInput, res *EvalResult) *emuMem {
 		put(offProbeCap, uint64(len(in.ProbeKeys)))
 		if len(in.ProbeVals) > 0 {
 			put(offProbeValsPtr, emuProbeValsBase)
+		}
+	}
+	for s := range MaxProbeTables {
+		if len(in.ProbeSlotKeys[s]) > 0 {
+			put(offProbeSlotKeysPtr+s*8, emuProbeSKeysBase+uint64(s)*emuStride)
+			put(offProbeSlotOccPtr+s*8, emuProbeSOccBase+uint64(s)*emuStride)
+			put(offProbeSlotCap+s*8, uint64(len(in.ProbeSlotKeys[s])))
+			if len(in.ProbeSlotVals[s]) > 0 {
+				put(offProbeSlotValsPtr+s*8, emuProbeSValsBase+uint64(s)*emuStride)
+			}
+		}
+	}
+	for s := range MaxBlooms {
+		if len(in.BloomBlocks[s]) > 0 {
+			put(offBloomBlocksPtr+s*8, emuBloomBase+uint64(s)*emuStride)
+			put(offBloomBlockMask+s*8, uint64(in.BloomBlockMask[s]))
+		}
+	}
+	for c := range p.NumCols {
+		put(offALPScale+c*8, math.Float64bits(in.ALPScale[c]))
+		if len(in.ALPExcBitmap[c]) > 0 {
+			put(offALPExcBitmapPtr+c*8, emuALPExcBMBase+uint64(c)*emuStride)
+			put(offALPExcValsPtr+c*8, emuALPExcValBase+uint64(c)*emuStride)
 		}
 	}
 	if len(in.Bitset) > 0 {
