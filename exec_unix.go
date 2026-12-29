@@ -6,6 +6,7 @@ import (
 	"math"
 	"math/bits"
 	"runtime"
+	"sync"
 	"sync/atomic"
 	"unsafe"
 
@@ -13,31 +14,229 @@ import (
 )
 
 // Strict W^X lifecycle:
-//   1. unix.Mmap(..., PROT_READ|PROT_WRITE, MAP_ANON|MAP_PRIVATE)
+//   1. Acquire a page-aligned slab (either fresh unix.Mmap(..., PROT_READ|PROT_WRITE,
+//      MAP_ANON|MAP_PRIVATE) or a recycled dead slab from wxPool transitioned
+//      PROT_READ|PROT_EXEC -> PROT_READ|PROT_WRITE and cleared over prior bytes).
 //   2. Copy verified machine-code bytes into writable mapping
 //   3. Run VerifyARM64Code / VerifyAMD64Code BEFORE changing protections
 //   4. unix.Mprotect(buf, PROT_READ|PROT_EXEC) (never RWX simultaneously!)
 //   5. Flush instruction cache on arm64
 //   6. Invoke via 3-instruction NOSPLIT|NOFRAME leaf trampoline with KeepAlive
+//   7. On final dropRef() (refs == 0), return RX slab to bounded wxPool (still RX)
+//      or munmap immediately if oversized or pool is at capacity.
+
+const (
+	wxSlabPoolMinShift = 12 // 4 KiB
+	wxSlabPoolMaxShift = 16 // 64 KiB
+	wxSlabPoolBuckets  = wxSlabPoolMaxShift - wxSlabPoolMinShift + 1
+	wxSlabPoolMaxBytes = 2 << 20 // 2 MiB total retained RX slabs
+)
+
+type wxPooledSlab struct {
+	mem  []byte // strictly PROT_READ|PROT_EXEC while idle in pool
+	used int    // high-water bytes populated before sealing
+}
+
+type wxSlabPoolStats struct {
+	Hits          uint64
+	Misses        uint64
+	Puts          uint64
+	Evicts        uint64
+	Mmaps         uint64
+	Munmaps       uint64
+	Mprotects     uint64
+	RetainedBytes int64
+	RetainedSlabs int64
+}
+
+type wxSlabPool struct {
+	mu            sync.Mutex
+	buckets       [wxSlabPoolBuckets][]wxPooledSlab
+	retainedBytes int
+	retainedSlabs int
+
+	hits      atomic.Uint64
+	misses    atomic.Uint64
+	puts      atomic.Uint64
+	evicts    atomic.Uint64
+	mmaps     atomic.Uint64
+	munmaps   atomic.Uint64
+	mprotects atomic.Uint64
+}
+
+var wxPool wxSlabPool
+
+// wxSlabBucket returns the bucket index for an exact power-of-two slab size
+// within [4 KiB, 64 KiB], or -1 if the size should not be pooled.
+func wxSlabBucket(size int) int {
+	if size < (1<<wxSlabPoolMinShift) || size > (1<<wxSlabPoolMaxShift) {
+		return -1
+	}
+	if size&(size-1) != 0 {
+		return -1
+	}
+	return bits.TrailingZeros(uint(size)) - wxSlabPoolMinShift
+}
+
+func (p *wxSlabPool) get(size int) (wxPooledSlab, bool) {
+	b := wxSlabBucket(size)
+	if b < 0 {
+		return wxPooledSlab{}, false
+	}
+	p.mu.Lock()
+	list := p.buckets[b]
+	if len(list) == 0 {
+		p.mu.Unlock()
+		return wxPooledSlab{}, false
+	}
+	last := len(list) - 1
+	s := list[last]
+	list[last] = wxPooledSlab{}
+	p.buckets[b] = list[:last]
+	p.retainedBytes -= len(s.mem)
+	p.retainedSlabs--
+	p.mu.Unlock()
+	return s, true
+}
+
+func (p *wxSlabPool) put(mem []byte, used int) bool {
+	b := wxSlabBucket(len(mem))
+	if b < 0 || cap(mem) != len(mem) {
+		p.evicts.Add(1)
+		return false
+	}
+	p.mu.Lock()
+	if p.retainedBytes+len(mem) > wxSlabPoolMaxBytes {
+		p.mu.Unlock()
+		p.evicts.Add(1)
+		return false
+	}
+	p.buckets[b] = append(p.buckets[b], wxPooledSlab{mem: mem, used: used})
+	p.retainedBytes += len(mem)
+	p.retainedSlabs++
+	p.mu.Unlock()
+	p.puts.Add(1)
+	return true
+}
+
+func (p *wxSlabPool) drain() int {
+	var toUnmap [][]byte
+	p.mu.Lock()
+	for i := range p.buckets {
+		for _, s := range p.buckets[i] {
+			toUnmap = append(toUnmap, s.mem)
+		}
+		p.buckets[i] = nil
+	}
+	p.retainedBytes = 0
+	p.retainedSlabs = 0
+	p.mu.Unlock()
+
+	unmapped := 0
+	for _, mem := range toUnmap {
+		if err := unix.Munmap(mem); err == nil {
+			p.munmaps.Add(1)
+			unmapped++
+		}
+	}
+	return unmapped
+}
+
+func (p *wxSlabPool) stats() wxSlabPoolStats {
+	p.mu.Lock()
+	rb := int64(p.retainedBytes)
+	rs := int64(p.retainedSlabs)
+	p.mu.Unlock()
+	return wxSlabPoolStats{
+		Hits:          p.hits.Load(),
+		Misses:        p.misses.Load(),
+		Puts:          p.puts.Load(),
+		Evicts:        p.evicts.Load(),
+		Mmaps:         p.mmaps.Load(),
+		Munmaps:       p.munmaps.Load(),
+		Mprotects:     p.mprotects.Load(),
+		RetainedBytes: rb,
+		RetainedSlabs: rs,
+	}
+}
+
+func execSlabPoolStats() wxSlabPoolStats { return wxPool.stats() }
+func drainExecSlabPool() int             { return wxPool.drain() }
+
+// acquireWritableWXSlab returns a page-aligned PROT_READ|PROT_WRITE slice of
+// length allocLen. Recycled slabs are transitioned RX -> RW and cleared over
+// their prior populated region before returning. Pages are never RWX.
+func acquireWritableWXSlab(allocLen int) ([]byte, error) {
+	if pooled, ok := wxPool.get(allocLen); ok {
+		mem := pooled.mem
+		if err := unix.Mprotect(mem, unix.PROT_READ|unix.PROT_WRITE); err == nil {
+			wxPool.mprotects.Add(1)
+			wxPool.hits.Add(1)
+			if pooled.used > 0 {
+				clear(mem[:min(pooled.used, len(mem))])
+			}
+			recordExecAlloc(uint64(cap(mem)))
+			return mem, nil
+		}
+		if uerr := unix.Munmap(mem); uerr == nil {
+			wxPool.munmaps.Add(1)
+		}
+	}
+	wxPool.misses.Add(1)
+	mem, err := unix.Mmap(-1, 0, allocLen, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_ANON|unix.MAP_PRIVATE)
+	if err != nil {
+		return nil, err
+	}
+	wxPool.mmaps.Add(1)
+	recordExecAlloc(uint64(cap(mem)))
+	return mem, nil
+}
+
+// sealWXSlab transitions a writable slab to PROT_READ|PROT_EXEC and flushes
+// the instruction cache on architectures that require it.
+func sealWXSlab(mem []byte, total int) error {
+	if err := unix.Mprotect(mem, unix.PROT_READ|unix.PROT_EXEC); err != nil {
+		if uerr := unix.Munmap(mem); uerr == nil {
+			wxPool.munmaps.Add(1)
+			recordExecFree(uint64(cap(mem)))
+		}
+		return err
+	}
+	wxPool.mprotects.Add(1)
+	base := uintptr(unsafe.Pointer(&mem[0]))
+	flushICacheHost(base, uintptr(total))
+	return nil
+}
 
 //go:noescape
 func callJITCode(codePtr uintptr, args unsafe.Pointer)
 
 type execSlab struct {
 	mem  []byte
+	used int
 	refs atomic.Int64
 }
 
 func (s *execSlab) dropRef() {
-	if s != nil && s.refs.Add(-1) == 0 && s.mem != nil {
-		mem := s.mem
-		if err := unix.Munmap(mem); err != nil {
-			s.refs.Add(1)
-			return
-		}
+	if s == nil || s.refs.Add(-1) != 0 || s.mem == nil {
+		return
+	}
+	mem := s.mem
+	used := s.used
+	if wxPool.put(mem, used) {
 		recordExecFree(uint64(cap(mem)))
 		s.mem = nil
+		s.used = 0
+		return
 	}
+	if err := unix.Munmap(mem); err != nil {
+		s.refs.Add(1)
+		return
+	}
+	wxPool.munmaps.Add(1)
+	recordExecFree(uint64(cap(mem)))
+	s.mem = nil
+	s.used = 0
 }
 
 type execMapping struct {
@@ -49,11 +248,11 @@ func (m *execMapping) size() int { return m.byteSize }
 func nativePageSize() int        { return unix.Getpagesize() }
 
 func (e *execEntry) mapCode(code, noNullCode []byte, pageSize int) error {
-	mem, ptr, noNullPtr, err := mapWXExecutablePair(code, noNullCode, pageSize)
+	mem, ptr, noNullPtr, used, err := mapWXExecutablePair(code, noNullCode, pageSize)
 	if err != nil {
 		return err
 	}
-	slab := &execSlab{mem: mem}
+	slab := &execSlab{mem: mem, used: used}
 	slab.refs.Store(1)
 	e.slab = slab
 	e.byteSize = len(mem)
@@ -63,11 +262,11 @@ func (e *execEntry) mapCode(code, noNullCode []byte, pageSize int) error {
 }
 
 func (cp *CompiledPacked) mapCode(code []byte) error {
-	mem, ptr, _, err := mapWXExecutablePair(code, nil, nativePageSize())
+	mem, ptr, _, used, err := mapWXExecutablePair(code, nil, nativePageSize())
 	if err != nil {
 		return err
 	}
-	slab := &execSlab{mem: mem}
+	slab := &execSlab{mem: mem, used: used}
 	slab.refs.Store(1)
 	cp.slab = slab
 	cp.codePtr = ptr
@@ -124,26 +323,21 @@ func mapWXBatch(items []batchCodeItem, pageSize int) ([]batchMappedItem, error) 
 		total += sz
 	}
 	allocLen := (total + pageSize - 1) &^ (pageSize - 1)
-	mem, err := unix.Mmap(-1, 0, allocLen, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_ANON|unix.MAP_PRIVATE)
+	mem, err := acquireWritableWXSlab(allocLen)
 	if err != nil {
 		return nil, err
 	}
-	recordExecAlloc(uint64(cap(mem)))
 	for i, it := range items {
 		copy(mem[offsets[i].off:], it.code)
 		if len(it.noNullCode) > 0 {
 			copy(mem[offsets[i].noNullOff:], it.noNullCode)
 		}
 	}
-	if err := unix.Mprotect(mem, unix.PROT_READ|unix.PROT_EXEC); err != nil {
-		if uerr := unix.Munmap(mem); uerr == nil {
-			recordExecFree(uint64(cap(mem)))
-		}
+	if err := sealWXSlab(mem, total); err != nil {
 		return nil, err
 	}
 	base := uintptr(unsafe.Pointer(&mem[0]))
-	flushICacheHost(base, uintptr(total))
-	slab := &execSlab{mem: mem}
+	slab := &execSlab{mem: mem, used: total}
 	slab.refs.Store(int64(len(items)))
 	out := make([]batchMappedItem, len(items))
 	for i, it := range items {
@@ -580,11 +774,11 @@ func compileWireBinaryNative(specs []WireColSpec) (func(in *WireBinaryInput) (in
 	if err != nil {
 		return nil, nil, err
 	}
-	mem, ptr, _, err := mapWXExecutablePair(code, nil, nativePageSize())
+	mem, ptr, _, used, err := mapWXExecutablePair(code, nil, nativePageSize())
 	if err != nil {
 		return nil, nil, err
 	}
-	slab := &execSlab{mem: mem}
+	slab := &execSlab{mem: mem, used: used}
 	slab.refs.Store(1)
 	specCopy := append([]WireColSpec(nil), specs...)
 	emitFn := func(in *WireBinaryInput) (int, error) {
@@ -1037,33 +1231,28 @@ func evalNativeCore(entry *execEntry, vp *VerifiedProgram, in *EvalInput, res *E
 	return nil
 }
 
-func mapWXExecutablePair(code, noNullCode []byte, pageSize int) ([]byte, uintptr, uintptr, error) {
+func mapWXExecutablePair(code, noNullCode []byte, pageSize int) ([]byte, uintptr, uintptr, int, error) {
 	noNullOff, total, allocLen := codeLayout(code, noNullCode, pageSize)
 	if allocLen == 0 {
-		return nil, 0, 0, ErrVerifyRejected
+		return nil, 0, 0, 0, ErrVerifyRejected
 	}
-	mem, err := unix.Mmap(-1, 0, allocLen, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_ANON|unix.MAP_PRIVATE)
+	mem, err := acquireWritableWXSlab(allocLen)
 	if err != nil {
-		return nil, 0, 0, err
+		return nil, 0, 0, 0, err
 	}
-	recordExecAlloc(uint64(cap(mem)))
 	copy(mem, code)
 	if len(noNullCode) > 0 {
 		copy(mem[noNullOff:], noNullCode)
 	}
-	if err := unix.Mprotect(mem, unix.PROT_READ|unix.PROT_EXEC); err != nil {
-		if uerr := unix.Munmap(mem); uerr == nil {
-			recordExecFree(uint64(cap(mem)))
-		}
-		return nil, 0, 0, err
+	if err := sealWXSlab(mem, total); err != nil {
+		return nil, 0, 0, 0, err
 	}
 	ptr := uintptr(unsafe.Pointer(&mem[0]))
 	var noNullPtr uintptr
 	if len(noNullCode) > 0 {
 		noNullPtr = ptr + uintptr(noNullOff)
 	}
-	flushICacheHost(ptr, uintptr(total))
-	return mem, ptr, noNullPtr, nil
+	return mem, ptr, noNullPtr, total, nil
 }
 
 // CompiledPacked holds a verified native zero-decompression packed-column
@@ -1156,11 +1345,11 @@ type CompiledInt128 struct {
 func (cp *CompiledInt128) IsNative() bool { return cp != nil && cp.native }
 
 func (cp *CompiledInt128) mapCode(code []byte) error {
-	mem, ptr, _, err := mapWXExecutablePair(code, nil, nativePageSize())
+	mem, ptr, _, used, err := mapWXExecutablePair(code, nil, nativePageSize())
 	if err != nil {
 		return err
 	}
-	slab := &execSlab{mem: mem}
+	slab := &execSlab{mem: mem, used: used}
 	slab.refs.Store(1)
 	cp.slab = slab
 	cp.codePtr = ptr
@@ -1287,11 +1476,11 @@ type CompiledStrView16 struct {
 func (cp *CompiledStrView16) IsNative() bool { return cp != nil && cp.native }
 
 func (cp *CompiledStrView16) mapCode(code []byte) error {
-	mem, ptr, _, err := mapWXExecutablePair(code, nil, nativePageSize())
+	mem, ptr, _, used, err := mapWXExecutablePair(code, nil, nativePageSize())
 	if err != nil {
 		return err
 	}
-	slab := &execSlab{mem: mem}
+	slab := &execSlab{mem: mem, used: used}
 	slab.refs.Store(1)
 	cp.slab = slab
 	cp.codePtr = ptr
