@@ -674,8 +674,11 @@ func (vp *VerifiedProgram) EmitARM64F64() ([]uint32, []byte, error) {
 	if vp == nil {
 		return nil, nil, ErrInvalidIR
 	}
-	if vp.Program.Sink == SinkTopKF64 {
+	if vp.Program.Sink == SinkTopKF64 || vp.Program.Sink == SinkTopKI64 {
 		return nil, nil, ErrUnsupported
+	}
+	if vp.ALPColMask != 0 || vp.ProbeSlotMask != 0 || vp.BloomSlotMask != 0 {
+		return vp.EmitARM64StarJoin()
 	}
 	if vp.Program.Sink == SinkMultiAgg {
 		words, raw, _, err := vp.EmitARM64MultiAgg()

@@ -512,9 +512,9 @@ func (c *CodeCache) compileVerified(vp *VerifiedProgram) (*CompiledProgram, erro
 }
 
 func (c *CodeCache) buildEntry(vp *VerifiedProgram) (*execEntry, *CompiledProgram, error) {
-	if vp.Program.Sink == SinkTopKF64 {
+	if vp.Program.Sink == SinkTopKF64 || vp.Program.Sink == SinkTopKI64 {
 		info := baseCompileInfo(vp)
-		info.SIMDRejectReason = "TopKF64 uses specialized pure-Go heap kernel"
+		info.SIMDRejectReason = "TopK uses specialized pure-Go heap kernel (use DynamicTopKExecutor for NEON/AVX2 cutoff pruning)"
 		return nil, &CompiledProgram{vp: vp, info: info}, nil
 	}
 
@@ -658,6 +658,26 @@ func (vp *VerifiedProgram) emitAndVerifyHost() ([]byte, []byte, CompileInfo, err
 			return raw, noNullRaw, info, err
 		}
 		if vp.UsesF64 {
+			if vp.ALPColMask != 0 {
+				_, raw, err := vp.EmitARM64StarJoin()
+				if err != nil {
+					return nil, nil, info, err
+				}
+				info.Native = true
+				info.PrimaryKernel = KernelARM64F64Scalar
+				info.CodeBytes = len(raw)
+				if hostHasASIMD() {
+					if _, neonRaw, nerr := vp.EmitARM64ALPNEON(); nerr == nil {
+						info.FastKernel = KernelARM64F64NEON
+						info.HasFastKernel = true
+						info.NoNullCodeBytes = len(neonRaw)
+						info.VectorWidth = 2
+						info.Unroll = 1
+						return raw, neonRaw, info, nil
+					}
+				}
+				return raw, nil, info, nil
+			}
 			_, raw, err := vp.EmitARM64F64()
 			if err != nil {
 				return nil, nil, info, err
@@ -814,6 +834,26 @@ func (vp *VerifiedProgram) emitAndVerifyHost() ([]byte, []byte, CompileInfo, err
 			if !hostHasAVX() {
 				info.SIMDRejectReason = "CPU lacks AVX for VEX scalar float64"
 				return nil, nil, info, ErrUnsupported
+			}
+			if vp.ALPColMask != 0 {
+				raw, err := vp.EmitAMD64StarJoin()
+				if err != nil {
+					return nil, nil, info, err
+				}
+				info.Native = true
+				info.PrimaryKernel = KernelAMD64F64Scalar
+				info.CodeBytes = len(raw)
+				if hostHasAVX2() {
+					if avxRaw, aerr := vp.EmitAMD64ALPAVX2(); aerr == nil {
+						info.FastKernel = KernelAMD64F64AVX2
+						info.HasFastKernel = true
+						info.NoNullCodeBytes = len(avxRaw)
+						info.VectorWidth = 4
+						info.Unroll = 1
+						return raw, avxRaw, info, nil
+					}
+				}
+				return raw, nil, info, nil
 			}
 			raw, err := vp.EmitAMD64F64()
 			if err != nil {

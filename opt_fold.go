@@ -53,6 +53,14 @@ func (o *optimizer) fold(n Node, ranges []ColRange) int32 {
 		// Read-only probe table is invariant for the entire call.
 		// Propagates NULL strictly from key (n.A); never constant-fold.
 		return o.keep(n, TypeBool, o.nState[n.A], ivRange{lo: 0, hi: 1}, false)
+	case OpHashProbeSlotExists, OpBloomProbe:
+		return o.keep(n, TypeBool, o.nState[n.A], ivRange{lo: 0, hi: 1}, false)
+	case OpHashProbeSlotI64:
+		// Lookup miss returns SQL NULL even for non-NULL keys.
+		return o.keep(n, TypeInt64, nsMaybe, fullRange(), false)
+	case OpColRefALP:
+		// Exception bitmap may contain NaN/±Inf/-0.0; keep conservative range/null state.
+		return o.keepF64(n, nsMaybe, f64FullRange())
 	case OpHashProbeI64:
 		// Read-only probe table is invariant for the entire call.
 		// May return SQL NULL even when key (n.A) is non-NULL; never constant-fold.

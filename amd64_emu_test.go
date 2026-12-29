@@ -2150,7 +2150,7 @@ func TestAMD64CoversAllOpsAndSinks(t *testing.T) {
 			if _, err := vp.EmitAMD64(); err == nil {
 				t.Fatalf("sink %s EmitAMD64 unexpectedly succeeded", sm.Name)
 			}
-		case s == SinkTopKF64:
+		case s == SinkTopKF64 || s == SinkTopKI64:
 			if _, err := vp.EmitAMD64F64(); err == nil {
 				t.Fatalf("sink %s EmitAMD64F64 unexpectedly succeeded", sm.Name)
 			}

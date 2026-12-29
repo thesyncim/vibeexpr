@@ -224,8 +224,11 @@ func (vp *VerifiedProgram) EmitAMD64() ([]byte, error) {
 	}
 	p := &vp.Program
 	if p.Sink == SinkHashGroupSum || p.Sink == SinkHashGroupMinMaxSumCount || p.Sink == SinkMultiAgg ||
-		p.Sink == SinkHashGroupMultiAgg || p.Sink == SinkGroupMultiAgg {
+		p.Sink == SinkHashGroupMultiAgg || p.Sink == SinkGroupMultiAgg || p.Sink == SinkTopKI64 || p.Sink == SinkTopKF64 {
 		return nil, ErrUnsupported
+	}
+	if vp.ProbeSlotMask != 0 || vp.BloomSlotMask != 0 || vp.ALPColMask != 0 {
+		return vp.EmitAMD64StarJoin()
 	}
 	var a x64Asm
 

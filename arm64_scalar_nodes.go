@@ -35,6 +35,14 @@ func (a *a64Scalar) emitNode(i int, n Node) error {
 		return a.emitProbe(i, n, dst)
 	case OpHashProbeExists, OpHashProbeI64:
 		return a.emitHashProbe(i, n, dst)
+	case OpHashProbeSlotExists, OpHashProbeSlotI64, OpBloomProbe, OpColRefALP:
+		ok, err := a.emitStarJoinOrALPNode(i, n)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			return ErrUnsupported
+		}
 	}
 	return nil
 }

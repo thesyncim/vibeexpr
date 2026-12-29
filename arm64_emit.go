@@ -397,8 +397,11 @@ func (vp *VerifiedProgram) EmitARM64() ([]uint32, []byte, error) {
 		words, raw, _, err := vp.EmitARM64MultiAgg()
 		return words, raw, err
 	}
-	if p.Sink == SinkHashGroupMultiAgg || p.Sink == SinkGroupMultiAgg {
+	if p.Sink == SinkHashGroupMultiAgg || p.Sink == SinkGroupMultiAgg || p.Sink == SinkTopKI64 || p.Sink == SinkTopKF64 {
 		return nil, nil, ErrUnsupported
+	}
+	if vp.ProbeSlotMask != 0 || vp.BloomSlotMask != 0 || vp.ALPColMask != 0 {
+		return vp.EmitARM64StarJoin()
 	}
 	var a a64Scalar
 	a.allocate(p)

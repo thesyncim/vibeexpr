@@ -128,6 +128,14 @@ func TestAllBackendsCoverAllOpsAndSinks(t *testing.T) {
 			if topGot.Count != want.Count {
 				t.Fatalf("sink %s count mismatch got=%d want=%d", sm.Name, topGot.Count, want.Count)
 			}
+		case s == SinkTopKI64:
+			// SinkTopKI64 executes via verified inline-heap EvalInterpreted / DynamicTopKExecutor.
+			if _, _, err := vp.EmitARM64(); err == nil {
+				t.Fatalf("sink %s EmitARM64 unexpectedly succeeded", sm.Name)
+			}
+			if _, err := vp.EmitAMD64(); err == nil {
+				t.Fatalf("sink %s EmitAMD64 unexpectedly succeeded", sm.Name)
+			}
 		case vp.UsesF64:
 			if _, _, err := vp.EmitARM64F64(); err != nil {
 				t.Fatalf("sink %s EmitARM64F64 failed: %v", sm.Name, err)
@@ -184,6 +192,17 @@ func buildCanonicalOpProgram(op Op) *Program {
 		a := getI64(0)
 		nodes = append(nodes, Node{Op: op, A: a, B: -1, C: -1})
 		opIdx = len(nodes) - 1
+	case OpHashProbeSlotExists, OpHashProbeSlotI64:
+		a := getI64(0)
+		nodes = append(nodes, Node{Op: op, Imm: 2, A: a, B: -1, C: -1})
+		opIdx = len(nodes) - 1
+	case OpBloomProbe:
+		a := getI64(0)
+		nodes = append(nodes, BloomProbe(1, a))
+		opIdx = len(nodes) - 1
+	case OpColRefALP:
+		nodes = append(nodes, ColRefALP(0, 8, 10))
+		opIdx = 0
 	case OpConstI64:
 		nodes = append(nodes, ConstI64(7))
 		opIdx = 0
@@ -325,6 +344,34 @@ func buildCanonicalInput(vp *VerifiedProgram, rows int) EvalInput {
 		}
 		in.ProbeKeys, in.ProbeVals, in.ProbeOccupied = BuildHashProbeTable(srcK, srcV)
 	}
+	if vp.ProbeSlotMask != 0 {
+		for s := range MaxProbeTables {
+			if (vp.ProbeSlotMask & (1 << uint8(s))) == 0 {
+				continue
+			}
+			srcK := []int64{0, 2, 4, 6}
+			var srcV []int64
+			if (vp.ProbeSlotValMask & (1 << uint8(s))) != 0 {
+				srcV = []int64{10 + int64(s), 20 + int64(s), 30, 40}
+			}
+			in.ProbeSlotKeys[s], in.ProbeSlotVals[s], in.ProbeSlotOccupied[s] = BuildHashProbeTable(srcK, srcV)
+		}
+	}
+	if vp.BloomSlotMask != 0 {
+		srcK := []int64{0, 2, 4, 6}
+		for s := range MaxBlooms {
+			if (vp.BloomSlotMask & (1 << uint8(s))) != 0 {
+				in.BloomBlocks[s], in.BloomBlockMask[s] = BuildBlockedBloom(srcK)
+			}
+		}
+	}
+	if vp.ALPColMask != 0 {
+		for c := range vp.Program.NumCols {
+			if (vp.ALPColMask & (uint32(1) << uint(c))) != 0 {
+				in.ALPScale[c] = 0.25
+			}
+		}
+	}
 	if vp.UsesBitset {
 		in.Bitset = []uint64{0x55}
 		in.BitsetBits = 64
@@ -384,6 +431,10 @@ func buildCanonicalInput(vp *VerifiedProgram, rows int) EvalInput {
 		in.TopK = 4
 		in.OutTopKIdx = make([]int32, 4)
 		in.OutTopKScore = make([]float64, 4)
+	case SinkTopKI64:
+		in.TopK = 4
+		in.OutTopKIdx = make([]int32, 4)
+		in.OutTopKI64Score = make([]int64, 4)
 	}
 	return in
 }

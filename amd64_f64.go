@@ -102,8 +102,11 @@ func (vp *VerifiedProgram) EmitAMD64F64() ([]byte, error) {
 	if vp == nil {
 		return nil, ErrInvalidIR
 	}
-	if vp.Program.Sink == SinkTopKF64 {
+	if vp.Program.Sink == SinkTopKF64 || vp.Program.Sink == SinkTopKI64 {
 		return nil, ErrUnsupported
+	}
+	if vp.ALPColMask != 0 || vp.ProbeSlotMask != 0 || vp.BloomSlotMask != 0 {
+		return vp.EmitAMD64StarJoin()
 	}
 	p := &vp.Program
 	nodes := p.Nodes

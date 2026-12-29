@@ -470,6 +470,12 @@ func (in *EvalInput) topKF64Insert(res *EvalResult, rowID int32, score float64) 
 	}
 	idxs := in.OutTopKIdx
 	scores := in.OutTopKScore
+	worse := func(sA float64, rA int32, sB float64, rB int32) bool {
+		if in.TopKMinMode {
+			return sA > sB || (sA == sB && rA > rB)
+		}
+		return sA < sB || (sA == sB && rA > rB)
+	}
 	n := int(res.Count)
 	if n < k {
 		idxs[n] = rowID
@@ -479,7 +485,7 @@ func (in *EvalInput) topKF64Insert(res *EvalResult, rowID int32, score float64) 
 		for i > 0 {
 			parent := (i - 1) >> 1
 			ps, pi := scores[parent], idxs[parent]
-			if score < ps || (score == ps && rowID > pi) {
+			if worse(score, rowID, ps, pi) {
 				scores[i], idxs[i] = ps, pi
 				scores[parent], idxs[parent] = score, rowID
 				i = parent
@@ -492,7 +498,7 @@ func (in *EvalInput) topKF64Insert(res *EvalResult, rowID int32, score float64) 
 	}
 	rootScore := scores[0]
 	rootIdx := idxs[0]
-	if !(score > rootScore || (score == rootScore && rowID < rootIdx)) {
+	if !worse(rootScore, rootIdx, score, rowID) {
 		return
 	}
 	idxs[0] = rowID
@@ -509,12 +515,12 @@ func (in *EvalInput) topKF64Insert(res *EvalResult, rowID int32, score float64) 
 		right := left + 1
 		if right < k {
 			rs, ri := scores[right], idxs[right]
-			if rs < ws || (rs == ws && ri > wi) {
+			if worse(rs, ri, ws, wi) {
 				worst = right
 				ws, wi = rs, ri
 			}
 		}
-		if ws < score || (ws == score && wi > rowID) {
+		if worse(ws, wi, score, rowID) {
 			scores[i], idxs[i] = ws, wi
 			scores[worst], idxs[worst] = score, rowID
 			i = worst
