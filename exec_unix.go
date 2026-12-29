@@ -279,6 +279,155 @@ func carveOffHeapStrView16Hash(buf []byte, capPow2 int) (keys []StringView16, su
 	return keys, sums, counts, true
 }
 
+// carveOffHeapInt64 carves an 8-byte-aligned []int64 of length elemCap from buf.
+func carveOffHeapInt64(buf []byte, elemCap int) ([]int64, bool) {
+	if len(buf) == 0 || elemCap <= 0 {
+		return nil, false
+	}
+	baseAddr := uintptr(unsafe.Pointer(&buf[0]))
+	pad := int((8 - (baseAddr & 7)) & 7)
+	if pad > len(buf) || elemCap > (len(buf)-pad)/8 {
+		return nil, false
+	}
+	p := unsafe.Add(unsafe.Pointer(&buf[0]), pad)
+	out := unsafe.Slice((*int64)(p), elemCap)
+	runtime.KeepAlive(buf)
+	return out, true
+}
+
+// carveOffHeapFloat64 carves an 8-byte-aligned []float64 of length elemCap from buf.
+func carveOffHeapFloat64(buf []byte, elemCap int) ([]float64, bool) {
+	if len(buf) == 0 || elemCap <= 0 {
+		return nil, false
+	}
+	baseAddr := uintptr(unsafe.Pointer(&buf[0]))
+	pad := int((8 - (baseAddr & 7)) & 7)
+	if pad > len(buf) || elemCap > (len(buf)-pad)/8 {
+		return nil, false
+	}
+	p := unsafe.Add(unsafe.Pointer(&buf[0]), pad)
+	out := unsafe.Slice((*float64)(p), elemCap)
+	runtime.KeepAlive(buf)
+	return out, true
+}
+
+// carveOffHeapUint64 carves an 8-byte-aligned []uint64 of length elemCap from buf.
+func carveOffHeapUint64(buf []byte, elemCap int) ([]uint64, bool) {
+	if len(buf) == 0 || elemCap <= 0 {
+		return nil, false
+	}
+	baseAddr := uintptr(unsafe.Pointer(&buf[0]))
+	pad := int((8 - (baseAddr & 7)) & 7)
+	if pad > len(buf) || elemCap > (len(buf)-pad)/8 {
+		return nil, false
+	}
+	p := unsafe.Add(unsafe.Pointer(&buf[0]), pad)
+	out := unsafe.Slice((*uint64)(p), elemCap)
+	runtime.KeepAlive(buf)
+	return out, true
+}
+
+// carveOffHeapInt128 carves a 16-byte-aligned []Int128 of length elemCap from buf.
+func carveOffHeapInt128(buf []byte, elemCap int) ([]Int128, bool) {
+	if len(buf) == 0 || elemCap <= 0 {
+		return nil, false
+	}
+	baseAddr := uintptr(unsafe.Pointer(&buf[0]))
+	pad := int((16 - (baseAddr & 15)) & 15)
+	if pad > len(buf) || elemCap > (len(buf)-pad)/16 {
+		return nil, false
+	}
+	p := unsafe.Add(unsafe.Pointer(&buf[0]), pad)
+	out := unsafe.Slice((*Int128)(p), elemCap)
+	runtime.KeepAlive(buf)
+	return out, true
+}
+
+// carveOffHeapStrView16 carves a 16-byte-aligned []StringView16 of length elemCap from buf.
+func carveOffHeapStrView16(buf []byte, elemCap int) ([]StringView16, bool) {
+	if len(buf) == 0 || elemCap <= 0 {
+		return nil, false
+	}
+	baseAddr := uintptr(unsafe.Pointer(&buf[0]))
+	pad := int((16 - (baseAddr & 15)) & 15)
+	if pad > len(buf) || elemCap > (len(buf)-pad)/16 {
+		return nil, false
+	}
+	p := unsafe.Add(unsafe.Pointer(&buf[0]), pad)
+	out := unsafe.Slice((*StringView16)(p), elemCap)
+	runtime.KeepAlive(buf)
+	return out, true
+}
+
+// carveOffHeapHashTable carves 8-byte-aligned non-overlapping arrays for an
+// OffHeapHashTable from buf.
+func carveOffHeapHashTable(buf []byte, capPow2, maxAggs int) (
+	keys []int64,
+	keys2 []int64,
+	sums []int64,
+	counts []uint64,
+	mins []int64,
+	maxs []int64,
+	touched []uint32,
+	aggVals [MaxAggs][]int64,
+	aggCounts [MaxAggs][]uint64,
+	ok bool,
+) {
+	if len(buf) == 0 || capPow2 <= 0 {
+		return
+	}
+	maxAggs = clampMaxAggs(maxAggs)
+	baseAddr := uintptr(unsafe.Pointer(&buf[0]))
+	pad := int((8 - (baseAddr & 7)) & 7)
+	if pad >= len(buf) {
+		return
+	}
+	base := unsafe.Add(unsafe.Pointer(&buf[0]), pad)
+	avail := len(buf) - pad
+	off := 0
+	take := func(nBytes int) unsafe.Pointer {
+		if nBytes < 0 || off > avail-nBytes {
+			return nil
+		}
+		p := unsafe.Add(base, off)
+		off += align8(nBytes)
+		return p
+	}
+	hashBytes := capPow2 * 8
+	if capPow2 > avail/8 {
+		return
+	}
+	pK := take(hashBytes)
+	pK2 := take(hashBytes)
+	pS := take(hashBytes)
+	pC := take(hashBytes)
+	pMn := take(hashBytes)
+	pMx := take(hashBytes)
+	pT := take(capPow2 * 4)
+	if pK == nil || pK2 == nil || pS == nil || pC == nil || pMn == nil || pMx == nil || pT == nil {
+		return
+	}
+	keys = unsafe.Slice((*int64)(pK), capPow2)
+	keys2 = unsafe.Slice((*int64)(pK2), capPow2)
+	sums = unsafe.Slice((*int64)(pS), capPow2)
+	counts = unsafe.Slice((*uint64)(pC), capPow2)
+	mins = unsafe.Slice((*int64)(pMn), capPow2)
+	maxs = unsafe.Slice((*int64)(pMx), capPow2)
+	touched = unsafe.Slice((*uint32)(pT), capPow2)
+	for i := range maxAggs {
+		pV := take(hashBytes)
+		pAC := take(hashBytes)
+		if pV == nil || pAC == nil {
+			return nil, nil, nil, nil, nil, nil, nil, [MaxAggs][]int64{}, [MaxAggs][]uint64{}, false
+		}
+		aggVals[i] = unsafe.Slice((*int64)(pV), capPow2)
+		aggCounts[i] = unsafe.Slice((*uint64)(pAC), capPow2)
+	}
+	runtime.KeepAlive(buf)
+	ok = true
+	return
+}
+
 func init() {
 	var a batchArgs
 	if unsafe.Offsetof(a.RowCount) != offRowCount ||

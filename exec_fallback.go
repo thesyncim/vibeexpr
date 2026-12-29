@@ -46,6 +46,17 @@ func carveOffHeapInt128Hash(_ []byte, _ int) ([]Int128, []Int128, []uint64, bool
 func carveOffHeapStrView16Hash(_ []byte, _ int) ([]StringView16, []int64, []uint64, bool) {
 	return nil, nil, nil, false
 }
+func carveOffHeapInt64(_ []byte, _ int) ([]int64, bool)            { return nil, false }
+func carveOffHeapFloat64(_ []byte, _ int) ([]float64, bool)        { return nil, false }
+func carveOffHeapUint64(_ []byte, _ int) ([]uint64, bool)          { return nil, false }
+func carveOffHeapInt128(_ []byte, _ int) ([]Int128, bool)          { return nil, false }
+func carveOffHeapStrView16(_ []byte, _ int) ([]StringView16, bool) { return nil, false }
+func carveOffHeapHashTable(_ []byte, _, _ int) (
+	[]int64, []int64, []int64, []uint64, []int64, []int64, []uint32,
+	[MaxAggs][]int64, [MaxAggs][]uint64, bool,
+) {
+	return nil, nil, nil, nil, nil, nil, nil, [MaxAggs][]int64{}, [MaxAggs][]uint64{}, false
+}
 
 // Compile verifies p and returns a pure-Go fallback handle.
 func (c *CodeCache) Compile(p *Program) (*CompiledProgram, error) {
