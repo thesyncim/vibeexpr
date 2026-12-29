@@ -44,6 +44,9 @@ func (a *a64Asm) neonSub2D(vd, vn, vm uint32) {
 func (a *a64Asm) neonCmeq2D(vd, vn, vm uint32) {
 	a.emit(0x6EE08C00 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31))
 }
+func (a *a64Asm) neonCmtst2D(vd, vn, vm uint32) {
+	a.emit(0x4EE08C00 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31))
+}
 func (a *a64Asm) neonCmgt2D(vd, vn, vm uint32) {
 	a.emit(0x4EE03400 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31))
 }
@@ -64,6 +67,23 @@ func (a *a64Asm) neonAbs2D(vd, vn uint32) {
 }
 func (a *a64Asm) neonAnd16B(vd, vn, vm uint32) {
 	a.emit(0x4E201C00 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31))
+}
+func (a *a64Asm) neonBic16B(vd, vn, vm uint32) {
+	a.emit(0x4E601C00 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31))
+}
+func (a *a64Asm) neonShl2DImm(vd, vn, shift uint32) {
+	if shift == 0 || shift > 63 {
+		a.setErr(fmt.Errorf("%w: neonShl2DImm shift %d out of range [1..63]", ErrVerifyRejected, shift))
+		return
+	}
+	a.emit(0x4F405400 | (shift << 16) | ((vn & 31) << 5) | (vd & 31))
+}
+func (a *a64Asm) neonSshr2DImm(vd, vn, shift uint32) {
+	if shift == 0 || shift > 63 {
+		a.setErr(fmt.Errorf("%w: neonSshr2DImm shift %d out of range [1..63]", ErrVerifyRejected, shift))
+		return
+	}
+	a.emit(0x4F000400 | ((128 - shift) << 16) | ((vn & 31) << 5) | (vd & 31))
 }
 func (a *a64Asm) neonOrr16B(vd, vn, vm uint32) {
 	a.emit(0x4EA01C00 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31))
@@ -116,11 +136,14 @@ type neonPlan struct {
 	constScrB       []int8        // pool index scratch for second scalar-hoisted operand
 	constInit       []int64
 	usedCols        [MaxCols]bool
-	sinkScrReg      int8 // pool index scratch for masked SinkSumI64 / SinkMinMaxSumCount
-	mmScrReg        int8 // pool index scratch for SinkMinMaxSumCount CMGT/BSL
-	vCnt2           int8 // optional pool index dual accumulator for pair 2 (-1 if unavailable)
-	vSum2           int8 // optional pool index dual accumulator for pair 2 (-1 if unavailable)
-	invertRootCount bool // SinkCount over OpNe/OpIsDistinctFrom counts eq and subtracts from vecRows
+	colReg          [MaxCols]int8 // hoisted GPR X8..X15, or -1 if reloaded on demand
+	sinkScrReg      int8          // pool index scratch for masked SinkSumI64 / SinkMinMaxSumCount
+	mmScrReg        int8          // pool index scratch for SinkMinMaxSumCount CMGT/BSL
+	vCnt2           int8          // optional pool index dual accumulator for pair 2 (-1 if unavailable)
+	vSum2           int8          // optional pool index dual accumulator for pair 2 (-1 if unavailable)
+	vMin2           int8          // optional pool index dual min accumulator for pair 2 (-1 if unavailable)
+	vMax2           int8          // optional pool index dual max accumulator for pair 2 (-1 if unavailable)
+	invertRootCount bool          // SinkCount over OpNe/OpIsDistinctFrom counts eq and subtracts from vecRows
 	poolSize        int
 }
 
@@ -134,9 +157,6 @@ func (vp *VerifiedProgram) planARM64NEON() (*neonPlan, string) {
 	}
 	p := &vp.Program
 	nodes := p.Nodes
-	if p.NumCols > 8 {
-		return nil, "NEON fast path requires NumCols <= 8 (dynamic hoisting pending)"
-	}
 	poolSize := 0
 	switch p.Sink {
 	case SinkCount, SinkFilterBitmask:
@@ -232,6 +252,12 @@ func (vp *VerifiedProgram) planARM64NEON() (*neonPlan, string) {
 				return
 			}
 		}
+		if n.Op == OpShl || n.Op == OpShr {
+			if n.B >= 0 && int(n.B) < len(nodes) && nodes[n.B].Op == OpConstI64 {
+				markLive(int(n.A))
+				return
+			}
+		}
 		arity := opMeta[n.Op].Arity
 		if arity >= 1 {
 			markLive(int(n.A))
@@ -260,6 +286,10 @@ func (vp *VerifiedProgram) planARM64NEON() (*neonPlan, string) {
 		case OpColRef, OpConstI64, OpParamI64, OpNeg, OpAbs, OpAdd, OpSub, OpBitAnd, OpBitOr, OpBitXor,
 			OpEq, OpNe, OpLt, OpLe, OpGt, OpGe, OpAnd, OpOr, OpNot, OpSelect, OpBetween,
 			OpIsDistinctFrom, OpCoalesce, OpIsNull, OpIsNotNull, OpPrefixEq, OpPrefixLt:
+		case OpShl, OpShr:
+			if n.B < 0 || int(n.B) >= len(nodes) || nodes[n.B].Op != OpConstI64 {
+				return nil, "variable shift not supported in NEON"
+			}
 		default:
 			om, ok := LookupOpMeta(n.Op)
 			if ok {
@@ -280,11 +310,20 @@ func (vp *VerifiedProgram) planARM64NEON() (*neonPlan, string) {
 		}
 	}
 
-	var freeScalarRegs []int8
-	for r := range 8 {
-		if !usedCols[r] {
-			freeScalarRegs = append(freeScalarRegs, int8(r))
+	var colReg [MaxCols]int8
+	for c := range colReg {
+		colReg[c] = -1
+	}
+	var nextColGPR uint8
+	for c := range p.NumCols {
+		if usedCols[c] && nextColGPR < 8 {
+			colReg[c] = int8(8 + nextColGPR)
+			nextColGPR++
 		}
+	}
+	var freeScalarRegs []int8
+	for r := nextColGPR; r < 8; r++ {
+		freeScalarRegs = append(freeScalarRegs, int8(r))
 	}
 
 	constPrio := make([]int, len(liveConsts))
@@ -372,6 +411,10 @@ func (vp *VerifiedProgram) planARM64NEON() (*neonPlan, string) {
 					touch(int(n.C), i)
 					continue
 				}
+			}
+			if n.Op == OpShl || n.Op == OpShr {
+				touch(int(n.A), i)
+				continue
 			}
 			arity := opMeta[n.Op].Arity
 			if arity >= 1 {
@@ -471,7 +514,7 @@ func (vp *VerifiedProgram) planARM64NEON() (*neonPlan, string) {
 			}
 
 			switch n.Op {
-			case OpNeg, OpAbs, OpNot, OpCoalesce:
+			case OpNeg, OpAbs, OpNot, OpCoalesce, OpShl, OpShr:
 				if isScalarConst(n.A) {
 					return nil, false
 				}
@@ -624,17 +667,24 @@ func (vp *VerifiedProgram) planARM64NEON() (*neonPlan, string) {
 			usedVecMask |= 1 << uint(mmScrReg)
 		}
 
-		vCnt2, vSum2 := int8(-1), int8(-1)
-		if p.Sink == SinkCount || p.Sink == SinkSumI64 {
+		vCnt2, vSum2, vMin2, vMax2 := int8(-1), int8(-1), int8(-1), int8(-1)
+		if p.Sink == SinkCount || p.Sink == SinkSumI64 || p.Sink == SinkMinMaxSumCount {
 			for r := range poolSize {
 				if usedVecMask&(1<<uint(r)) != 0 {
 					continue
 				}
 				if p.FilterNode >= 0 && vCnt2 < 0 {
 					vCnt2 = int8(r)
-				} else if p.Sink == SinkSumI64 && vSum2 < 0 {
+				} else if (p.Sink == SinkSumI64 || p.Sink == SinkMinMaxSumCount) && vSum2 < 0 {
 					vSum2 = int8(r)
+				} else if p.Sink == SinkMinMaxSumCount && vMin2 < 0 {
+					vMin2 = int8(r)
+				} else if p.Sink == SinkMinMaxSumCount && vMax2 < 0 {
+					vMax2 = int8(r)
 				}
+			}
+			if vMin2 < 0 || vMax2 < 0 {
+				vMin2, vMax2 = -1, -1
 			}
 		}
 		invertRootCount := false
@@ -655,10 +705,13 @@ func (vp *VerifiedProgram) planARM64NEON() (*neonPlan, string) {
 			constScrB:       constScrB,
 			constInit:       constInit,
 			usedCols:        usedCols,
+			colReg:          colReg,
 			sinkScrReg:      sinkScrReg,
 			mmScrReg:        mmScrReg,
 			vCnt2:           vCnt2,
 			vSum2:           vSum2,
+			vMin2:           vMin2,
+			vMax2:           vMax2,
 			invertRootCount: invertRootCount,
 			poolSize:        poolSize,
 		}, true
@@ -747,8 +800,14 @@ func (vp *VerifiedProgram) EmitARM64NEON() ([]uint32, []byte, error) {
 		// Seed lane min/max with identity sentinels; merged with args.OutMin/OutMax only when vecMatched > 0.
 		a.loadImm64(a64TmpA, 0x7FFFFFFFFFFFFFFF) // MaxInt64
 		a.dup2D(vMin, a64TmpA)
+		if pl.vMin2 >= 0 {
+			a.dup2D(vreg(pl.vMin2), a64TmpA)
+		}
 		a.loadImm64(a64TmpA, -1<<63) // MinInt64
 		a.dup2D(vMax, a64TmpA)
+		if pl.vMax2 >= 0 {
+			a.dup2D(vreg(pl.vMax2), a64TmpA)
+		}
 	}
 
 	// Skip 4-row unrolled NEON loop if RowCount < 4 (scalar tail handles 0..3).
@@ -759,9 +818,9 @@ func (vp *VerifiedProgram) EmitARM64NEON() ([]uint32, []byte, error) {
 	// Track which X8..X15 regs are used by columns or scalar-hoisted constants.
 	var usedGPR uint8
 	for c := range p.NumCols {
-		if pl.usedCols[c] {
-			usedGPR |= 1 << uint(c)
-			a.ldrOff(uint32(8+c), a64Args, offCols+uint32(c)*8)
+		if pl.colReg[c] >= 0 {
+			usedGPR |= 1 << uint(pl.colReg[c]-8)
+			a.ldrOff(uint32(pl.colReg[c]), a64Args, offCols+uint32(c)*8)
 		}
 	}
 	for i, n := range nodes {
@@ -836,7 +895,7 @@ func (vp *VerifiedProgram) EmitARM64NEON() ([]uint32, []byte, error) {
 		nextPtrReg = a64TmpB
 	}
 	for c := range p.NumCols {
-		if pl.usedCols[c] && nextPtrReg <= a64TmpC {
+		if pl.colReg[c] >= 0 && nextPtrReg <= a64TmpC {
 			colRowPtr[c] = int8(nextPtrReg)
 			nextPtrReg++
 		}
@@ -857,9 +916,25 @@ func (vp *VerifiedProgram) EmitARM64NEON() ([]uint32, []byte, error) {
 			case OpColRef:
 				if colRowPtr[n.Col] >= 0 {
 					a.ldrQOff(vd, uint32(colRowPtr[n.Col]), rowOff*8)
-				} else {
-					a.addLSL(a64TmpA, uint32(8+int(n.Col)), a64Row, 3)
+				} else if pl.colReg[n.Col] >= 0 {
+					a.addLSL(a64TmpA, uint32(pl.colReg[n.Col]), a64Row, 3)
 					a.ldrQOff(vd, a64TmpA, rowOff*8)
+				} else {
+					a.ldrOff(a64TmpA, a64Args, offCols+uint32(n.Col)*8)
+					a.addLSL(a64TmpA, a64TmpA, a64Row, 3)
+					a.ldrQOff(vd, a64TmpA, rowOff*8)
+				}
+			case OpShl, OpShr:
+				va := vreg(pl.loc[n.A])
+				sh := uint32(uint64(nodes[n.B].Imm) & 63)
+				if sh == 0 {
+					if vd != va {
+						a.neonOrr16B(vd, va, va)
+					}
+				} else if n.Op == OpShl {
+					a.neonShl2DImm(vd, va, sh)
+				} else {
+					a.neonSshr2DImm(vd, va, sh)
 				}
 			case OpNeg:
 				a.neonNeg2D(vd, vreg(pl.loc[n.A]))
@@ -990,12 +1065,20 @@ func (vp *VerifiedProgram) EmitARM64NEON() ([]uint32, []byte, error) {
 		default:
 			curCnt := vCnt
 			curSum := vSum
+			curMin := vMin
+			curMax := vMax
 			if rowOff == 2 {
 				if pl.vCnt2 >= 0 {
 					curCnt = vreg(pl.vCnt2)
 				}
 				if pl.vSum2 >= 0 {
 					curSum = vreg(pl.vSum2)
+				}
+				if pl.vMin2 >= 0 {
+					curMin = vreg(pl.vMin2)
+				}
+				if pl.vMax2 >= 0 {
+					curMax = vreg(pl.vMax2)
 				}
 			}
 			if p.FilterNode >= 0 {
@@ -1007,14 +1090,14 @@ func (vp *VerifiedProgram) EmitARM64NEON() ([]uint32, []byte, error) {
 					if p.Sink == SinkMinMaxSumCount {
 						// Update min/max BEFORE clobbering vf if vScr aliases vf.
 						vMM := vreg(pl.mmScrReg)
-						a.neonCmgt2D(vMM, vMin, vv)
+						a.neonCmgt2D(vMM, curMin, vv)
 						a.neonAnd16B(vMM, vMM, vf)
-						a.neonBsl16B(vMM, vv, vMin)
-						a.neonOrr16B(vMin, vMM, vMM)
-						a.neonCmgt2D(vMM, vv, vMax)
+						a.neonBsl16B(vMM, vv, curMin)
+						a.neonOrr16B(curMin, vMM, vMM)
+						a.neonCmgt2D(vMM, vv, curMax)
 						a.neonAnd16B(vMM, vMM, vf)
-						a.neonBsl16B(vMM, vv, vMax)
-						a.neonOrr16B(vMax, vMM, vMM)
+						a.neonBsl16B(vMM, vv, curMax)
+						a.neonOrr16B(curMax, vMM, vMM)
 					}
 					a.neonAnd16B(vScr, vf, vv)
 					a.neonAdd2D(curSum, curSum, vScr)
@@ -1028,12 +1111,12 @@ func (vp *VerifiedProgram) EmitARM64NEON() ([]uint32, []byte, error) {
 					a.neonAdd2D(curSum, curSum, vv)
 					if p.Sink == SinkMinMaxSumCount {
 						vMM := vreg(pl.mmScrReg)
-						a.neonCmgt2D(vMM, vMin, vv)
-						a.neonBsl16B(vMM, vv, vMin)
-						a.neonOrr16B(vMin, vMM, vMM)
-						a.neonCmgt2D(vMM, vv, vMax)
-						a.neonBsl16B(vMM, vv, vMax)
-						a.neonOrr16B(vMax, vMM, vMM)
+						a.neonCmgt2D(vMM, curMin, vv)
+						a.neonBsl16B(vMM, vv, curMin)
+						a.neonOrr16B(curMin, vMM, vMM)
+						a.neonCmgt2D(vMM, vv, curMax)
+						a.neonBsl16B(vMM, vv, curMax)
+						a.neonOrr16B(curMax, vMM, vMM)
 					}
 				}
 			}
@@ -1044,7 +1127,7 @@ func (vp *VerifiedProgram) EmitARM64NEON() ([]uint32, []byte, error) {
 	vec4Head := a.pos()
 	for c := range p.NumCols {
 		if colRowPtr[c] >= 0 {
-			a.addLSL(uint32(colRowPtr[c]), uint32(8+c), a64Row, 3)
+			a.addLSL(uint32(colRowPtr[c]), uint32(pl.colReg[c]), a64Row, 3)
 		}
 	}
 	if outRowPtr >= 0 {
@@ -1152,6 +1235,20 @@ func (vp *VerifiedProgram) EmitARM64NEON() ([]uint32, []byte, error) {
 			if p.FilterNode >= 0 {
 				skipMerge = a.pos()
 				a.cbz(a64TmpA, 0)
+			}
+			if pl.vMin2 >= 0 {
+				vMM := vreg(pl.mmScrReg)
+				vM2 := vreg(pl.vMin2)
+				a.neonCmgt2D(vMM, vMin, vM2)
+				a.neonBsl16B(vMM, vM2, vMin)
+				a.neonOrr16B(vMin, vMM, vMM)
+			}
+			if pl.vMax2 >= 0 {
+				vMM := vreg(pl.mmScrReg)
+				vM2 := vreg(pl.vMax2)
+				a.neonCmgt2D(vMM, vM2, vMax)
+				a.neonBsl16B(vMM, vM2, vMax)
+				a.neonOrr16B(vMax, vMM, vMM)
 			}
 			a.umovD(a64TmpA, vMin, 0)
 			a.umovD(a64TmpB, vMin, 1)

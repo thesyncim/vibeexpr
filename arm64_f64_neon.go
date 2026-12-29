@@ -7,9 +7,6 @@ func (vp *VerifiedProgram) checkARM64F64NEON() string {
 		return "nil program"
 	}
 	p := &vp.Program
-	if p.NumCols > 8 {
-		return "float64 NEON fast path currently requires NumCols <= 8"
-	}
 	switch p.Sink {
 	case SinkSumF64, SinkCount:
 		if len(p.Nodes) > 21 {
@@ -104,12 +101,25 @@ func (vp *VerifiedProgram) EmitARM64F64NEON() ([]uint32, []byte, error) {
 	skipVec4 := a.pos()
 	a.bCond(a64CondLT, 0)
 
+	var colReg [MaxCols]int8
+	for c := range colReg {
+		colReg[c] = -1
+	}
+	nextColGPR := uint32(8)
 	for c := range p.NumCols {
 		bit := uint32(1) << uint(c)
 		if (vp.F64ColMask & bit) != 0 {
-			a.ldrOff(uint32(8+c), a64Args, offF64Cols+uint32(c)*8)
+			if nextColGPR < 16 {
+				colReg[c] = int8(nextColGPR)
+				a.ldrOff(nextColGPR, a64Args, offF64Cols+uint32(c)*8)
+				nextColGPR++
+			}
 		} else if (vp.UsedCol & bit) != 0 {
-			a.ldrOff(uint32(8+c), a64Args, offCols+uint32(c)*8)
+			if nextColGPR < 16 {
+				colReg[c] = int8(nextColGPR)
+				a.ldrOff(nextColGPR, a64Args, offCols+uint32(c)*8)
+				nextColGPR++
+			}
 		}
 	}
 	for i, n := range nodes {
@@ -128,7 +138,16 @@ func (vp *VerifiedProgram) EmitARM64F64NEON() ([]uint32, []byte, error) {
 			vd := vreg(i)
 			switch n.Op {
 			case OpF64ColRef, OpColRef:
-				a.addLSL(a64TmpA, uint32(8+int(n.Col)), a64Row, 3)
+				if r := colReg[n.Col]; r >= 0 {
+					a.addLSL(a64TmpA, uint32(r), a64Row, 3)
+				} else {
+					off := uint32(offCols)
+					if n.Op == OpF64ColRef {
+						off = uint32(offF64Cols)
+					}
+					a.ldrOff(a64TmpA, a64Args, off+uint32(n.Col)*8)
+					a.addLSL(a64TmpA, a64TmpA, a64Row, 3)
+				}
 				a.ldrQOff(vd, a64TmpA, rowOff*8)
 			case OpF64Const, OpParamF64, OpParamI64:
 			case OpI64ToF64:

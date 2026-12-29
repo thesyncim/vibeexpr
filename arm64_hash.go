@@ -17,9 +17,6 @@ func (vp *VerifiedProgram) EmitARM64Hash() ([]uint32, []byte, []byte, error) {
 	if vp == nil || (vp.Program.Sink != SinkHashGroupSum && vp.Program.Sink != SinkHashGroupMinMaxSumCount) {
 		return nil, nil, nil, ErrInvalidIR
 	}
-	if vp.Program.HasGroupCol2 {
-		return nil, nil, nil, ErrUnsupported
-	}
 	words, raw, err := vp.emitARM64HashGeneral()
 	if err != nil {
 		return nil, nil, nil, err
@@ -45,15 +42,37 @@ func (a *a64Asm) emitSplitMix64(dst, src, tmpA, tmpB uint32) {
 	a.emitSplitMix64Regs(dst, src, tmpA, tmpB, -1, -1)
 }
 
-func (a *a64Asm) emitHashProbeBody(rKey, rVal, rCap, rMask, rKeys, rSums, rCnts, rSlot, rStep, rOutCnt uint32, isMinMax bool) int {
+func (a *a64Asm) prfmIdx8(rn, rm uint32) {
+	a.emit(0xF8A07800 | ((rm & 31) << 16) | ((rn & 31) << 5))
+}
+
+func (a *a64Asm) emitHashProbeBody(rKey, rVal, rCap, rMask, rKeys, rSums, rCnts, rSlot, rStep, rOutCnt uint32, isMinMax, hasCol2 bool, gc2 uint32) int {
 	probeHead := a.pos()
 	a.ldrIdx8(a64TmpA, rCnts, rSlot)
 	emptyBranch := a.pos()
 	a.cbz(a64TmpA, 0)
 	a.ldrIdx8(a64TmpB, rKeys, rSlot)
 	a.cmp(a64TmpB, rKey)
-	matchBranch := a.pos()
-	a.bCond(a64CondEQ, 0)
+	var matchBranch, missKey1 int
+	if hasCol2 {
+		missKey1 = a.pos()
+		a.bCond(a64CondNE, 0)
+		// Preserve a64TmpA (HashCounts[slot]) while checking HashKeys2[slot] == k2.
+		a.ldrOff(a64TmpB, a64Args, offHashKeys2Ptr)
+		a.ldrIdx8(a64TmpB, a64TmpB, rSlot)
+		a.ldrOff(a64TmpC, a64Args, offCols+gc2*8)
+		a.ldrIdx8(a64TmpC, a64TmpC, a64Row)
+		a.cmp(a64TmpB, a64TmpC)
+		matchBranch = a.pos()
+		a.bCond(a64CondEQ, 0)
+		a.patchBCond(missKey1, a64CondNE, a.pos())
+		if rMask == a64TmpC {
+			a.subImm(a64TmpC, rCap, 1)
+		}
+	} else {
+		matchBranch = a.pos()
+		a.bCond(a64CondEQ, 0)
+	}
 	a.addImm(rSlot, rSlot, 1)
 	a.and(rSlot, rSlot, rMask)
 	a.addImm(rStep, rStep, 1)
@@ -66,10 +85,16 @@ func (a *a64Asm) emitHashProbeBody(rKey, rVal, rCap, rMask, rKeys, rSums, rCnts,
 	jmpDone1 := a.pos()
 	a.b(0)
 
-	// Empty slot: insert (key, val, count=1[, min=val, max=val]), bump HashGroups
+	// Empty slot: insert (key[, key2], val, count=1[, min=val, max=val]), bump HashGroups
 	// and record touched slot index when HashTouchedPtr != 0 && HashTouchedLen < HashTouchedCap.
 	a.patchCBZ(emptyBranch, a64TmpA, a.pos())
 	a.strIdx8(rKey, rKeys, rSlot)
+	if hasCol2 {
+		a.ldrOff(a64TmpB, a64Args, offHashKeys2Ptr)
+		a.ldrOff(a64TmpC, a64Args, offCols+gc2*8)
+		a.ldrIdx8(a64TmpC, a64TmpC, a64Row)
+		a.strIdx8(a64TmpC, a64TmpB, rSlot)
+	}
 	a.strIdx8(rVal, rSums, rSlot)
 	a.movZ(a64TmpA, 1, 0)
 	a.strIdx8(a64TmpA, rCnts, rSlot)
@@ -127,19 +152,29 @@ func (a *a64Asm) emitHashProbeBody(rKey, rVal, rCap, rMask, rKeys, rSums, rCnts,
 	return done
 }
 
-func (a *a64Asm) emitHashProbe(rKey, rVal, rCap, rMask, rKeys, rSums, rCnts, rSlot, rStep, rOutCnt uint32, isMinMax bool) int {
-	a.emitSplitMix64(rSlot, rKey, a64TmpA, a64TmpB)
+func (a *a64Asm) emitHashProbe(rKey, rVal, rCap, rMask, rKeys, rSums, rCnts, rSlot, rStep, rOutCnt uint32, isMinMax, hasCol2 bool, gc2 uint32) int {
+	if hasCol2 {
+		a.ldrOff(a64TmpB, a64Args, offCols+gc2*8)
+		a.ldrIdx8(rSlot, a64TmpB, a64Row)
+		a.emitSplitMix64(rSlot, rSlot, a64TmpA, a64TmpB)
+		a.eor(rSlot, rKey, rSlot)
+		a.emitSplitMix64(rSlot, rSlot, a64TmpA, a64TmpB)
+	} else {
+		a.emitSplitMix64(rSlot, rKey, a64TmpA, a64TmpB)
+	}
 	a.and(rSlot, rSlot, rMask)
 	a.movZ(rStep, 0, 0)
-	return a.emitHashProbeBody(rKey, rVal, rCap, rMask, rKeys, rSums, rCnts, rSlot, rStep, rOutCnt, isMinMax)
+	return a.emitHashProbeBody(rKey, rVal, rCap, rMask, rKeys, rSums, rCnts, rSlot, rStep, rOutCnt, isMinMax, hasCol2, gc2)
 }
 
 // emitARM64HashFast hoists all column and hash-table pointers into X8..X13 for
-// zero-null unfiltered GROUP BY key SUM(val) with zero spills and zero args
-// reloads inside the outer loop.
+// zero-null unfiltered GROUP BY key[, key2] SUM(val) with PRFM lookahead, zero
+// spills, and zero args reloads on the 1-col hot path.
 func (vp *VerifiedProgram) emitARM64HashFast() ([]uint32, []byte, error) {
 	p := &vp.Program
 	gc := uint32(p.GroupCol)
+	hasCol2 := p.HasGroupCol2
+	gc2 := uint32(p.GroupCol2)
 	vc := uint32(p.Nodes[p.ValueNode].Col)
 
 	const (
@@ -168,20 +203,48 @@ func (vp *VerifiedProgram) emitARM64HashFast() ([]uint32, []byte, error) {
 	a.movZ(a64Row, 0, 0)
 
 	loopHead := a.pos()
+	// PRFM PLDL1KEEP lookahead for row+8 hash bucket when row+8 < count.
+	a.addImm(a64TmpA, a64Row, 8)
+	a.cmp(a64TmpA, a64Count)
+	skipPref := a.pos()
+	a.bCond(a64CondHS, 0)
+	if hasCol2 {
+		a.ldrOff(a64TmpC, a64Args, offCols+gc2*8)
+		a.ldrIdx8(rSlot, a64TmpC, a64TmpA)
+		a.ldrIdx8(rVal, rGrpCol, a64TmpA)
+		a.emitSplitMix64(rSlot, rSlot, a64TmpA, a64TmpB)
+		a.eor(rSlot, rVal, rSlot)
+		a.emitSplitMix64(rSlot, rSlot, a64TmpA, a64TmpB)
+	} else {
+		a.ldrIdx8(rStep, rGrpCol, a64TmpA)
+		a.emitSplitMix64(rSlot, rStep, a64TmpA, a64TmpB)
+	}
+	a.subImm(a64TmpC, rCap, 1)
+	a.and(rSlot, rSlot, a64TmpC)
+	a.prfmIdx8(rCnts, rSlot)
+	a.patchBCond(skipPref, a64CondHS, a.pos())
+
 	a.ldrIdx8(rKey, rGrpCol, a64Row)
+	if hasCol2 {
+		a.ldrOff(a64TmpC, a64Args, offCols+gc2*8)
+		a.ldrIdx8(rSlot, a64TmpC, a64Row)
+		a.emitSplitMix64(rSlot, rSlot, a64TmpA, a64TmpB)
+		a.eor(rSlot, rKey, rSlot)
+		a.emitSplitMix64(rSlot, rSlot, a64TmpA, a64TmpB)
+	} else {
+		a.emitSplitMix64(rSlot, rKey, a64TmpA, a64TmpB)
+	}
 	if vc == gc {
 		a.orr(rVal, a64XZR, rKey)
 	} else {
 		a.ldrOff(a64TmpC, a64Args, offCols+vc*8)
 		a.ldrIdx8(rVal, a64TmpC, a64Row)
 	}
-
-	a.emitSplitMix64(rSlot, rKey, a64TmpA, a64TmpB)
 	a.subImm(a64TmpC, rCap, 1) // rMask = rCap - 1 in parallel; frees X10 for rOutCnt!
 	a.and(rSlot, rSlot, a64TmpC)
 	a.movZ(rStep, 0, 0)
 
-	a.emitHashProbeBody(rKey, rVal, rCap, a64TmpC, rKeys, rSums, rCnts, rSlot, rStep, rOutCnt, p.Sink == SinkHashGroupMinMaxSumCount)
+	a.emitHashProbeBody(rKey, rVal, rCap, a64TmpC, rKeys, rSums, rCnts, rSlot, rStep, rOutCnt, p.Sink == SinkHashGroupMinMaxSumCount, hasCol2, gc2)
 
 	a.addImm(a64Row, a64Row, 1)
 	a.cmp(a64Row, a64Count)
@@ -230,7 +293,7 @@ func (vp *VerifiedProgram) emitARM64HashGeneral() ([]uint32, []byte, error) {
 		}
 	}
 
-	skipFiltNull, skipFiltFalse, skipValNull, skipGrpNull := -1, -1, -1, -1
+	skipFiltNull, skipFiltFalse, skipValNull, skipGrpNull, skipGrpNull2 := -1, -1, -1, -1, -1
 	if p.FilterNode >= 0 {
 		a.getNull(a64TmpA, p.FilterNode)
 		skipFiltNull = a.pos()
@@ -244,13 +307,30 @@ func (vp *VerifiedProgram) emitARM64HashGeneral() ([]uint32, []byte, error) {
 	a.cbnz(a64TmpA, 0)
 
 	gc := uint32(p.GroupCol)
+	hasCol2 := p.HasGroupCol2
+	gc2 := uint32(p.GroupCol2)
 	skipGrpNull = a.spillEmitGroupNullCheck(gc)
+	if hasCol2 {
+		skipGrpNull2 = a.spillEmitGroupNullCheck(gc2)
+	}
 
 	// Both null checks passed: X6 (rKey) and X7 (rVal) are free.
 	a.ldrOff(a64TmpB, a64Args, offCols+gc*8)
 	a.ldrIdx8(a64NullLo, a64TmpB, a64Row)
-	a.spillLoadNode(a64NullHi, p.ValueNode)
-	a.emitHashProbe(a64NullLo, a64NullHi, rCap, rMask, rKeys, rSums, rCnts, rSlot, rStep, rOutCnt, p.Sink == SinkHashGroupMinMaxSumCount)
+	if hasCol2 {
+		a.ldrOff(a64TmpB, a64Args, offCols+gc2*8)
+		a.ldrIdx8(rSlot, a64TmpB, a64Row)
+		a.emitSplitMix64(rSlot, rSlot, a64TmpA, a64TmpB)
+		a.eor(rSlot, a64NullLo, rSlot)
+		a.emitSplitMix64(rSlot, rSlot, a64TmpA, a64TmpB)
+		a.and(rSlot, rSlot, rMask)
+		a.spillLoadNode(a64NullHi, p.ValueNode)
+		a.movZ(rStep, 0, 0)
+		a.emitHashProbeBody(a64NullLo, a64NullHi, rCap, rMask, rKeys, rSums, rCnts, rSlot, rStep, rOutCnt, p.Sink == SinkHashGroupMinMaxSumCount, true, gc2)
+	} else {
+		a.spillLoadNode(a64NullHi, p.ValueNode)
+		a.emitHashProbe(a64NullLo, a64NullHi, rCap, rMask, rKeys, rSums, rCnts, rSlot, rStep, rOutCnt, p.Sink == SinkHashGroupMinMaxSumCount, false, 0)
+	}
 
 	nextRow := a.pos()
 	if skipFiltNull >= 0 {
@@ -264,6 +344,9 @@ func (vp *VerifiedProgram) emitARM64HashGeneral() ([]uint32, []byte, error) {
 	}
 	if skipGrpNull >= 0 {
 		a.patchCBNZ(skipGrpNull, a64TmpA, nextRow)
+	}
+	if skipGrpNull2 >= 0 {
+		a.patchCBNZ(skipGrpNull2, a64TmpA, nextRow)
 	}
 
 	a.addImm(a64Row, a64Row, 1)
@@ -422,6 +505,15 @@ func VerifyARM64HashCode(words []uint32) error {
 					return err
 				}
 				e.clobMask = 1 << rd
+			}
+			e.hasDeref = true
+			e.derefBase = rn
+		case (w & 0xFFE0FC00) == 0xF8A07800: // PRFM PLDL1KEEP, [Xn, Xm, LSL #3]
+			if rd != 0 {
+				return fmt.Errorf("%w: pc=%d PRFM invalid prfop %d (only PLDL1KEEP=0 allowed)", ErrVerifyRejected, pc, rd)
+			}
+			if rn >= 16 || rm >= 16 {
+				return fmt.Errorf("%w: pc=%d PRFM invalid regs X%d, X%d", ErrVerifyRejected, pc, rn, rm)
 			}
 			e.hasDeref = true
 			e.derefBase = rn

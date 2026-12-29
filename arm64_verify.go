@@ -393,15 +393,27 @@ func VerifyARM64Code(words []uint32) error {
 		case (w&0xFFE0FC00) == 0x4EE08400 ||
 			(w&0xFFE0FC00) == 0x6EE08400 ||
 			(w&0xFFE0FC00) == 0x6EE08C00 ||
+			(w&0xFFE0FC00) == 0x4EE08C00 || // CMTST.2D
 			(w&0xFFE0FC00) == 0x4EE03400 ||
 			(w&0xFFE0FC00) == 0x4EE03C00 || // CMGE.2D
 			(w&0xFFE0FC00) == 0x6EE03C00 || // CMHS.2D
 			(w&0xFFE0FC00) == 0x4E201C00 ||
+			(w&0xFFE0FC00) == 0x4E601C00 || // BIC.16B
 			(w&0xFFE0FC00) == 0x4EA01C00 ||
 			(w&0xFFE0FC00) == 0x6E201C00 ||
 			(w&0xFFE0FC00) == 0x6E601C00:
 			if !isAllowedARM64VReg(rd) || !isAllowedARM64VReg(rn) || !isAllowedARM64VReg(rm) {
 				return fmt.Errorf("%w: pc=%d NEON op touches forbidden reg V%d/V%d/V%d (only V0..V7, V16..V31 allowed)", ErrVerifyRejected, pc, rd, rn, rm)
+			}
+
+		// NEON 2D immediate shifts strictly on caller-saved V0..V7, V16..V31: SHL.2D #imm, SSHR.2D #imm
+		// Require 1 <= shift <= 63 (immh=1xxx with non-zero immb; rejects shift==0 and invalid immh).
+		case (w&0xFFC0FC00) == 0x4F405400 || (w&0xFFC0FC00) == 0x4F400400:
+			if !isAllowedARM64VReg(rd) || !isAllowedARM64VReg(rn) {
+				return fmt.Errorf("%w: pc=%d NEON shift touches forbidden reg V%d/V%d (only V0..V7, V16..V31 allowed)", ErrVerifyRejected, pc, rd, rn)
+			}
+			if ((w >> 16) & 63) == 0 {
+				return fmt.Errorf("%w: pc=%d NEON shift immediate must be in 1..63", ErrVerifyRejected, pc)
 			}
 
 		// NEON 2D/16B unary vector ops strictly on caller-saved V0..V7, V16..V31: NOT.16B, NEG.2D, ABS.2D

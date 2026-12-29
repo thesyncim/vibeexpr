@@ -31,15 +31,17 @@ func (vp *VerifiedProgram) EmitARM64MultiAgg() ([]uint32, []byte, []byte, error)
 }
 
 // isNEONMultiAggEligible reports whether vp can run on the 24-reg ARM64 NEON
-// fused single-pass multi-aggregate kernel (14 DAG regs + vScr + vCnt + 8 agg accumulators).
+// fused single-pass multi-aggregate kernel with dynamic agg-register packing
+// (len(nodes) + activeAggRegs <= 22, reserving vScr and vCnt).
 func (vp *VerifiedProgram) isNEONMultiAggEligible() bool {
 	if vp == nil || vp.Program.Sink != SinkMultiAgg || vp.UsesF64 {
 		return false
 	}
 	p := &vp.Program
-	if len(p.Aggs) == 0 || len(p.Aggs) > 8 || len(p.Nodes) > 14 || p.NumCols > 8 {
+	if len(p.Aggs) == 0 || len(p.Aggs) > MaxAggs {
 		return false
 	}
+	activeAggs := 0
 	for _, agg := range p.Aggs {
 		switch agg.Op {
 		case AggCount:
@@ -47,9 +49,13 @@ func (vp *VerifiedProgram) isNEONMultiAggEligible() bool {
 				return false
 			}
 		case AggSumI64, AggMinI64, AggMaxI64:
+			activeAggs++
 		default:
 			return false
 		}
+	}
+	if len(p.Nodes)+activeAggs > 22 {
+		return false
 	}
 	for _, n := range p.Nodes {
 		switch n.Op {
@@ -57,6 +63,10 @@ func (vp *VerifiedProgram) isNEONMultiAggEligible() bool {
 			OpAdd, OpSub, OpBitAnd, OpBitOr, OpBitXor,
 			OpNeg, OpAbs, OpEq, OpNe, OpLt, OpLe, OpGt, OpGe,
 			OpAnd, OpOr, OpNot, OpSelect, OpBetween:
+		case OpShl, OpShr:
+			if n.B < 0 || int(n.B) >= len(p.Nodes) || p.Nodes[n.B].Op != OpConstI64 {
+				return false
+			}
 		default:
 			return false
 		}
@@ -72,40 +82,92 @@ func (vp *VerifiedProgram) emitARM64MultiAggNEON() ([]uint32, []byte, error) {
 	nodes := p.Nodes
 	var a a64Asm
 
-	// Register layout:
-	//   V0..V7, V16..V21 = 14 DAG value registers (one per node)
-	//   V22 = vScr (masked add / min / max scratch)
-	//   V23 = vCnt (shared matched-row vector count, negated lanes)
-	//   V24..V31 = per-aggregate vector accumulators (up to MaxAggs=8)
-	//   X8..X15 = column base pointers for cols 0..NumCols-1
+	// Dynamic register layout within a64VecPool[0..23]:
+	//   [0 .. len(nodes)-1] = DAG value registers (one per node)
+	//   [len(nodes) ..]     = primary per-agg accumulators, plus optional dual accumulators
+	//                         when len(nodes) + 2*activeAggs <= 22 (4-row unrolled loop),
+	//                         plus optional vCnt2 if room remains.
+	//   [22] = V30 (vScr: masked add / min / max scratch)
+	//   [23] = V31 (vCnt: shared matched-row vector count, negated lanes)
 	nodeVReg := func(idx int) uint32 {
-		if idx < 8 {
-			return uint32(idx)
-		}
-		return uint32(16 + (idx - 8))
+		return a64VecPool[idx]
 	}
 	const (
-		vScr    uint32 = 22
-		vCnt    uint32 = 23
-		vAgg0   uint32 = 24
-		vTmpB   uint32 = 21 // only used after DAG loop if len(nodes) <= 13; otherwise scalar spill handles constants
+		vScr    uint32 = 30
+		vCnt    uint32 = 31
 		rAggPtr uint32 = 8
 		rOutCnt uint32 = 9
 	)
+	activeAggs := 0
+	for _, agg := range p.Aggs {
+		if agg.Op != AggCount {
+			activeAggs++
+		}
+	}
+	dual := len(nodes)+2*activeAggs <= 22
+	var vAgg1 [MaxAggs]uint32
+	var vAgg2 [MaxAggs]uint32
+	nextPool := len(nodes)
+	for ai, agg := range p.Aggs {
+		if agg.Op == AggCount {
+			continue
+		}
+		vAgg1[ai] = a64VecPool[nextPool]
+		nextPool++
+	}
+	if dual {
+		for ai, agg := range p.Aggs {
+			if agg.Op == AggCount {
+				continue
+			}
+			vAgg2[ai] = a64VecPool[nextPool]
+			nextPool++
+		}
+	}
+	vCnt2 := int8(-1)
+	if dual && p.FilterNode >= 0 && nextPool < 22 {
+		vCnt2 = int8(a64VecPool[nextPool])
+		nextPool++
+	}
+
+	// Dynamic GPR hoisting: hoist up to 8 active columns into X8..X15.
+	var usedCols [MaxCols]bool
+	for _, n := range nodes {
+		if n.Op == OpColRef {
+			usedCols[n.Col] = true
+		}
+	}
+	var colReg [MaxCols]int8
+	for c := range colReg {
+		colReg[c] = -1
+	}
+	nextColGPR := uint32(8)
+	for c := range p.NumCols {
+		if usedCols[c] && nextColGPR < 16 {
+			colReg[c] = int8(nextColGPR)
+			nextColGPR++
+		}
+	}
 
 	a.ldrOff(a64Count, a64Args, offRowCount)
 	earlyRet := a.pos()
 	a.cbz(a64Count, 0)
 	a.movZ(a64Row, 0, 0)
 
-	// Skip vector loop if fewer than 2 rows.
-	a.cmpImm(a64Count, 2)
+	// Skip vector loop if fewer than minVecRows (4 for dual-acc unroll, 2 otherwise).
+	minVecRows := uint32(2)
+	if dual {
+		minVecRows = 4
+	}
+	a.cmpImm(a64Count, minVecRows)
 	skipVec := a.pos()
 	a.bCond(a64CondLT, 0)
 
-	// Load column base pointers into X8..X(8+NumCols-1).
+	// Load hoisted column base pointers into X8..X15.
 	for c := range p.NumCols {
-		a.ldrOff(uint32(8+c), a64Args, offCols+uint32(c)*8)
+		if colReg[c] >= 0 {
+			a.ldrOff(uint32(colReg[c]), a64Args, offCols+uint32(c)*8)
+		}
 	}
 	// Hoist constant & runtime parameter broadcasts outside loop.
 	for i, n := range nodes {
@@ -122,9 +184,11 @@ func (vp *VerifiedProgram) emitARM64MultiAggNEON() ([]uint32, []byte, error) {
 
 	// Initialize shared count and per-agg accumulators.
 	a.neonEor16B(vCnt, vCnt, vCnt)
-	for ai, agg := range p.Aggs {
-		va := vAgg0 + uint32(ai)
-		switch agg.Op {
+	if vCnt2 >= 0 {
+		a.neonEor16B(uint32(vCnt2), uint32(vCnt2), uint32(vCnt2))
+	}
+	initAgg := func(va uint32, op AggOp) {
+		switch op {
 		case AggSumI64:
 			a.neonEor16B(va, va, va)
 		case AggMinI64:
@@ -135,111 +199,180 @@ func (vp *VerifiedProgram) emitARM64MultiAggNEON() ([]uint32, []byte, error) {
 			a.dup2D(va, a64TmpA)
 		}
 	}
+	for ai, agg := range p.Aggs {
+		if agg.Op == AggCount {
+			continue
+		}
+		initAgg(vAgg1[ai], agg.Op)
+		if dual {
+			initAgg(vAgg2[ai], agg.Op)
+		}
+	}
 
-	// Main 2-wide NEON loop.
+	emitPair := func(rowOff uint32, useSecond bool) {
+		for i, n := range nodes {
+			vd := nodeVReg(i)
+			switch n.Op {
+			case OpConstI64, OpParamI64:
+				// Already hoisted outside loop.
+			case OpColRef:
+				if r := colReg[n.Col]; r >= 0 {
+					a.addLSL(a64TmpA, uint32(r), a64Row, 3)
+				} else {
+					a.ldrOff(a64TmpA, a64Args, offCols+uint32(n.Col)*8)
+					a.addLSL(a64TmpA, a64TmpA, a64Row, 3)
+				}
+				a.ldrQOff(vd, a64TmpA, rowOff*8)
+			case OpAdd:
+				a.neonAdd2D(vd, nodeVReg(int(n.A)), nodeVReg(int(n.B)))
+			case OpSub:
+				a.neonSub2D(vd, nodeVReg(int(n.A)), nodeVReg(int(n.B)))
+			case OpBitAnd, OpAnd:
+				a.neonAnd16B(vd, nodeVReg(int(n.A)), nodeVReg(int(n.B)))
+			case OpBitOr, OpOr:
+				a.neonOrr16B(vd, nodeVReg(int(n.A)), nodeVReg(int(n.B)))
+			case OpBitXor:
+				a.neonEor16B(vd, nodeVReg(int(n.A)), nodeVReg(int(n.B)))
+			case OpShl, OpShr:
+				va := nodeVReg(int(n.A))
+				sh := uint32(uint64(nodes[n.B].Imm) & 63)
+				if sh == 0 {
+					if vd != va {
+						a.neonOrr16B(vd, va, va)
+					}
+				} else if n.Op == OpShl {
+					a.neonShl2DImm(vd, va, sh)
+				} else {
+					a.neonSshr2DImm(vd, va, sh)
+				}
+			case OpNeg:
+				a.neonNeg2D(vd, nodeVReg(int(n.A)))
+			case OpAbs:
+				a.neonAbs2D(vd, nodeVReg(int(n.A)))
+			case OpNot:
+				a.neonNot16B(vd, nodeVReg(int(n.A)))
+			case OpEq:
+				a.neonCmeq2D(vd, nodeVReg(int(n.A)), nodeVReg(int(n.B)))
+			case OpNe:
+				a.neonCmeq2D(vd, nodeVReg(int(n.A)), nodeVReg(int(n.B)))
+				a.neonNot16B(vd, vd)
+			case OpGt:
+				a.neonCmgt2D(vd, nodeVReg(int(n.A)), nodeVReg(int(n.B)))
+			case OpLt:
+				a.neonCmgt2D(vd, nodeVReg(int(n.B)), nodeVReg(int(n.A)))
+			case OpGe:
+				a.neonCmge2D(vd, nodeVReg(int(n.A)), nodeVReg(int(n.B)))
+			case OpLe:
+				a.neonCmge2D(vd, nodeVReg(int(n.B)), nodeVReg(int(n.A)))
+			case OpSelect:
+				a.neonOrr16B(vd, nodeVReg(int(n.A)), nodeVReg(int(n.A)))
+				a.neonBsl16B(vd, nodeVReg(int(n.B)), nodeVReg(int(n.C)))
+			case OpBetween:
+				va := nodeVReg(int(n.A))
+				vb := nodeVReg(int(n.B))
+				vc := nodeVReg(int(n.C))
+				a.neonCmge2D(vScr, vc, va)
+				a.neonCmge2D(vd, va, vb)
+				a.neonAnd16B(vd, vd, vScr)
+			}
+		}
+
+		curCnt := vCnt
+		if useSecond && vCnt2 >= 0 {
+			curCnt = uint32(vCnt2)
+		}
+		if p.FilterNode >= 0 {
+			vf := nodeVReg(p.FilterNode)
+			a.neonSub2D(curCnt, curCnt, vf)
+			for ai, agg := range p.Aggs {
+				if agg.Op == AggCount {
+					continue
+				}
+				va := vAgg1[ai]
+				if useSecond {
+					va = vAgg2[ai]
+				}
+				vv := nodeVReg(int(agg.ValueNode))
+				switch agg.Op {
+				case AggSumI64:
+					a.neonAnd16B(vScr, vf, vv)
+					a.neonAdd2D(va, va, vScr)
+				case AggMinI64:
+					a.neonCmgt2D(vScr, va, vv)
+					a.neonAnd16B(vScr, vScr, vf)
+					a.neonBsl16B(vScr, vv, va)
+					a.neonOrr16B(va, vScr, vScr)
+				case AggMaxI64:
+					a.neonCmgt2D(vScr, vv, va)
+					a.neonAnd16B(vScr, vScr, vf)
+					a.neonBsl16B(vScr, vv, va)
+					a.neonOrr16B(va, vScr, vScr)
+				}
+			}
+		} else {
+			for ai, agg := range p.Aggs {
+				if agg.Op == AggCount {
+					continue
+				}
+				va := vAgg1[ai]
+				if useSecond {
+					va = vAgg2[ai]
+				}
+				vv := nodeVReg(int(agg.ValueNode))
+				switch agg.Op {
+				case AggSumI64:
+					a.neonAdd2D(va, va, vv)
+				case AggMinI64:
+					a.neonCmgt2D(vScr, va, vv)
+					a.neonBsl16B(vScr, vv, va)
+					a.neonOrr16B(va, vScr, vScr)
+				case AggMaxI64:
+					a.neonCmgt2D(vScr, vv, va)
+					a.neonBsl16B(vScr, vv, va)
+					a.neonOrr16B(va, vScr, vScr)
+				}
+			}
+		}
+	}
+
+	// Main vector loop: 4-row unrolled dual-acc when register budget permits, else 2-row.
 	vecHead := a.pos()
-	for i, n := range nodes {
-		vd := nodeVReg(i)
-		switch n.Op {
-		case OpConstI64, OpParamI64:
-			// Already hoisted outside loop.
-		case OpColRef:
-			a.addLSL(a64TmpA, uint32(8+int(n.Col)), a64Row, 3)
-			a.ldrQOff(vd, a64TmpA, 0)
-		case OpAdd:
-			a.neonAdd2D(vd, nodeVReg(int(n.A)), nodeVReg(int(n.B)))
-		case OpSub:
-			a.neonSub2D(vd, nodeVReg(int(n.A)), nodeVReg(int(n.B)))
-		case OpBitAnd, OpAnd:
-			a.neonAnd16B(vd, nodeVReg(int(n.A)), nodeVReg(int(n.B)))
-		case OpBitOr, OpOr:
-			a.neonOrr16B(vd, nodeVReg(int(n.A)), nodeVReg(int(n.B)))
-		case OpBitXor:
-			a.neonEor16B(vd, nodeVReg(int(n.A)), nodeVReg(int(n.B)))
-		case OpNeg:
-			a.neonNeg2D(vd, nodeVReg(int(n.A)))
-		case OpAbs:
-			a.neonAbs2D(vd, nodeVReg(int(n.A)))
-		case OpNot:
-			a.neonNot16B(vd, nodeVReg(int(n.A)))
-		case OpEq:
-			a.neonCmeq2D(vd, nodeVReg(int(n.A)), nodeVReg(int(n.B)))
-		case OpNe:
-			a.neonCmeq2D(vd, nodeVReg(int(n.A)), nodeVReg(int(n.B)))
-			a.neonNot16B(vd, vd)
-		case OpGt:
-			a.neonCmgt2D(vd, nodeVReg(int(n.A)), nodeVReg(int(n.B)))
-		case OpLt:
-			a.neonCmgt2D(vd, nodeVReg(int(n.B)), nodeVReg(int(n.A)))
-		case OpGe:
-			a.neonCmge2D(vd, nodeVReg(int(n.A)), nodeVReg(int(n.B)))
-		case OpLe:
-			a.neonCmge2D(vd, nodeVReg(int(n.B)), nodeVReg(int(n.A)))
-		case OpSelect:
-			a.neonOrr16B(vd, nodeVReg(int(n.A)), nodeVReg(int(n.A)))
-			a.neonBsl16B(vd, nodeVReg(int(n.B)), nodeVReg(int(n.C)))
-		case OpBetween:
-			va := nodeVReg(int(n.A))
-			vb := nodeVReg(int(n.B))
-			vc := nodeVReg(int(n.C))
-			a.neonCmge2D(vScr, vc, va)
-			a.neonCmge2D(vd, va, vb)
-			a.neonAnd16B(vd, vd, vScr)
-		}
-	}
-
-	if p.FilterNode >= 0 {
-		vf := nodeVReg(p.FilterNode)
-		a.neonSub2D(vCnt, vCnt, vf)
-		for ai, agg := range p.Aggs {
-			if agg.Op == AggCount {
-				continue
-			}
-			va := vAgg0 + uint32(ai)
-			vv := nodeVReg(int(agg.ValueNode))
-			switch agg.Op {
-			case AggSumI64:
-				a.neonAnd16B(vScr, vf, vv)
-				a.neonAdd2D(va, va, vScr)
-			case AggMinI64:
-				a.neonCmgt2D(vScr, va, vv)
-				a.neonAnd16B(vScr, vScr, vf)
-				a.neonBsl16B(vScr, vv, va)
-				a.neonOrr16B(va, vScr, vScr)
-			case AggMaxI64:
-				a.neonCmgt2D(vScr, vv, va)
-				a.neonAnd16B(vScr, vScr, vf)
-				a.neonBsl16B(vScr, vv, va)
-				a.neonOrr16B(va, vScr, vScr)
-			}
-		}
+	emitPair(0, false)
+	if dual {
+		emitPair(2, true)
+		a.addImm(a64Row, a64Row, 4)
+		a.addImm(a64TmpA, a64Row, 3)
 	} else {
-		// Unfiltered: add 2 per iteration to vCnt[0] lazily via X5? Simpler: neonSub2D using all-ones? No, just track count = a64Row after loop!
-		for ai, agg := range p.Aggs {
-			if agg.Op == AggCount {
-				continue
-			}
-			va := vAgg0 + uint32(ai)
-			vv := nodeVReg(int(agg.ValueNode))
-			switch agg.Op {
-			case AggSumI64:
-				a.neonAdd2D(va, va, vv)
-			case AggMinI64:
-				a.neonCmgt2D(vScr, va, vv)
-				a.neonBsl16B(vScr, vv, va)
-				a.neonOrr16B(va, vScr, vScr)
-			case AggMaxI64:
-				a.neonCmgt2D(vScr, vv, va)
-				a.neonBsl16B(vScr, vv, va)
-				a.neonOrr16B(va, vScr, vScr)
-			}
-		}
+		a.addImm(a64Row, a64Row, 2)
+		a.addImm(a64TmpA, a64Row, 1)
 	}
-
-	a.addImm(a64Row, a64Row, 2)
-	a.addImm(a64TmpA, a64Row, 1)
 	a.cmp(a64TmpA, a64Count)
 	a.bCond(a64CondLT, vecHead-a.pos())
+
+	// Merge dual accumulators before horizontal flush.
+	if dual {
+		if vCnt2 >= 0 {
+			a.neonAdd2D(vCnt, vCnt, uint32(vCnt2))
+		}
+		for ai, agg := range p.Aggs {
+			if agg.Op == AggCount {
+				continue
+			}
+			va1, va2 := vAgg1[ai], vAgg2[ai]
+			switch agg.Op {
+			case AggSumI64:
+				a.neonAdd2D(va1, va1, va2)
+			case AggMinI64:
+				a.neonCmgt2D(vScr, va1, va2)
+				a.neonBsl16B(vScr, va2, va1)
+				a.neonOrr16B(va1, vScr, vScr)
+			case AggMaxI64:
+				a.neonCmgt2D(vScr, va2, va1)
+				a.neonBsl16B(vScr, va2, va1)
+				a.neonOrr16B(va1, vScr, vScr)
+			}
+		}
+	}
 
 	// Horizontal flush into args.MultiAggOutPtr and args.OutCount.
 	if p.FilterNode >= 0 {
@@ -264,7 +397,7 @@ func (vp *VerifiedProgram) emitARM64MultiAggNEON() ([]uint32, []byte, error) {
 	for ai, agg := range p.Aggs {
 		valOff := uint32(ai * 16)
 		cntOff := valOff + 8
-		va := vAgg0 + uint32(ai)
+		va := vAgg1[ai]
 		switch agg.Op {
 		case AggCount:
 			a.ldrOff(a64TmpB, rAggPtr, cntOff)
@@ -312,7 +445,6 @@ func (vp *VerifiedProgram) emitARM64MultiAggNEON() ([]uint32, []byte, error) {
 		}
 	}
 
-	_ = vTmpB
 	tailCheck := a.pos()
 	a.patchCBZ(noVecMatch, a64TmpA, tailCheck)
 	a.patchBCond(skipVec, a64CondLT, tailCheck)
@@ -321,7 +453,7 @@ func (vp *VerifiedProgram) emitARM64MultiAggNEON() ([]uint32, []byte, error) {
 	skipTail := a.pos()
 	a.bCond(a64CondGE, 0)
 
-	// Scalar tail (at most 1 trailing row).
+	// Scalar tail (0..3 trailing rows for dual-acc, 0..1 otherwise).
 	a.ldrOff(rAggPtr, a64Args, offMultiAggOutPtr)
 	a.ldrOff(rOutCnt, a64Args, offOutCount)
 	a.movZ(a64NullLo, 0, 0)

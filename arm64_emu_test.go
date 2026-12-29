@@ -533,6 +533,13 @@ func runARM64EmuMem(words []uint32, m a64EmuMemIF) error {
 			if err := m.writeU32(getX(rn)+(getX(rm)<<2), uint32(getX(rd))); err != nil {
 				return err
 			}
+		case (w & 0xFFE0FC00) == 0xF8A07800: // PRFM PLDL1KEEP, [Xn, Xm, LSL #3]
+			if rd != 0 || rn >= 16 || rm >= 16 {
+				return fmt.Errorf("sandbox trap: invalid PRFM at pc=%d (%#08x)", pc, w)
+			}
+			if _, err := m.readU64(getX(rn) + (getX(rm) << 3)); err != nil {
+				return fmt.Errorf("PRFM bounds check failed at pc=%d: %w", pc, err)
+			}
 		case (w & 0xFFC00000) == 0x3DC00000: // LDR Qd, [Xn, #uimm*16]
 			if err := checkV(rd); err != nil {
 				return err
@@ -852,6 +859,23 @@ func runARM64EmuMem(words []uint32, m a64EmuMemIF) error {
 					v[rd][l] = 0
 				}
 			}
+		case (w & 0xFFE0FC00) == 0x4EE08C00: // CMTST.2D
+			if err := checkV(rd); err != nil {
+				return err
+			}
+			if err := checkV(rn); err != nil {
+				return err
+			}
+			if err := checkV(rm); err != nil {
+				return err
+			}
+			for l := range 2 {
+				if (v[rn][l] & v[rm][l]) != 0 {
+					v[rd][l] = ^uint64(0)
+				} else {
+					v[rd][l] = 0
+				}
+			}
 		case (w & 0xFFE0FC00) == 0x4EE03400: // CMGT.2D
 			if err := checkV(rd); err != nil {
 				return err
@@ -947,6 +971,45 @@ func runARM64EmuMem(words []uint32, m a64EmuMemIF) error {
 			}
 			v[rd][0] = v[rn][0] & v[rm][0]
 			v[rd][1] = v[rn][1] & v[rm][1]
+		case (w & 0xFFE0FC00) == 0x4E601C00: // BIC.16B
+			if err := checkV(rd); err != nil {
+				return err
+			}
+			if err := checkV(rn); err != nil {
+				return err
+			}
+			if err := checkV(rm); err != nil {
+				return err
+			}
+			v[rd][0] = v[rn][0] &^ v[rm][0]
+			v[rd][1] = v[rn][1] &^ v[rm][1]
+		case (w & 0xFFC0FC00) == 0x4F405400: // SHL.2D #imm
+			if err := checkV(rd); err != nil {
+				return err
+			}
+			if err := checkV(rn); err != nil {
+				return err
+			}
+			sh := (w >> 16) & 63
+			if sh == 0 {
+				return fmt.Errorf("sandbox trap: SHL.2D shift==0 at pc=%d", pc)
+			}
+			v[rd][0] = v[rn][0] << sh
+			v[rd][1] = v[rn][1] << sh
+		case (w & 0xFFC0FC00) == 0x4F400400: // SSHR.2D #imm
+			if err := checkV(rd); err != nil {
+				return err
+			}
+			if err := checkV(rn); err != nil {
+				return err
+			}
+			immb := (w >> 16) & 63
+			if immb == 0 {
+				return fmt.Errorf("sandbox trap: SSHR.2D invalid immb==0 at pc=%d", pc)
+			}
+			sh := 64 - immb
+			v[rd][0] = uint64(int64(v[rn][0]) >> sh)
+			v[rd][1] = uint64(int64(v[rn][1]) >> sh)
 		case (w & 0xFFE0FC00) == 0x4EA01C00: // ORR.16B
 			if err := checkV(rd); err != nil {
 				return err
