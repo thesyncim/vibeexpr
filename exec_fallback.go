@@ -38,7 +38,14 @@ func (c *CodeCache) CompileBatch(progs ...*Program) ([]*CompiledProgram, error) 
 	return out, nil
 }
 
-func carveOffHeapScratch(_ []byte, _ *PipelineScratch, _, _ int) bool { return false }
+func carveOffHeapScratch(_ []byte, _ *PipelineScratch, _, _ int) bool            { return false }
+func carveOffHeapMultiAggScratch(_ []byte, _ *PipelineScratch, _, _, _ int) bool { return false }
+func carveOffHeapInt128Hash(_ []byte, _ int) ([]Int128, []Int128, []uint64, bool) {
+	return nil, nil, nil, false
+}
+func carveOffHeapStrView16Hash(_ []byte, _ int) ([]StringView16, []int64, []uint64, bool) {
+	return nil, nil, nil, false
+}
 
 // Compile verifies p and returns a pure-Go fallback handle.
 func (c *CodeCache) Compile(p *Program) (*CompiledProgram, error) {

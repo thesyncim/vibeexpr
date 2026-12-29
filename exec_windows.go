@@ -161,6 +161,10 @@ func mapWXBatch(items []batchCodeItem, pageSize int) ([]batchMappedItem, error) 
 }
 
 func carveOffHeapScratch(buf []byte, sc *PipelineScratch, capPow2, topK int) bool {
+	return carveOffHeapMultiAggScratch(buf, sc, capPow2, 0, topK)
+}
+
+func carveOffHeapMultiAggScratch(buf []byte, sc *PipelineScratch, capPow2, maxAggs, topK int) bool {
 	if len(buf) == 0 || sc == nil {
 		return false
 	}
@@ -207,8 +211,62 @@ func carveOffHeapScratch(buf []byte, sc *PipelineScratch, capPow2, topK int) boo
 		sc.TopKIdx = unsafe.Slice((*int32)(pTI), topK)
 		sc.TopKScore = unsafe.Slice((*float64)(pTS), topK)
 	}
+	if capPow2 > 0 && maxAggs > 0 {
+		if maxAggs > MaxAggs {
+			maxAggs = MaxAggs
+		}
+		for i := range maxAggs {
+			pV := take(capPow2 * 8)
+			pC := take(capPow2 * 8)
+			if pV == nil || pC == nil {
+				return false
+			}
+			sc.HashAggVals[i] = unsafe.Slice((*int64)(pV), capPow2)
+			sc.HashAggCounts[i] = unsafe.Slice((*uint64)(pC), capPow2)
+		}
+	}
 	runtime.KeepAlive(buf)
 	return true
+}
+
+func carveOffHeapInt128Hash(buf []byte, capPow2 int) (keys []Int128, sums []Int128, counts []uint64, ok bool) {
+	if len(buf) == 0 || capPow2 <= 0 {
+		return nil, nil, nil, false
+	}
+	baseAddr := uintptr(unsafe.Pointer(&buf[0]))
+	pad := int((16 - (baseAddr & 15)) & 15)
+	keysBytes := capPow2 * 16
+	sumsBytes := capPow2 * 16
+	countsBytes := capPow2 * 8
+	if pad+keysBytes+sumsBytes+countsBytes > len(buf) {
+		return nil, nil, nil, false
+	}
+	base := unsafe.Add(unsafe.Pointer(&buf[0]), pad)
+	keys = unsafe.Slice((*Int128)(base), capPow2)
+	sums = unsafe.Slice((*Int128)(unsafe.Add(base, keysBytes)), capPow2)
+	counts = unsafe.Slice((*uint64)(unsafe.Add(base, keysBytes+sumsBytes)), capPow2)
+	runtime.KeepAlive(buf)
+	return keys, sums, counts, true
+}
+
+func carveOffHeapStrView16Hash(buf []byte, capPow2 int) (keys []StringView16, sums []int64, counts []uint64, ok bool) {
+	if len(buf) == 0 || capPow2 <= 0 {
+		return nil, nil, nil, false
+	}
+	baseAddr := uintptr(unsafe.Pointer(&buf[0]))
+	pad := int((16 - (baseAddr & 15)) & 15)
+	keysBytes := capPow2 * 16
+	sumsBytes := capPow2 * 8
+	countsBytes := capPow2 * 8
+	if pad+keysBytes+sumsBytes+countsBytes > len(buf) {
+		return nil, nil, nil, false
+	}
+	base := unsafe.Add(unsafe.Pointer(&buf[0]), pad)
+	keys = unsafe.Slice((*StringView16)(base), capPow2)
+	sums = unsafe.Slice((*int64)(unsafe.Add(base, keysBytes)), capPow2)
+	counts = unsafe.Slice((*uint64)(unsafe.Add(base, keysBytes+sumsBytes)), capPow2)
+	runtime.KeepAlive(buf)
+	return keys, sums, counts, true
 }
 
 func init() {

@@ -4,8 +4,7 @@ import (
 	"fmt"
 	"math"
 	"math/bits"
-
-	"github.com/thesyncim/vibemem"
+	"runtime"
 )
 
 // pipelineWireMorselRows is the default chunk size for PipelineSinkDirectPGv3.
@@ -106,6 +105,8 @@ type PipelineScratch struct {
 	HashCounts       []uint64
 	HashMins         []int64
 	HashMaxs         []int64
+	HashAggVals      [MaxAggs][]int64
+	HashAggCounts    [MaxAggs][]uint64
 	HashTouched      []uint32
 	hashTouchedValid bool
 	hashTouchedLen   int
@@ -113,7 +114,8 @@ type PipelineScratch struct {
 	TopKScore        []float64
 	EvalIn           EvalInput
 	EvalRes          EvalResult
-	lease            vibemem.Lease
+	leaseBox         *offHeapLeaseBox
+	cleanup          runtime.Cleanup
 	offHeap          bool
 }
 

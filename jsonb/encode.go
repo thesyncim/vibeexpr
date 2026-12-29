@@ -3,8 +3,9 @@ package jsonb
 import (
 	"encoding/binary"
 	"math"
-	"sync"
 	"unicode/utf8"
+
+	"github.com/thesyncim/vibemem/memlife"
 )
 
 const (
@@ -12,18 +13,14 @@ const (
 	maxPooledEncoderBytes = 64 << 10
 )
 
-var encoderPool = sync.Pool{
-	New: func() any { return new(Encoder) },
-}
+var encoderPool = memlife.NewPool(nil, (*Encoder).resetForPool)
 
 func getEncoder() *Encoder {
-	return encoderPool.Get().(*Encoder)
+	return encoderPool.Get()
 }
 
 func putEncoder(e *Encoder) {
-	if e != nil && e.resetForPool() {
-		encoderPool.Put(e)
-	}
+	encoderPool.Put(e)
 }
 
 func (e *Encoder) resetForPool() bool {
