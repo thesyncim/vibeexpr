@@ -178,6 +178,27 @@ func (a *x64Asm) storeIdx8(base, idx, rs uint8) {
 func (a *x64Asm) storeWIdx4(base, idx, rs uint8) {
 	a.emit(rex(0, rs, idx, base), 0x89, modrm(0, rs, 4), (2<<6)|((idx&7)<<3)|(base&7))
 }
+func (a *x64Asm) loadZXByteIdx(rd, base, idx uint8) {
+	a.emit(rex(0, rd, idx, base), 0x0F, 0xB6, modrm(0, rd, 4), ((idx&7)<<3)|(base&7))
+}
+func (a *x64Asm) loadZXWordIdx(rd, base, idx uint8) {
+	a.emit(rex(0, rd, idx, base), 0x0F, 0xB7, modrm(0, rd, 4), (1<<6)|((idx&7)<<3)|(base&7))
+}
+func (a *x64Asm) loadDWordIdx(rd, base, idx uint8) {
+	a.emit(rex(0, rd, idx, base), 0x8B, modrm(0, rd, 4), (2<<6)|((idx&7)<<3)|(base&7))
+}
+func (a *x64Asm) storeBIdx(base, idx, rs uint8) {
+	a.emit(rex(0, rs, idx, base), 0x88, modrm(0, rs, 4), ((idx&7)<<3)|(base&7))
+}
+func (a *x64Asm) bswap64(rd uint8) {
+	a.emit(rex(1, 0, 0, rd), 0x0F, 0xC8+(rd&7))
+}
+func (a *x64Asm) bswap32(rd uint8) {
+	a.emit(rex(0, 0, 0, rd), 0x0F, 0xC8+(rd&7))
+}
+func (a *x64Asm) prefetchT0(base, idx uint8) {
+	a.emit(rex(0, 0, idx, base), 0x0F, 0x18, modrm(0, 1, 4), (3<<6)|((idx&7)<<3)|(base&7))
+}
 func (a *x64Asm) jccRel32(cond uint8) int {
 	a.emit(0x0F, 0x80|cond)
 	pos := len(a.b)

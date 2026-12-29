@@ -16,7 +16,9 @@ func isARM64ArgsPtrOffset(off uint32) bool {
 		off == offHashMaxsPtr ||
 		off == offMultiAggOutPtr ||
 		off == offHashKeys2Ptr ||
-		(off >= offHashAggValsPtr && off < batchArgsSize && off%8 == 0)
+		(off >= offHashAggValsPtr && off < offCompressedCols && off%8 == 0) ||
+		(off >= offCompressedCols && off < offProbeKeysPtr && off%8 == 0) ||
+		off == offProbeKeysPtr || off == offProbeValsPtr || off == offProbeOccupiedPtr
 }
 
 // VerifyARM64Code statically decodes and validates every 32-bit ARM64 instruction
@@ -63,6 +65,8 @@ func VerifyARM64Code(words []uint32) error {
 	}
 
 	backBranches := 0
+	probeBackBranches := 0
+	probeCapSeen := false
 	checkDst := func(pc int, rd uint32, allowXZRFlags bool) error {
 		if allowXZRFlags && rd == 31 {
 			return nil
@@ -252,9 +256,13 @@ func VerifyARM64Code(words []uint32) error {
 					return fmt.Errorf("%w: pc=%d LDR args offset %d out of bounds", ErrVerifyRejected, pc, off)
 				}
 				if isARM64ArgsPtrOffset(off) {
-					ef.isPtrLoad = true
+					ePtr := true
+					ef.isPtrLoad = ePtr
 					ef.dst = rd
 				} else {
+					if off == offProbeCap && rd == a64TmpB {
+						probeCapSeen = true
+					}
 					ef.clobMask = 1 << rd
 				}
 			} else {
@@ -314,13 +322,42 @@ func VerifyARM64Code(words []uint32) error {
 			ef.derefBase = rn
 			ef.clobMask = 1 << rd
 
-		// STR Xt, [Xn, Xm, LSL #3] or STR Wt, [Xn, Xm, LSL #2]
-		case (w&0xFFE0FC00) == 0xF8207800 || (w&0xFFE0FC00) == 0xB8207800:
+		// STR Xt, [Xn, Xm, LSL #3] or STR Wt, [Xn, Xm, LSL #2] or STRB Wt, [Xn, Xm] or STRH Wt, [Xn, Xm, LSL #1]
+		case (w&0xFFE0FC00) == 0xF8207800 || (w&0xFFE0FC00) == 0xB8207800 ||
+			(w&0xFFE0FC00) == 0x38206800 || (w&0xFFE0FC00) == 0x78207800:
 			if rn < a64TmpA || rn >= 16 {
 				return fmt.Errorf("%w: pc=%d indexed STR base X%d forbidden", ErrVerifyRejected, pc, rn)
 			}
 			ef.hasDeref = true
 			ef.derefBase = rn
+
+		// LDRB Wt, [Xn, Xm] / LDRH Wt, [Xn, Xm, LSL #1] / LDR Wt, [Xn, Xm, LSL #2]
+		case (w&0xFFE0FC00) == 0x38606800 || (w&0xFFE0FC00) == 0x78607800 || (w&0xFFE0FC00) == 0xB8607800:
+			if err := checkDst(pc, rd, false); err != nil {
+				return err
+			}
+			if err := checkRowWrite(pc, rd, false); err != nil {
+				return err
+			}
+			if rn < a64TmpA || rn >= 16 {
+				return fmt.Errorf("%w: pc=%d indexed narrow LDR base X%d forbidden", ErrVerifyRejected, pc, rn)
+			}
+			ef.hasDeref = true
+			ef.derefBase = rn
+			ef.clobMask = 1 << rd
+
+		// REV Xd, Xn (0xDAC00C00) / REV Wd, Wn (0x5AC00800)
+		case (w&0xFFFFFC00) == 0xDAC00C00 || (w&0xFFFFFC00) == 0x5AC00800:
+			if err := checkDst(pc, rd, false); err != nil {
+				return err
+			}
+			if err := checkRowWrite(pc, rd, false); err != nil {
+				return err
+			}
+			if rn >= 16 && rn != a64XZR {
+				return fmt.Errorf("%w: pc=%d REV reads forbidden register X%d", ErrVerifyRejected, pc, rn)
+			}
+			ef.clobMask = 1 << rd
 
 		// PRFM PLDL1KEEP, [Xn, Xm, LSL #3] (read-only prefetch hint on trusted base)
 		case (w & 0xFFE0FC00) == 0xF8A07800:
@@ -476,15 +513,23 @@ func VerifyARM64Code(words []uint32) error {
 				return fmt.Errorf("%w: pc=%d out-of-bounds B.cond target %d", ErrVerifyRejected, pc, target)
 			}
 			if target <= pc {
-				backBranches++
-				if backBranches > 2 {
-					return fmt.Errorf("%w: pc=%d too many backward branches", ErrVerifyRejected, pc)
-				}
 				isScalarLoop := pc >= 2 && words[pc-2] == 0x91000421 && words[pc-1] == 0xEB02003F && (w&15) == a64CondLT
 				isNeonLoop := pc >= 3 && words[pc-3] == 0x91000821 && words[pc-2] == 0x91000423 && words[pc-1] == 0xEB02007F && (w&15) == a64CondLT
 				isUnrollLoop := pc >= 3 && words[pc-3] == 0x91001021 && words[pc-2] == 0x91000C23 && words[pc-1] == 0xEB02007F && (w&15) == a64CondLT
-				if !isScalarLoop && !isNeonLoop && !isUnrollLoop {
-					return fmt.Errorf("%w: pc=%d unguarded backward branch", ErrVerifyRejected, pc)
+				isProbeLoop := probeCapSeen && pc >= 2 && words[pc-2] == 0x910004A5 && words[pc-1] == 0xEB0400BF && (w&15) == a64CondLT
+				if isProbeLoop {
+					probeBackBranches++
+					if probeBackBranches > 16 {
+						return fmt.Errorf("%w: pc=%d too many probe backward branches", ErrVerifyRejected, pc)
+					}
+				} else {
+					backBranches++
+					if backBranches > 2 {
+						return fmt.Errorf("%w: pc=%d too many backward branches", ErrVerifyRejected, pc)
+					}
+					if !isScalarLoop && !isNeonLoop && !isUnrollLoop {
+						return fmt.Errorf("%w: pc=%d unguarded backward branch", ErrVerifyRejected, pc)
+					}
 				}
 			}
 			ef.isCond = true

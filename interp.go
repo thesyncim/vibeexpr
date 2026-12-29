@@ -32,6 +32,45 @@ func evalColNull(colNulls []uint64, wordIdx int, bitMask uint64) bool {
 	return len(colNulls) > 0 && (colNulls[wordIdx]&bitMask) != 0
 }
 
+// readPackedUint reads row r's w-bit (w in {2,4,8,16,32}) LSB-first unsigned integer.
+func readPackedUint(data []byte, r int, w uint) uint64 {
+	switch w {
+	case 2:
+		return uint64((data[r>>2] >> (uint(r&3) * 2)) & 0x3)
+	case 4:
+		return uint64((data[r>>1] >> (uint(r&1) * 4)) & 0xF)
+	case 8:
+		return uint64(data[r])
+	case 16:
+		off := r << 1
+		return uint64(data[off]) | (uint64(data[off+1]) << 8)
+	case 32:
+		off := r << 2
+		return uint64(data[off]) | (uint64(data[off+1]) << 8) | (uint64(data[off+2]) << 16) | (uint64(data[off+3]) << 24)
+	default:
+		return 0
+	}
+}
+
+func evalHashProbe(keys []int64, occ []uint64, key int64) (int, bool) {
+	n := len(keys)
+	if n == 0 {
+		return 0, false
+	}
+	mask := uint64(n - 1)
+	slot := HashMix64(uint64(key)) & mask
+	for range n {
+		if (occ[slot>>6] & (uint64(1) << (slot & 63))) == 0 {
+			return 0, false
+		}
+		if keys[slot] == key {
+			return int(slot), true
+		}
+		slot = (slot + 1) & mask
+	}
+	return 0, false
+}
+
 func (p *Program) evalRows(in *EvalInput, res *EvalResult) error {
 	var vals [MaxOps]int64
 	var nulls [MaxOps]bool
@@ -74,6 +113,37 @@ func evalNode(n *Node, i, r, wordIdx int, bitMask uint64, in *EvalInput, bitsetB
 		c := int(n.Col)
 		vals[i] = in.Cols[c][r]
 		nulls[i] = evalColNull(in.ColNulls[c], wordIdx, bitMask)
+	case OpColRefBitPacked:
+		c := int(n.Col)
+		vals[i] = int64(readPackedUint(in.CompressedCols[c], r, uint(n.Mask)))
+		nulls[i] = evalColNull(in.ColNulls[c], wordIdx, bitMask)
+	case OpColRefZigZagW:
+		c := int(n.Col)
+		u := readPackedUint(in.CompressedCols[c], r, uint(n.Mask))
+		vals[i] = int64((u >> 1) ^ -(u & 1))
+		nulls[i] = evalColNull(in.ColNulls[c], wordIdx, bitMask)
+	case OpColRefFOR:
+		c := int(n.Col)
+		vals[i] = int64(readPackedUint(in.CompressedCols[c], r, uint(n.Mask))) + n.Imm
+		nulls[i] = evalColNull(in.ColNulls[c], wordIdx, bitMask)
+	case OpHashProbeExists:
+		if nulls[n.A] {
+			vals[i], nulls[i] = 0, true
+			break
+		}
+		_, ok := evalHashProbe(in.ProbeKeys, in.ProbeOccupied, vals[n.A])
+		vals[i], nulls[i] = b2i64(ok), false
+	case OpHashProbeI64:
+		if nulls[n.A] {
+			vals[i], nulls[i] = 0, true
+			break
+		}
+		slot, ok := evalHashProbe(in.ProbeKeys, in.ProbeOccupied, vals[n.A])
+		if !ok {
+			vals[i], nulls[i] = 0, true
+		} else {
+			vals[i], nulls[i] = in.ProbeVals[slot], false
+		}
 	case OpF64ColRef:
 		c := int(n.Col)
 		vals[i] = int64(math.Float64bits(in.F64Cols[c][r]))

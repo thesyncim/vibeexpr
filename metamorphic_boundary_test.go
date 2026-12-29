@@ -1075,7 +1075,7 @@ func TestMetamorphicProperties(t *testing.T) {
 
 	// 3. Eval(scalar) == Eval(SIMD) using setCPUFeatureOverride (separate caches so fingerprints don't alias).
 	t.Run("ScalarVsSIMDEquivalence", func(t *testing.T) {
-		scalarFeat := CPUFeatures{Arch: HostCPUFeatures().Arch, Source: "override"}
+		scalarFeat := CPUFeatures{Arch: HostCPUFeatures().Arch, HasAVX: HostCPUFeatures().HasAVX, Source: "override"}
 		simdFeat := HostCPUFeatures()
 		scalarCache := NewCodeCache(0)
 		defer func() { _ = scalarCache.Close() }()

@@ -7,17 +7,21 @@ import (
 
 // VerifiedProgram holds a statically verified IR program and inferred node types.
 type VerifiedProgram struct {
-	Program        Program
-	Types          []ValueType
-	UsedCol        uint32 // bitmask of referenced columns
-	F64ColMask     uint32 // bitmask of float64 columns referenced by OpF64ColRef
-	UsesF64        bool
-	UsesBitset     bool
-	BitsetSlotMask uint8  // bit s = 1 iff OpBitsetSlot references slot s
-	ParamMask      uint16 // bit s = 1 iff OpParamI64 or OpParamF64 references slot s
-	F64ParamMask   uint16 // bit s = 1 iff OpParamF64 references slot s
-	ParamCount     int    // popcount(ParamMask)
-	FP             uint64
+	Program            Program
+	Types              []ValueType
+	UsedCol            uint32         // bitmask of referenced columns
+	F64ColMask         uint32         // bitmask of float64 columns referenced by OpF64ColRef
+	CompressedColMask  uint32         // bitmask of compressed columns referenced by OpColRefBitPacked/ZigZagW/FOR
+	CompressedColWidth [MaxCols]uint8 // bit width (2, 4, 8, 16, or 32) for each bit set in CompressedColMask
+	UsesF64            bool
+	UsesBitset         bool
+	UsesProbe          bool
+	UsesProbeVals      bool
+	BitsetSlotMask     uint8  // bit s = 1 iff OpBitsetSlot references slot s
+	ParamMask          uint16 // bit s = 1 iff OpParamI64 or OpParamF64 references slot s
+	F64ParamMask       uint16 // bit s = 1 iff OpParamF64 references slot s
+	ParamCount         int    // popcount(ParamMask)
+	FP                 uint64
 }
 
 // CheckBounds validates caller-owned slices in O(1) using precomputed
@@ -32,7 +36,7 @@ func (vp *VerifiedProgram) CheckBounds(in *EvalInput) error {
 	if in.RowCount == 0 {
 		return nil
 	}
-	return vp.Program.checkBoundsWithMeta(in, vp.UsedCol, vp.F64ColMask, vp.UsesBitset, vp.BitsetSlotMask)
+	return vp.Program.checkBoundsWithMetaExt(in, vp.UsedCol, vp.F64ColMask, vp.CompressedColMask, vp.CompressedColWidth, vp.UsesBitset, vp.BitsetSlotMask, vp.UsesProbe, vp.UsesProbeVals)
 }
 
 // VerifyIR performs static eBPF-style validation on p driven directly by the
@@ -111,8 +115,12 @@ func (p *Program) verify(vp *VerifiedProgram, detailed bool) error {
 	var types [MaxOps]ValueType
 	var usedCols uint32
 	var f64Cols uint32
+	var compCols uint32
+	var compWidths [MaxCols]uint8
 	usesF64 := sm.NeedsF64
 	usesBitset := false
+	usesProbe := false
+	usesProbeVals := false
 	var bitsetSlotMask uint8
 	var paramMask uint16
 	var f64ParamMask uint16
@@ -161,16 +169,44 @@ func (p *Program) verify(vp *VerifiedProgram, detailed bool) error {
 			}
 			mask := uint32(1) << uint(n.Col)
 			isF64 := n.Op == OpF64ColRef
-			if usedCols&mask != 0 && (f64Cols&mask != 0) != isF64 {
+			if usedCols&mask != 0 && ((f64Cols&mask != 0) != isF64 || (compCols&mask != 0)) {
 				if !detailed {
 					return ErrInvalidIR
 				}
-				return fmt.Errorf("%w: node %d column %d used as both int64 and float64", ErrInvalidIR, i, n.Col)
+				return fmt.Errorf("%w: node %d column %d used with conflicting storage kind", ErrInvalidIR, i, n.Col)
 			}
 			usedCols |= mask
 			if isF64 {
 				f64Cols |= mask
 			}
+		case OpColRefBitPacked, OpColRefZigZagW, OpColRefFOR:
+			if int(n.Col) >= p.NumCols {
+				if !detailed {
+					return ErrInvalidIR
+				}
+				return fmt.Errorf("%w: node %d Col %d >= NumCols %d", ErrInvalidIR, i, n.Col, p.NumCols)
+			}
+			if !isValidPackedWidth(n.Mask) {
+				if !detailed {
+					return ErrInvalidIR
+				}
+				return fmt.Errorf("%w: node %d invalid packed width %d (want 2,4,8,16,32)", ErrInvalidIR, i, n.Mask)
+			}
+			mask := uint32(1) << uint(n.Col)
+			if usedCols&mask != 0 && ((compCols&mask == 0) || compWidths[n.Col] != uint8(n.Mask)) {
+				if !detailed {
+					return ErrInvalidIR
+				}
+				return fmt.Errorf("%w: node %d column %d used with conflicting storage kind or width", ErrInvalidIR, i, n.Col)
+			}
+			usedCols |= mask
+			compCols |= mask
+			compWidths[n.Col] = uint8(n.Mask)
+		case OpHashProbeExists:
+			usesProbe = true
+		case OpHashProbeI64:
+			usesProbe = true
+			usesProbeVals = true
 		case OpSelect:
 			if !validRef(int(n.C), i, types[n.B]) {
 				return badRef(int(n.C), i, types[n.B])
@@ -302,6 +338,12 @@ func (p *Program) verify(vp *VerifiedProgram, detailed bool) error {
 			}
 			return fmt.Errorf("%w: GroupCol %d cannot be a float64 column", ErrInvalidIR, p.GroupCol)
 		}
+		if (compCols & (uint32(1) << uint(p.GroupCol))) != 0 {
+			if !detailed {
+				return ErrInvalidIR
+			}
+			return fmt.Errorf("%w: GroupCol %d cannot be a compressed column", ErrInvalidIR, p.GroupCol)
+		}
 		usedCols |= uint32(1) << uint(p.GroupCol)
 		if p.HasGroupCol2 {
 			if p.Sink != SinkHashGroupSum && p.Sink != SinkHashGroupMinMaxSumCount && p.Sink != SinkHashGroupMultiAgg {
@@ -322,6 +364,12 @@ func (p *Program) verify(vp *VerifiedProgram, detailed bool) error {
 				}
 				return fmt.Errorf("%w: GroupCol2 %d cannot be a float64 column", ErrInvalidIR, p.GroupCol2)
 			}
+			if (compCols & (uint32(1) << uint(p.GroupCol2))) != 0 {
+				if !detailed {
+					return ErrInvalidIR
+				}
+				return fmt.Errorf("%w: GroupCol2 %d cannot be a compressed column", ErrInvalidIR, p.GroupCol2)
+			}
 			usedCols |= uint32(1) << uint(p.GroupCol2)
 		}
 	} else if p.HasGroupCol2 {
@@ -340,8 +388,12 @@ func (p *Program) verify(vp *VerifiedProgram, detailed bool) error {
 	}
 	vp.UsedCol = usedCols
 	vp.F64ColMask = f64Cols
+	vp.CompressedColMask = compCols
+	vp.CompressedColWidth = compWidths
 	vp.UsesF64 = usesF64
 	vp.UsesBitset = usesBitset
+	vp.UsesProbe = usesProbe
+	vp.UsesProbeVals = usesProbeVals
 	vp.BitsetSlotMask = bitsetSlotMask
 	vp.ParamMask = paramMask
 	vp.F64ParamMask = f64ParamMask

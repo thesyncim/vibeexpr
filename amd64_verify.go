@@ -22,7 +22,9 @@ func isArgsPtrOffset(off uint32) bool {
 		(off >= offBitsetSlotsPtr && off < offBitsetSlotsBits && off%8 == 0) ||
 		off == offHashTouchedPtr || off == offHashMinsPtr || off == offHashMaxsPtr ||
 		off == offMultiAggOutPtr || off == offHashKeys2Ptr ||
-		(off >= offHashAggValsPtr && off < batchArgsSize && off%8 == 0)
+		(off >= offHashAggValsPtr && off < offCompressedCols && off%8 == 0) ||
+		(off >= offCompressedCols && off < offProbeKeysPtr && off%8 == 0) ||
+		off == offProbeKeysPtr || off == offProbeValsPtr || off == offProbeOccupiedPtr
 }
 
 type x64InstKind uint8
@@ -195,14 +197,63 @@ func VerifyAMD64Code(code []byte) error {
 
 		// Two-byte opcode (0F xx)
 		if op == 0x0F {
-			if pos+2 > len(code)-1 {
+			if pos >= len(code)-1 {
 				return fmt.Errorf("%w: pc=%d truncated 0F opcode", ErrVerifyRejected, start)
 			}
 			op2 := code[pos]
+			// BSWAP rd (0F C8..CF)
+			if op2 >= 0xC8 && op2 <= 0xCF {
+				rd := (rexB << 3) | (op2 - 0xC8)
+				if !x64AllowedReg(rd) || rd == x64RDI {
+					return fmt.Errorf("%w: pc=%d forbidden BSWAP R%d", ErrVerifyRejected, start, rd)
+				}
+				pos++
+				insts = append(insts, x64Inst{pc: start, next: pos, kind: x64KindClobberReg, dst: rd, clobMask: 1 << rd})
+				continue
+			}
+			if pos+2 > len(code)-1 {
+				return fmt.Errorf("%w: pc=%d truncated 0F opcode", ErrVerifyRejected, start)
+			}
 			mod := code[pos+1] >> 6
 			reg := (rexR << 3) | ((code[pos+1] >> 3) & 7)
 			rm := (rexB << 3) | (code[pos+1] & 7)
 			pos += 2
+			// PREFETCHT0 [R9 + idx*8] (0F 18 /1 SIB)
+			if op2 == 0x18 {
+				if pos >= len(code)-1 {
+					return fmt.Errorf("%w: pc=%d truncated PREFETCHT0", ErrVerifyRejected, start)
+				}
+				sib := code[pos]
+				pos++
+				base := (rexB << 3) | (sib & 7)
+				idx := (rexX << 3) | ((sib >> 3) & 7)
+				scale := sib >> 6
+				if mod != 0 || reg != 1 || (rm&7) != 4 || base != x64R9 || !x64AllowedReg(idx) || scale != 3 {
+					return fmt.Errorf("%w: pc=%d invalid PREFETCHT0 base=R%d idx=R%d scale=%d", ErrVerifyRejected, start, base, idx, scale)
+				}
+				insts = append(insts, x64Inst{pc: start, next: pos, kind: x64KindDerefSIB, src: base})
+				continue
+			}
+			// MOVZX r64, byte/word [R9 + idx*scale] (0F B6 / 0F B7 SIB)
+			if (op2 == 0xB6 || op2 == 0xB7) && mod == 0 && (rm&7) == 4 {
+				if pos >= len(code)-1 {
+					return fmt.Errorf("%w: pc=%d truncated MOVZX SIB", ErrVerifyRejected, start)
+				}
+				sib := code[pos]
+				pos++
+				base := (rexB << 3) | (sib & 7)
+				idx := (rexX << 3) | ((sib >> 3) & 7)
+				scale := sib >> 6
+				wantScale := uint8(0)
+				if op2 == 0xB7 {
+					wantScale = 1
+				}
+				if !x64AllowedReg(reg) || reg == x64RDI || base != x64R9 || !x64AllowedReg(idx) || scale != wantScale {
+					return fmt.Errorf("%w: pc=%d invalid MOVZX SIB reg=R%d base=R%d idx=R%d scale=%d", ErrVerifyRejected, start, reg, base, idx, scale)
+				}
+				insts = append(insts, x64Inst{pc: start, next: pos, kind: x64KindDerefSIB, src: base, dst: reg, clobMask: 1 << reg})
+				continue
+			}
 			if mod != 3 || !x64AllowedReg(reg) || !x64AllowedReg(rm) {
 				return fmt.Errorf("%w: pc=%d invalid 0F modrm reg=R%d rm=R%d mod=%d", ErrVerifyRejected, start, reg, rm, mod)
 			}
@@ -300,6 +351,20 @@ func VerifyAMD64Code(code []byte) error {
 			} else {
 				inst.clobMask = (1 << x64RAX) | (1 << x64RDX)
 			}
+		case 0x88: // MOV byte ptr [R9 + idx*1], rs8
+			if mod != 0 || (m&7) != 4 || pos >= len(code)-1 {
+				return fmt.Errorf("%w: pc=%d invalid 0x88 MOV byte", ErrVerifyRejected, start)
+			}
+			sib := code[pos]
+			pos++
+			base := (rexB << 3) | (sib & 7)
+			idx := (rexX << 3) | ((sib >> 3) & 7)
+			scale := sib >> 6
+			if !x64AllowedReg(reg) || base != x64R9 || !x64AllowedReg(idx) || scale != 0 {
+				return fmt.Errorf("%w: pc=%d forbidden MOV byte SIB reg=R%d base=R%d idx=R%d scale=%d", ErrVerifyRejected, start, reg, base, idx, scale)
+			}
+			inst.kind = x64KindDerefSIB
+			inst.src = base
 		case 0x8B, 0x89: // MOV load / store
 			if !x64AllowedReg(reg) {
 				return fmt.Errorf("%w: pc=%d forbidden MOV reg R%d", ErrVerifyRejected, start, reg)

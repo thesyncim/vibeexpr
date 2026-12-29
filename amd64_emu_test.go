@@ -39,6 +39,10 @@ const (
 	emuHashKeys2Base   uint64 = 0x9C00_0000
 	emuHashAggValsBase uint64 = 0xA000_0000
 	emuHashAggCntsBase uint64 = 0xB000_0000
+	emuCompColsBase    uint64 = 0xC000_0000
+	emuProbeKeysBase   uint64 = 0xD000_0000
+	emuProbeValsBase   uint64 = 0xD100_0000
+	emuProbeOccBase    uint64 = 0xD200_0000
 	emuStride          uint64 = 0x0010_0000 // 1 MiB per column slot
 )
 
@@ -132,8 +136,57 @@ func (m *emuMem) readU64(addr uint64) (uint64, error) {
 			return 0, fmt.Errorf("OOB hashAggCounts read ai=%d off=%d", ai, off)
 		}
 		return m.in.HashAggCounts[ai][off/8], nil
+	case addr >= emuCompColsBase && addr < emuCompColsBase+MaxCols*emuStride:
+		c := (addr - emuCompColsBase) / emuStride
+		off := (addr - emuCompColsBase) % emuStride
+		if int(c) >= m.p.NumCols || int(off)+8 > len(m.in.CompressedCols[c]) {
+			return 0, fmt.Errorf("OOB comp col read64 c=%d off=%d", c, off)
+		}
+		return binary.LittleEndian.Uint64(m.in.CompressedCols[c][off:]), nil
+	case addr >= emuProbeKeysBase && addr < emuProbeKeysBase+uint64(len(m.in.ProbeKeys))*8:
+		return uint64(m.in.ProbeKeys[(addr-emuProbeKeysBase)/8]), nil
+	case addr >= emuProbeValsBase && addr < emuProbeValsBase+uint64(len(m.in.ProbeVals))*8:
+		return uint64(m.in.ProbeVals[(addr-emuProbeValsBase)/8]), nil
+	case addr >= emuProbeOccBase && addr < emuProbeOccBase+uint64(len(m.in.ProbeOccupied))*8:
+		return m.in.ProbeOccupied[(addr-emuProbeOccBase)/8], nil
 	}
 	return 0, fmt.Errorf("OOB read64 addr=%#x", addr)
+}
+
+func (m *emuMem) readU8(addr uint64) (byte, error) {
+	if addr >= emuCompColsBase && addr < emuCompColsBase+MaxCols*emuStride {
+		c := (addr - emuCompColsBase) / emuStride
+		off := (addr - emuCompColsBase) % emuStride
+		if int(c) >= m.p.NumCols || int(off) >= len(m.in.CompressedCols[c]) {
+			return 0, fmt.Errorf("OOB comp col read8 c=%d off=%d", c, off)
+		}
+		return m.in.CompressedCols[c][off], nil
+	}
+	return 0, fmt.Errorf("OOB read8 addr=%#x", addr)
+}
+
+func (m *emuMem) readU16(addr uint64) (uint16, error) {
+	if addr >= emuCompColsBase && addr < emuCompColsBase+MaxCols*emuStride {
+		c := (addr - emuCompColsBase) / emuStride
+		off := (addr - emuCompColsBase) % emuStride
+		if int(c) >= m.p.NumCols || int(off)+2 > len(m.in.CompressedCols[c]) {
+			return 0, fmt.Errorf("OOB comp col read16 c=%d off=%d", c, off)
+		}
+		return binary.LittleEndian.Uint16(m.in.CompressedCols[c][off:]), nil
+	}
+	return 0, fmt.Errorf("OOB read16 addr=%#x", addr)
+}
+
+func (m *emuMem) readU32(addr uint64) (uint32, error) {
+	if addr >= emuCompColsBase && addr < emuCompColsBase+MaxCols*emuStride {
+		c := (addr - emuCompColsBase) / emuStride
+		off := (addr - emuCompColsBase) % emuStride
+		if int(c) >= m.p.NumCols || int(off)+4 > len(m.in.CompressedCols[c]) {
+			return 0, fmt.Errorf("OOB comp col read32 c=%d off=%d", c, off)
+		}
+		return binary.LittleEndian.Uint32(m.in.CompressedCols[c][off:]), nil
+	}
+	return 0, fmt.Errorf("OOB read32 addr=%#x", addr)
 }
 
 func (m *emuMem) writeU64(addr, val uint64) error {
@@ -240,6 +293,17 @@ func newEmuMem(p *Program, in *EvalInput, res *EvalResult) *emuMem {
 		}
 		if len(in.ColNulls[c]) > 0 {
 			put(offColNulls+c*8, emuNullBase+uint64(c)*emuStride)
+		}
+		if len(in.CompressedCols[c]) > 0 {
+			put(offCompressedCols+c*8, emuCompColsBase+uint64(c)*emuStride)
+		}
+	}
+	if len(in.ProbeKeys) > 0 {
+		put(offProbeKeysPtr, emuProbeKeysBase)
+		put(offProbeOccupiedPtr, emuProbeOccBase)
+		put(offProbeCap, uint64(len(in.ProbeKeys)))
+		if len(in.ProbeVals) > 0 {
+			put(offProbeValsPtr, emuProbeValsBase)
 		}
 	}
 	if len(in.Bitset) > 0 {
@@ -942,10 +1006,54 @@ func runAMD64Emu(code []byte, m *emuMem) error {
 		}
 		if op == 0x0F {
 			op2 := code[pos]
+			if op2 >= 0xC8 && op2 <= 0xCF { // BSWAP rd
+				rd := (rexB << 3) | (op2 - 0xC8)
+				if err := checkAllowed(rd); err != nil {
+					return err
+				}
+				if (b0 & 0x08) != 0 {
+					regs[rd] = bits.ReverseBytes64(regs[rd])
+				} else {
+					regs[rd] = uint64(bits.ReverseBytes32(uint32(regs[rd])))
+				}
+				pc = pos + 1
+				continue
+			}
 			modrm := code[pos+1]
 			mod := modrm >> 6
 			reg := (rexR << 3) | ((modrm >> 3) & 7)
 			rm := (rexB << 3) | (modrm & 7)
+			if (op2 == 0xB6 || op2 == 0xB7) && mod == 0 && (modrm&7) == 4 { // MOVZX r64, byte/word [base+idx*scale]
+				sib := code[pos+2]
+				base := (rexB << 3) | (sib & 7)
+				idx := (rexX << 3) | ((sib >> 3) & 7)
+				scale := uint(sib >> 6)
+				if err := checkAllowed(reg); err != nil {
+					return err
+				}
+				if err := checkAllowed(base); err != nil {
+					return err
+				}
+				if err := checkAllowed(idx); err != nil {
+					return err
+				}
+				addr := regs[base] + (regs[idx] << scale)
+				if op2 == 0xB6 {
+					bv, err := m.readU8(addr)
+					if err != nil {
+						return err
+					}
+					regs[reg] = uint64(bv)
+				} else {
+					hv, err := m.readU16(addr)
+					if err != nil {
+						return err
+					}
+					regs[reg] = uint64(hv)
+				}
+				pc = pos + 3
+				continue
+			}
 			if op2 == 0x18 { // PREFETCHT0 [base + idx*8]
 				sib := code[pos+2]
 				base := (rexB << 3) | (sib & 7)
@@ -1122,11 +1230,19 @@ func runAMD64Emu(code []byte, m *emuMem) error {
 				scale := uint(sib >> 6)
 				addr := regs[base] + (regs[idx] << scale)
 				if op == 0x8B {
-					v, err := m.readU64(addr)
-					if err != nil {
-						return err
+					if scale == 2 && (b0&0x08) == 0 {
+						v, err := m.readU32(addr)
+						if err != nil {
+							return err
+						}
+						regs[reg] = uint64(v)
+					} else {
+						v, err := m.readU64(addr)
+						if err != nil {
+							return err
+						}
+						regs[reg] = v
 					}
-					regs[reg] = v
 				} else if scale == 2 {
 					if err := m.writeU32(addr, uint32(regs[reg])); err != nil {
 						return err

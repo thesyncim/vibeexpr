@@ -77,6 +77,51 @@ func (cp *CompiledProgram) VerifyAgainstOracle(vp *VerifiedProgram) error {
 			f64Cols[c] = fb
 		}
 	}
+	var compCols [MaxCols][]byte
+	if vp.CompressedColMask != 0 {
+		for c := range p.NumCols {
+			if (vp.CompressedColMask & (uint32(1) << uint(c))) == 0 {
+				continue
+			}
+			w := int(vp.CompressedColWidth[c])
+			nBytes := (maxLen*w + 7) >> 3
+			buf := make([]byte, nBytes)
+			for r := range maxLen {
+				var u uint64
+				switch w {
+				case 2:
+					u = uint64(r+c) & 0x3
+					buf[r>>2] |= byte(u << (uint(r&3) * 2))
+				case 4:
+					u = uint64(r+c*3) & 0xF
+					buf[r>>1] |= byte(u << (uint(r&1) * 4))
+				case 8:
+					buf[r] = byte(cornerVals[(r+c*5)%len(cornerVals)])
+				case 16:
+					v := uint16(cornerVals[(r+c*5)%len(cornerVals)])
+					buf[r<<1] = byte(v)
+					buf[(r<<1)+1] = byte(v >> 8)
+				case 32:
+					v := uint32(cornerVals[(r+c*5)%len(cornerVals)])
+					buf[r<<2] = byte(v)
+					buf[(r<<2)+1] = byte(v >> 8)
+					buf[(r<<2)+2] = byte(v >> 16)
+					buf[(r<<2)+3] = byte(v >> 24)
+				}
+			}
+			compCols[c] = buf
+		}
+	}
+	var probeKeys, probeVals []int64
+	var probeOcc []uint64
+	if vp.UsesProbe {
+		srcKeys := []int64{math.MinInt64, -7, -1, 0, 1, 2, 7, 63, 100, math.MaxInt64}
+		srcVals := []int64{-1000, 11, 22, 33, 44, 55, 66, 77, 88, 999}
+		if !vp.UsesProbeVals {
+			srcVals = nil
+		}
+		probeKeys, probeVals, probeOcc = BuildHashProbeTable(srcKeys, srcVals)
+	}
 	var bitset []uint64
 	var bitsetBits uint64
 	if vp.UsesBitset {
@@ -251,10 +296,16 @@ func (cp *CompiledProgram) VerifyAgainstOracle(vp *VerifiedProgram) error {
 				BitsetBits:      bitsetBits,
 				Bitsets:         bitsets,
 				BitsetSlotsBits: bitsetSlotsBits,
+				ProbeKeys:       probeKeys,
+				ProbeVals:       probeVals,
+				ProbeOccupied:   probeOcc,
 			}
 			for c := range p.NumCols {
 				if (vp.F64ColMask & (uint32(1) << uint(c))) != 0 {
 					in.F64Cols[c] = f64Cols[c][:rowCount]
+				} else if (vp.CompressedColMask & (uint32(1) << uint(c))) != 0 {
+					nb := (rowCount*int(vp.CompressedColWidth[c]) + 7) >> 3
+					in.CompressedCols[c] = compCols[c][:nb]
 				} else {
 					in.Cols[c] = cols[c][:rowCount]
 				}

@@ -317,6 +317,30 @@ func (a *a64Asm) strIdx8(rt, rn, rm uint32) {
 func (a *a64Asm) strWIdx4(rt, rn, rm uint32) {
 	a.emit(0xB8207800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rt & 31))
 }
+func (a *a64Asm) ldrbIdx(rt, rn, rm uint32) {
+	a.emit(0x38606800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rt & 31))
+}
+func (a *a64Asm) ldrhIdx(rt, rn, rm uint32) {
+	a.emit(0x78607800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rt & 31))
+}
+func (a *a64Asm) ldrwIdx(rt, rn, rm uint32) {
+	a.emit(0xB8607800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rt & 31))
+}
+func (a *a64Asm) strbIdx(rt, rn, rm uint32) {
+	a.emit(0x38206800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rt & 31))
+}
+func (a *a64Asm) strhIdx(rt, rn, rm uint32) {
+	a.emit(0x78207800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rt & 31))
+}
+func (a *a64Asm) rev64(rd, rn uint32) {
+	a.emit(0xDAC00C00 | ((rn & 31) << 5) | (rd & 31))
+}
+func (a *a64Asm) rev32(rd, rn uint32) {
+	a.emit(0x5AC00800 | ((rn & 31) << 5) | (rd & 31))
+}
+func (a *a64Asm) prfmIdx(rn, rm uint32) {
+	a.emit(0xF8A07800 | ((rm & 31) << 16) | ((rn & 31) << 5))
+}
 func (a *a64Asm) b(off int) {
 	a.emit(0x14000000 | a.checkBranch26("b", off))
 }

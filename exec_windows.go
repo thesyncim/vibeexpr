@@ -313,6 +313,11 @@ func init() {
 		unsafe.Offsetof(a.HashKeys2Ptr) != offHashKeys2Ptr ||
 		unsafe.Offsetof(a.HashAggValsPtr) != offHashAggValsPtr ||
 		unsafe.Offsetof(a.HashAggCountsPtr) != offHashAggCountsPtr ||
+		unsafe.Offsetof(a.CompressedCols) != offCompressedCols ||
+		unsafe.Offsetof(a.ProbeKeysPtr) != offProbeKeysPtr ||
+		unsafe.Offsetof(a.ProbeValsPtr) != offProbeValsPtr ||
+		unsafe.Offsetof(a.ProbeOccupiedPtr) != offProbeOccupiedPtr ||
+		unsafe.Offsetof(a.ProbeCap) != offProbeCap ||
 		unsafe.Sizeof(a) != batchArgsSize {
 		panic("exprjit: batchArgs ABI offset mismatch")
 	}
@@ -448,6 +453,14 @@ func evalNativeCore(entry *execEntry, vp *VerifiedProgram, in *EvalInput, res *E
 			args.BitsetBits = uint64(len(in.Bitset)) * 64
 		}
 	}
+	if vp.UsesProbe && len(in.ProbeKeys) > 0 {
+		args.ProbeKeysPtr = uintptr(unsafe.Pointer(&in.ProbeKeys[0]))
+		args.ProbeOccupiedPtr = uintptr(unsafe.Pointer(&in.ProbeOccupied[0]))
+		if vp.UsesProbeVals && len(in.ProbeVals) > 0 {
+			args.ProbeValsPtr = uintptr(unsafe.Pointer(&in.ProbeVals[0]))
+		}
+		args.ProbeCap = uint64(len(in.ProbeKeys))
+	}
 	if vp.BitsetSlotMask != 0 {
 		for s := range MaxBitsets {
 			if (vp.BitsetSlotMask&(1<<uint8(s))) != 0 && len(in.Bitsets[s]) > 0 {
@@ -550,6 +563,8 @@ func evalNativeCore(entry *execEntry, vp *VerifiedProgram, in *EvalInput, res *E
 	allowNoNull := noNullPtr != 0
 	usedCol := vp.UsedCol
 	f64Col := vp.F64ColMask
+	compCol := vp.CompressedColMask
+	compWidth := vp.CompressedColWidth
 	noNullMask := in.ColNoNullMask
 	total := in.RowCount
 
@@ -583,6 +598,9 @@ func evalNativeCore(entry *execEntry, vp *VerifiedProgram, in *EvalInput, res *E
 			rem &^= bit
 			if (f64Col & bit) != 0 {
 				args.F64Cols[c] = uintptr(unsafe.Pointer(&in.F64Cols[c][off]))
+			} else if (compCol & bit) != 0 {
+				byteOff := (off * int(compWidth[c])) >> 3
+				args.CompressedCols[c] = uintptr(unsafe.Pointer(&in.CompressedCols[c][byteOff]))
 			} else {
 				args.Cols[c] = uintptr(unsafe.Pointer(&in.Cols[c][off]))
 			}
