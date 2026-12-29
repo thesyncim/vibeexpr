@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"math"
 	"testing"
+
+	"github.com/thesyncim/vibemem"
 )
 
 // Benchmark sinks prevent dead-code elimination of baseline Go loops.
@@ -380,4 +382,215 @@ func BenchmarkMatrixCacheConcurrent(b *testing.B) {
 			idx++
 		}
 	})
+}
+
+func BenchmarkMatrixCacheEvalZeroAlloc(b *testing.B) {
+	const rows = 64
+	c0, c1, _ := fillPseudoRandomCols(rows, 42)
+	cache := NewCodeCache(DefaultCodeCacheBytes)
+	defer func() { _ = cache.Close() }()
+	te := NewTieredExecutor(DefaultCodeCacheBytes, 16, 2)
+	defer func() { _ = te.Close() }()
+
+	p := &Program{
+		NumCols:    2,
+		Nodes:      []Node{ColRef(0), ParamI64(0), Binary(OpGt, 0, 1), ColRef(1)},
+		FilterNode: 2,
+		ValueNode:  3,
+		Sink:       SinkSumI64,
+	}
+	var in EvalInput
+	in.RowCount = rows
+	in.Cols[0], in.Cols[1] = c0, c1
+	in.ColNoNullMask = 0x3
+	in.ParamsI64[0] = 0
+	var warm EvalResult
+	if err := cache.Eval(p, &in, &warm); err != nil {
+		b.Fatal(err)
+	}
+	for range 4 {
+		if err := te.Eval(p, &in, &warm); err != nil {
+			b.Fatal(err)
+		}
+	}
+
+	b.Run("CodeCache_Eval", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			var res EvalResult
+			if err := cache.Eval(p, &in, &res); err != nil {
+				b.Fatal(err)
+			}
+			benchSinkI64 = res.Sum
+		}
+	})
+	b.Run("TieredExecutor_LockFree", func(b *testing.B) {
+		b.ReportAllocs()
+		for b.Loop() {
+			var res EvalResult
+			if err := te.Eval(p, &in, &res); err != nil {
+				b.Fatal(err)
+			}
+			benchSinkI64 = res.Sum
+		}
+	})
+}
+
+func BenchmarkCompileBatchSlab(b *testing.B) {
+	progs := make([]*Program, 16)
+	for i := range progs {
+		progs[i] = &Program{
+			NumCols:    1,
+			Nodes:      []Node{ColRef(0), ConstI64(int64(i * 5)), Binary(OpGt, 0, 1)},
+			FilterNode: 2,
+			ValueNode:  0,
+			Sink:       SinkSumI64,
+		}
+	}
+	b.Run("Individual_16", func(b *testing.B) {
+		for b.Loop() {
+			c := NewCodeCache(DefaultCodeCacheBytes)
+			for _, p := range progs {
+				cp, err := c.Compile(p)
+				if err != nil {
+					b.Fatal(err)
+				}
+				cp.Release()
+			}
+			benchSinkI64 = int64(c.UsedBytes())
+			_ = c.Close()
+		}
+	})
+	b.Run("CompileBatch_16", func(b *testing.B) {
+		for b.Loop() {
+			c := NewCodeCache(DefaultCodeCacheBytes)
+			cps, err := c.CompileBatch(progs...)
+			if err != nil {
+				b.Fatal(err)
+			}
+			for _, cp := range cps {
+				cp.Release()
+			}
+			benchSinkI64 = int64(c.UsedBytes())
+			_ = c.Close()
+		}
+	})
+}
+
+func BenchmarkOffHeapScratch(b *testing.B) {
+	const rows = 65536
+	k0, v0, _ := fillPseudoRandomCols(rows, 99)
+	for i := range rows {
+		k0[i] &= 1023
+	}
+	alloc := vibemem.New()
+	defer func() { _ = alloc.Close() }()
+	sc, err := NewOffHeapPipelineScratch(alloc, 4096, 0)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer func() { _ = sc.Close() }()
+	cache := NewCodeCache(DefaultCodeCacheBytes)
+	defer func() { _ = cache.Close() }()
+	cp, err := CompilePipeline(cache, PipelineSpec{
+		NumCols: 2, Nodes: []Node{ColRef(0), ColRef(1)}, FilterNode: -1, ValueNode: 1,
+		GroupCol: 0, MaxGroups: 4096, Sink: PipelineSinkHashGroupMinMaxSumCount,
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer cp.Release()
+	var cols PipelineCols
+	cols.RowCount = rows
+	cols.Cols[0], cols.Cols[1] = k0, v0
+	cols.ColNoNullMask = 0x3
+	b.ReportAllocs()
+	for b.Loop() {
+		res, err := cp.ExecInto(sc, &cols, nil, nil)
+		if err != nil {
+			b.Fatal(err)
+		}
+		benchSinkI64 = int64(res.HashGroups)
+	}
+}
+
+func BenchmarkWide32Col(b *testing.B) {
+	const rows = 65536
+	var in EvalInput
+	in.RowCount = rows
+	in.ColNoNullMask = ^uint32(0)
+	for c := range MaxCols {
+		col := make([]int64, rows)
+		for r := range rows {
+			col[r] = int64((r*7 + c*13) % 101)
+		}
+		in.Cols[c] = col
+	}
+	in.ParamsI64[15] = 100
+	p := &Program{
+		NumCols: MaxCols,
+		Nodes: []Node{
+			ColRef(0), ColRef(7), ColRef(8), ColRef(15), ColRef(23), ColRef(31),
+			ParamI64(15),
+			Binary(OpAdd, 0, 1), Binary(OpAdd, 2, 3), Binary(OpAdd, 4, 5),
+			Binary(OpAdd, 7, 8), Binary(OpAdd, 10, 9), Binary(OpGt, 11, 6),
+		},
+		FilterNode: 12,
+		ValueNode:  11,
+		Sink:       SinkSumI64,
+	}
+	cache := NewCodeCache(DefaultCodeCacheBytes)
+	defer func() { _ = cache.Close() }()
+	cp, err := cache.Compile(p)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer cp.Release()
+	b.ReportAllocs()
+	for b.Loop() {
+		var res EvalResult
+		if err := cp.Eval(&in, &res); err != nil {
+			b.Fatal(err)
+		}
+		benchSinkI64 = res.Sum
+	}
+}
+
+func BenchmarkCompositeGroupBy2Col(b *testing.B) {
+	const rows = 65536
+	k1, k2, v := fillPseudoRandomCols(rows, 1234)
+	for i := range rows {
+		k1[i] &= 31
+		k2[i] &= 31
+	}
+	cache := NewCodeCache(DefaultCodeCacheBytes)
+	defer func() { _ = cache.Close() }()
+	p := &Program{
+		NumCols: 3, Nodes: []Node{ColRef(0), ColRef(1), ColRef(2)},
+		FilterNode: -1, ValueNode: 2, GroupCol: 0, GroupCol2: 1, HasGroupCol2: true,
+		Sink: SinkHashGroupMinMaxSumCount,
+	}
+	cp, err := cache.Compile(p)
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer cp.Release()
+	const hCap = 4096
+	in := EvalInput{
+		RowCount: rows, ColNoNullMask: 0x7,
+		HashKeys: make([]int64, hCap), HashKeys2: make([]int64, hCap),
+		HashSums: make([]int64, hCap), HashCounts: make([]uint64, hCap),
+		HashMins: make([]int64, hCap), HashMaxs: make([]int64, hCap),
+		HashTouched: make([]uint32, hCap),
+	}
+	in.Cols[0], in.Cols[1], in.Cols[2] = k1, k2, v
+	b.ReportAllocs()
+	for b.Loop() {
+		clear(in.HashCounts)
+		var res EvalResult
+		if err := cp.Eval(&in, &res); err != nil {
+			b.Fatal(err)
+		}
+		benchSinkI64 = int64(res.HashGroups)
+	}
 }

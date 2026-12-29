@@ -20,39 +20,198 @@ import (
 //   5. Flush instruction cache on arm64
 //   6. Invoke via 3-instruction NOSPLIT|NOFRAME leaf trampoline with KeepAlive
 
-func callJITCode(codePtr, argsPtr uintptr)
+//go:noescape
+func callJITCode(codePtr uintptr, args unsafe.Pointer)
 
-type execMapping struct {
-	mem []byte
+type execSlab struct {
+	mem  []byte
+	refs atomic.Int64
 }
 
-func (m *execMapping) size() int { return len(m.mem) }
-func nativePageSize() int        { return unix.Getpagesize() }
-
-func (e *execEntry) mapCode(code, noNullCode []byte, pageSize int) error {
-	var err error
-	e.mem, e.codePtr, e.codeNoNullPtr, err = mapWXExecutablePair(code, noNullCode, pageSize)
-	return err
-}
-
-func (cp *CompiledPacked) mapCode(code []byte) error {
-	var err error
-	cp.mem, cp.codePtr, _, err = mapWXExecutablePair(code, nil, nativePageSize())
-	return err
-}
-
-func (e *execEntry) release() {
-	if e.mem != nil {
-		mem := e.mem
+func (s *execSlab) dropRef() {
+	if s != nil && s.refs.Add(-1) == 0 && s.mem != nil {
+		mem := s.mem
 		if err := unix.Munmap(mem); err != nil {
-			// Leave e.mem intact so live charge stays exact.
+			s.refs.Add(1)
 			return
 		}
 		recordExecFree(uint64(cap(mem)))
-		e.mem = nil
+		s.mem = nil
+	}
+}
+
+type execMapping struct {
+	slab     *execSlab
+	byteSize int
+}
+
+func (m *execMapping) size() int { return m.byteSize }
+func nativePageSize() int        { return unix.Getpagesize() }
+
+func (e *execEntry) mapCode(code, noNullCode []byte, pageSize int) error {
+	mem, ptr, noNullPtr, err := mapWXExecutablePair(code, noNullCode, pageSize)
+	if err != nil {
+		return err
+	}
+	slab := &execSlab{mem: mem}
+	slab.refs.Store(1)
+	e.slab = slab
+	e.byteSize = len(mem)
+	e.codePtr = ptr
+	e.codeNoNullPtr = noNullPtr
+	return nil
+}
+
+func (cp *CompiledPacked) mapCode(code []byte) error {
+	mem, ptr, _, err := mapWXExecutablePair(code, nil, nativePageSize())
+	if err != nil {
+		return err
+	}
+	slab := &execSlab{mem: mem}
+	slab.refs.Store(1)
+	cp.slab = slab
+	cp.codePtr = ptr
+	return nil
+}
+
+func (e *execEntry) release() {
+	if e.slab != nil {
+		s := e.slab
+		e.slab = nil
 		e.codePtr = 0
 		e.codeNoNullPtr = 0
+		s.dropRef()
 	}
+}
+
+type batchCodeItem struct {
+	code       []byte
+	noNullCode []byte
+}
+
+type batchMappedItem struct {
+	slab          *execSlab
+	byteSize      int
+	codePtr       uintptr
+	codeNoNullPtr uintptr
+}
+
+// mapWXBatch packs multiple verified machine-code pairs (16-byte aligned) into
+// a single W^X executable slab (RW -> RX flipped once on seal). Never RWX.
+func mapWXBatch(items []batchCodeItem, pageSize int) ([]batchMappedItem, error) {
+	if len(items) == 0 {
+		return nil, nil
+	}
+	if pageSize <= 0 {
+		pageSize = 4096
+	}
+	offsets := make([]struct{ off, noNullOff, padded int }, len(items))
+	total := 0
+	for i, it := range items {
+		if len(it.code) == 0 {
+			return nil, ErrVerifyRejected
+		}
+		off := total
+		nnOff := 0
+		sz := (len(it.code) + 15) &^ 15
+		if len(it.noNullCode) > 0 {
+			nnOff = off + sz
+			sz += (len(it.noNullCode) + 15) &^ 15
+		}
+		offsets[i].off = off
+		offsets[i].noNullOff = nnOff
+		offsets[i].padded = sz
+		total += sz
+	}
+	allocLen := (total + pageSize - 1) &^ (pageSize - 1)
+	mem, err := unix.Mmap(-1, 0, allocLen, unix.PROT_READ|unix.PROT_WRITE, unix.MAP_ANON|unix.MAP_PRIVATE)
+	if err != nil {
+		return nil, err
+	}
+	recordExecAlloc(uint64(cap(mem)))
+	for i, it := range items {
+		copy(mem[offsets[i].off:], it.code)
+		if len(it.noNullCode) > 0 {
+			copy(mem[offsets[i].noNullOff:], it.noNullCode)
+		}
+	}
+	if err := unix.Mprotect(mem, unix.PROT_READ|unix.PROT_EXEC); err != nil {
+		if uerr := unix.Munmap(mem); uerr == nil {
+			recordExecFree(uint64(cap(mem)))
+		}
+		return nil, err
+	}
+	base := uintptr(unsafe.Pointer(&mem[0]))
+	flushICacheHost(base, uintptr(total))
+	slab := &execSlab{mem: mem}
+	slab.refs.Store(int64(len(items)))
+	out := make([]batchMappedItem, len(items))
+	for i, it := range items {
+		var nnPtr uintptr
+		if len(it.noNullCode) > 0 {
+			nnPtr = base + uintptr(offsets[i].noNullOff)
+		}
+		out[i] = batchMappedItem{
+			slab:          slab,
+			byteSize:      offsets[i].padded,
+			codePtr:       base + uintptr(offsets[i].off),
+			codeNoNullPtr: nnPtr,
+		}
+	}
+	return out, nil
+}
+
+// carveOffHeapScratch interprets an 8-byte-aligned vibemem lease buffer as
+// typed non-overlapping slices for PipelineScratch (zero GC scanning).
+func carveOffHeapScratch(buf []byte, sc *PipelineScratch, capPow2, topK int) bool {
+	if len(buf) == 0 || sc == nil {
+		return false
+	}
+	base := unsafe.Pointer(&buf[0])
+	off := 0
+	take := func(nBytes int) unsafe.Pointer {
+		if off+nBytes > len(buf) {
+			return nil
+		}
+		p := unsafe.Add(base, off)
+		off += align8(nBytes)
+		return p
+	}
+	pIdx := take(pipelineWireMorselRows * 4)
+	if pIdx == nil {
+		return false
+	}
+	sc.Indices = unsafe.Slice((*uint32)(pIdx), pipelineWireMorselRows)
+	if capPow2 > 0 {
+		pK := take(capPow2 * 8)
+		pK2 := take(capPow2 * 8)
+		pS := take(capPow2 * 8)
+		pC := take(capPow2 * 8)
+		pMn := take(capPow2 * 8)
+		pMx := take(capPow2 * 8)
+		pT := take(capPow2 * 4)
+		if pK == nil || pK2 == nil || pS == nil || pC == nil || pMn == nil || pMx == nil || pT == nil {
+			return false
+		}
+		sc.HashKeys = unsafe.Slice((*int64)(pK), capPow2)
+		sc.HashKeys2 = unsafe.Slice((*int64)(pK2), capPow2)
+		sc.HashSums = unsafe.Slice((*int64)(pS), capPow2)
+		sc.HashCounts = unsafe.Slice((*uint64)(pC), capPow2)
+		sc.HashMins = unsafe.Slice((*int64)(pMn), capPow2)
+		sc.HashMaxs = unsafe.Slice((*int64)(pMx), capPow2)
+		sc.HashTouched = unsafe.Slice((*uint32)(pT), capPow2)
+	}
+	if topK > 0 {
+		pTI := take(topK * 4)
+		pTS := take(topK * 8)
+		if pTI == nil || pTS == nil {
+			return false
+		}
+		sc.TopKIdx = unsafe.Slice((*int32)(pTI), topK)
+		sc.TopKScore = unsafe.Slice((*float64)(pTS), topK)
+	}
+	runtime.KeepAlive(buf)
+	return true
 }
 
 func init() {
@@ -326,9 +485,9 @@ func evalNativeCore(entry *execEntry, vp *VerifiedProgram, in *EvalInput, res *E
 			args.MultiAggOutPtr = uintptr(unsafe.Pointer(&aggSlots[0]))
 		}
 		if useNoNull && colHasNull == 0 {
-			callJITCode(noNullPtr, uintptr(unsafe.Pointer(&args)))
+			callJITCode(noNullPtr, unsafe.Pointer(&args))
 		} else {
-			callJITCode(codePtr, uintptr(unsafe.Pointer(&args)))
+			callJITCode(codePtr, unsafe.Pointer(&args))
 		}
 	}
 
@@ -463,8 +622,9 @@ func mapWXExecutablePair(code, noNullCode []byte, pageSize int) ([]byte, uintptr
 type CompiledPacked struct {
 	q        PackedQuery
 	pl       packedPlan
-	mem      []byte
+	slab     *execSlab
 	codePtr  uintptr
+	cleanup  runtime.Cleanup
 	native   bool
 	released atomic.Bool
 }
@@ -475,17 +635,13 @@ func (cp *CompiledPacked) IsNative() bool { return cp != nil && cp.native }
 // Release unmaps the executable page backing cp.
 func (cp *CompiledPacked) Release() {
 	if cp != nil && cp.released.CompareAndSwap(false, true) {
-		runtime.SetFinalizer(cp, nil)
-		if cp.mem != nil {
-			mem := cp.mem
-			if err := unix.Munmap(mem); err != nil {
-				cp.released.Store(false)
-				return
-			}
-			recordExecFree(uint64(cap(mem)))
-			cp.mem = nil
+		cp.cleanup.Stop()
+		if cp.slab != nil {
+			s := cp.slab
+			cp.slab = nil
 			cp.codePtr = 0
 			cp.native = false
+			s.dropRef()
 		}
 	}
 }
@@ -523,7 +679,7 @@ func (cp *CompiledPacked) Eval(col PackedCol, rowCount, rowBase int, outIndices 
 	if cp.q.Sink == SinkFilterIndices && len(outIndices) > 0 {
 		args.OutIndices = uintptr(unsafe.Pointer(&outIndices[0]))
 	}
-	callJITCode(cp.codePtr, uintptr(unsafe.Pointer(&args)))
+	callJITCode(cp.codePtr, unsafe.Pointer(&args))
 	delta := args.OutCount - res.Count
 	res.Count = args.OutCount
 	if cp.q.Sink == SinkSumI64 {

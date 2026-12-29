@@ -599,8 +599,17 @@ func VerifyARM64HashCode(words []uint32) error {
 	// Sound forward abstract pointer-provenance taint proof.
 	n := len(effects)
 	if n > 0 {
-		inMask := make([]uint16, n)
-		visited := make([]bool, n)
+		var inMaskBuf [256]uint16
+		var visitedBuf [256]bool
+		var inMask []uint16
+		var visited []bool
+		if n <= len(inMaskBuf) {
+			inMask = inMaskBuf[:n]
+			visited = visitedBuf[:n]
+		} else {
+			inMask = make([]uint16, n)
+			visited = make([]bool, n)
+		}
 		visited[0] = true
 		changed := true
 		for iter := 0; changed && iter < 64; iter++ {

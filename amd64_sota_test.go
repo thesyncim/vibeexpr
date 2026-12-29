@@ -951,8 +951,9 @@ func TestAMD64SOTADifferentialFuzz12000(t *testing.T) {
 	}
 
 	var countAVX2, countNull, countMA int
-	// 1) 4,000+ cases for EmitAMD64AVX2
-	for countAVX2 < 4000 {
+	limit := scaleRaceIters(4000)
+	// 1) 4,000+ cases for EmitAMD64AVX2 (scaled under -race)
+	for countAVX2 < limit {
 		var b Builder
 		b.Reset(2)
 		sk := sinks[rng.IntN(len(sinks))]
@@ -996,8 +997,8 @@ func TestAMD64SOTADifferentialFuzz12000(t *testing.T) {
 		}
 	}
 
-	// 2) 4,000+ cases for EmitAMD64AVX2Nullable
-	for countNull < 4000 {
+	// 2) 4,000+ cases for EmitAMD64AVX2Nullable (scaled under -race)
+	for countNull < limit {
 		var b Builder
 		b.Reset(2)
 		sk := sinks[rng.IntN(len(sinks))]
@@ -1045,9 +1046,9 @@ func TestAMD64SOTADifferentialFuzz12000(t *testing.T) {
 		}
 	}
 
-	// 3) 4,000+ cases for EmitAMD64MultiAggAVX2
+	// 3) 4,000+ cases for EmitAMD64MultiAggAVX2 (scaled under -race)
 	aggOps := []AggOp{AggCount, AggSumI64, AggMinI64, AggMaxI64}
-	for countMA < 4000 {
+	for countMA < limit {
 		var b Builder
 		b.Reset(2)
 		v0 := randIntExpr(&b, 1, false)

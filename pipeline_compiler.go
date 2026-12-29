@@ -4,6 +4,8 @@ import (
 	"fmt"
 	"math"
 	"math/bits"
+
+	"github.com/thesyncim/vibemem"
 )
 
 // pipelineWireMorselRows is the default chunk size for PipelineSinkDirectPGv3.
@@ -111,6 +113,8 @@ type PipelineScratch struct {
 	TopKScore        []float64
 	EvalIn           EvalInput
 	EvalRes          EvalResult
+	lease            vibemem.Lease
+	offHeap          bool
 }
 
 // NewPipelineScratch allocates reusable scratch buffers sized for morsel wire

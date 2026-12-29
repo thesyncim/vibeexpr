@@ -74,8 +74,17 @@ func VerifyAMD64Code(code []byte) error {
 		return fmt.Errorf("%w: AMD64 stream must end with RET", ErrVerifyRejected)
 	}
 
-	validTarget := make([]bool, len(code))
-	offsetToIdx := make([]int, len(code))
+	var validTargetBuf [1024]bool
+	var offsetToIdxBuf [1024]int
+	var validTarget []bool
+	var offsetToIdx []int
+	if len(code) <= len(validTargetBuf) {
+		validTarget = validTargetBuf[:len(code)]
+		offsetToIdx = offsetToIdxBuf[:len(code)]
+	} else {
+		validTarget = make([]bool, len(code))
+		offsetToIdx = make([]int, len(code))
+	}
 	for i := range offsetToIdx {
 		offsetToIdx[i] = -1
 	}
@@ -406,8 +415,17 @@ func VerifyAMD64Code(code []byte) error {
 
 	// Sound forward abstract pointer-provenance fixpoint across all reachable paths.
 	if len(insts) > 0 {
-		inMask := make([]uint16, len(insts))
-		visited := make([]bool, len(insts))
+		var inMaskBuf [256]uint16
+		var visitedBuf [256]bool
+		var inMask []uint16
+		var visited []bool
+		if len(insts) <= len(inMaskBuf) {
+			inMask = inMaskBuf[:len(insts)]
+			visited = visitedBuf[:len(insts)]
+		} else {
+			inMask = make([]uint16, len(insts))
+			visited = make([]bool, len(insts))
+		}
 		visited[0] = true
 		changed := true
 		for iter := 0; changed && iter < 64; iter++ {

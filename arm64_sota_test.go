@@ -596,53 +596,84 @@ func TestARM64NEONNullableAllSinksAnd3VL(t *testing.T) {
 			if err != nil {
 				t.Fatalf("EmitARM64NEONNullable: %v", err)
 			}
-			entry := execEntry{vp: vp}
-			if err := entry.mapCode(raw, nil, nativePageSize()); err != nil {
-				t.Fatalf("mapCode neon-null: %v", err)
-			}
-			defer entry.release()
-			for _, n := range lengths {
-				for _, pct := range densities {
-					inWant := buildInput(n, pct, uint64(n*31+int(pct*10)+1))
-					inGot := buildInput(n, pct, uint64(n*31+int(pct*10)+1))
-					var want, got EvalResult
-					if err := EvalInterpreted(tc.p, &inWant, &want); err != nil {
-						t.Fatal(err)
-					}
-					mem := newARM64EmuMem(tc.p, &inGot, &got)
-					if err := runARM64EmuMem(w, mem); err != nil {
-						t.Fatalf("n=%d pct=%.1f emu: %v", n, pct, err)
-					}
-					mem.syncResult(&got)
-					assertEvalEqual(t, tc.name, tc.p, &inGot, &got, &want)
-					if tc.p.Sink == SinkFilterBitmask && n > 0 {
-						nw := (n + 63) >> 6
-						if !reflect.DeepEqual(inGot.OutBitmask[:nw], inWant.OutBitmask[:nw]) {
-							t.Fatalf("n=%d pct=%.1f bitmask mismatch", n, pct)
+			var evalNative func(*EvalInput, *EvalResult) error
+			err = runARM64NativePair(vp, raw, nil, func(eval func(*EvalInput, *EvalResult) error) {
+				evalNative = eval
+				for _, n := range lengths {
+					for _, pct := range densities {
+						inWant := buildInput(n, pct, uint64(n*31+int(pct*10)+1))
+						inGot := buildInput(n, pct, uint64(n*31+int(pct*10)+1))
+						var want, got EvalResult
+						if err := EvalInterpreted(tc.p, &inWant, &want); err != nil {
+							t.Fatal(err)
 						}
-					}
-					if tc.p.Sink == SinkFilterIndices && want.Count > 0 {
-						if !reflect.DeepEqual(inGot.OutIndices[:want.Count], inWant.OutIndices[:want.Count]) {
-							t.Fatalf("n=%d pct=%.1f indices mismatch", n, pct)
+						mem := newARM64EmuMem(tc.p, &inGot, &got)
+						if err := runARM64EmuMem(w, mem); err != nil {
+							t.Fatalf("n=%d pct=%.1f emu: %v", n, pct, err)
 						}
-					}
-					// Native Apple Silicon execution check on representative sizes/densities.
-					if n == 1 || n == 4 || n == 65 || n == 129 || n == 257 {
-						inNat := buildInput(n, pct, uint64(n*31+int(pct*10)+1))
-						var gotNat EvalResult
-						if err := evalExecEntry(&entry, &inNat, &gotNat); err != nil {
-							t.Fatalf("n=%d pct=%.1f native: %v", n, pct, err)
-						}
-						assertEvalEqual(t, tc.name+"-native", tc.p, &inNat, &gotNat, &want)
+						mem.syncResult(&got)
+						assertEvalEqual(t, tc.name, tc.p, &inGot, &got, &want)
 						if tc.p.Sink == SinkFilterBitmask && n > 0 {
 							nw := (n + 63) >> 6
-							if !reflect.DeepEqual(inNat.OutBitmask[:nw], inWant.OutBitmask[:nw]) {
-								t.Fatalf("n=%d pct=%.1f native bitmask mismatch", n, pct)
+							if !reflect.DeepEqual(inGot.OutBitmask[:nw], inWant.OutBitmask[:nw]) {
+								t.Fatalf("n=%d pct=%.1f bitmask mismatch", n, pct)
 							}
 						}
 						if tc.p.Sink == SinkFilterIndices && want.Count > 0 {
-							if !reflect.DeepEqual(inNat.OutIndices[:want.Count], inWant.OutIndices[:want.Count]) {
-								t.Fatalf("n=%d pct=%.1f native indices mismatch", n, pct)
+							if !reflect.DeepEqual(inGot.OutIndices[:want.Count], inWant.OutIndices[:want.Count]) {
+								t.Fatalf("n=%d pct=%.1f indices mismatch", n, pct)
+							}
+						}
+						if evalNative != nil && (n == 1 || n == 4 || n == 65 || n == 129 || n == 257) {
+							inNat := buildInput(n, pct, uint64(n*31+int(pct*10)+1))
+							var gotNat EvalResult
+							if err := evalNative(&inNat, &gotNat); err != nil {
+								t.Fatalf("n=%d pct=%.1f native: %v", n, pct, err)
+							}
+							assertEvalEqual(t, tc.name+"-native", tc.p, &inNat, &gotNat, &want)
+							if tc.p.Sink == SinkFilterBitmask && n > 0 {
+								nw := (n + 63) >> 6
+								if !reflect.DeepEqual(inNat.OutBitmask[:nw], inWant.OutBitmask[:nw]) {
+									t.Fatalf("n=%d pct=%.1f native bitmask mismatch", n, pct)
+								}
+							}
+							if tc.p.Sink == SinkFilterIndices && want.Count > 0 {
+								if !reflect.DeepEqual(inNat.OutIndices[:want.Count], inWant.OutIndices[:want.Count]) {
+									t.Fatalf("n=%d pct=%.1f native indices mismatch", n, pct)
+								}
+							}
+						}
+					}
+				}
+			})
+			if err != nil {
+				t.Fatalf("mapCode neon-null: %v", err)
+			}
+			// Also run emulator checks on non-native builds (!arm64 or -tags nojit).
+			if evalNative == nil {
+				for _, n := range lengths {
+					for _, pct := range densities {
+						inWant := buildInput(n, pct, uint64(n*31+int(pct*10)+1))
+						inGot := buildInput(n, pct, uint64(n*31+int(pct*10)+1))
+						var want, got EvalResult
+						if err := EvalInterpreted(tc.p, &inWant, &want); err != nil {
+							t.Fatal(err)
+						}
+						mem := newARM64EmuMem(tc.p, &inGot, &got)
+						if err := runARM64EmuMem(w, mem); err != nil {
+							t.Fatalf("n=%d pct=%.1f emu: %v", n, pct, err)
+						}
+						mem.syncResult(&got)
+						assertEvalEqual(t, tc.name, tc.p, &inGot, &got, &want)
+						if tc.p.Sink == SinkFilterBitmask && n > 0 {
+							nw := (n + 63) >> 6
+							if !reflect.DeepEqual(inGot.OutBitmask[:nw], inWant.OutBitmask[:nw]) {
+								t.Fatalf("n=%d pct=%.1f bitmask mismatch", n, pct)
+							}
+						}
+						if tc.p.Sink == SinkFilterIndices && want.Count > 0 {
+							if !reflect.DeepEqual(inGot.OutIndices[:want.Count], inWant.OutIndices[:want.Count]) {
+								t.Fatalf("n=%d pct=%.1f indices mismatch", n, pct)
 							}
 						}
 					}
@@ -970,22 +1001,20 @@ func TestARM64HashGroupCol2AndPRFM(t *testing.T) {
 					}
 				}
 
-				// Execute natively on Apple Silicon via execEntry.mapCode + evalExecEntry.
-				entry := execEntry{vp: vp}
-				if err := entry.mapCode(rawGen, nnRaw, nativePageSize()); err != nil {
+				// Execute natively on Apple Silicon when native JIT is enabled.
+				if err := runARM64NativePair(vp, rawGen, nnRaw, func(eval func(*EvalInput, *EvalResult) error) {
+					if err := eval(&inN, &gotNat); err != nil {
+						t.Fatal(err)
+					}
+					assertEvalEqual(t, "hash2-native", p, &inN, &gotNat, &want)
+					if !reflect.DeepEqual(inN.HashKeys, inW.HashKeys) ||
+						!reflect.DeepEqual(inN.HashKeys2, inW.HashKeys2) ||
+						!reflect.DeepEqual(inN.HashSums, inW.HashSums) ||
+						!reflect.DeepEqual(inN.HashCounts, inW.HashCounts) {
+						t.Fatalf("hash2-native table mismatch")
+					}
+				}); err != nil {
 					t.Fatalf("mapCode hash2: %v", err)
-				}
-				if err := evalExecEntry(&entry, &inN, &gotNat); err != nil {
-					entry.release()
-					t.Fatal(err)
-				}
-				entry.release()
-				assertEvalEqual(t, "hash2-native", p, &inN, &gotNat, &want)
-				if !reflect.DeepEqual(inN.HashKeys, inW.HashKeys) ||
-					!reflect.DeepEqual(inN.HashKeys2, inW.HashKeys2) ||
-					!reflect.DeepEqual(inN.HashSums, inW.HashSums) ||
-					!reflect.DeepEqual(inN.HashCounts, inW.HashCounts) {
-					t.Fatalf("hash2-native table mismatch")
 				}
 			}
 		}

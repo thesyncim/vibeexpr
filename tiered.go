@@ -16,11 +16,78 @@ type tieredEntry struct {
 	compiled atomic.Pointer[CompiledProgram]
 }
 
+type tieredSlot struct {
+	key uint64
+	ent *tieredEntry
+}
+
 type tieredShard struct {
 	// Lock-free open-addressed fast table for hot promoted entries.
 	fast    [tieredFastSlots]atomic.Pointer[tieredEntry]
 	mu      sync.RWMutex
-	entries map[uint64]*tieredEntry
+	entries []tieredSlot
+	count   int
+}
+
+func mixExecFP(k uint64) uint64 {
+	k ^= k >> 33
+	k *= 0xff51afd7ed558ccd
+	k ^= k >> 33
+	k *= 0xc4ceb9fe1a85ec53
+	return k ^ (k >> 33)
+}
+
+func (sh *tieredShard) lookupTableLocked(fp uint64) *tieredEntry {
+	if sh.count == 0 {
+		return nil
+	}
+	mask := uint64(len(sh.entries) - 1)
+	i := mixExecFP(fp) & mask
+	for {
+		sl := sh.entries[i]
+		if sl.ent == nil {
+			return nil
+		}
+		if sl.key == fp {
+			return sl.ent
+		}
+		i = (i + 1) & mask
+	}
+}
+
+func (sh *tieredShard) insertTableLocked(fp uint64, ent *tieredEntry) {
+	if len(sh.entries) == 0 {
+		sh.entries = make([]tieredSlot, 16)
+	} else if (sh.count+1)*5 > len(sh.entries)*4 {
+		old := sh.entries
+		sh.entries = make([]tieredSlot, len(old)<<1)
+		mask := uint64(len(sh.entries) - 1)
+		for _, sl := range old {
+			if sl.ent == nil {
+				continue
+			}
+			j := mixExecFP(sl.key) & mask
+			for sh.entries[j].ent != nil {
+				j = (j + 1) & mask
+			}
+			sh.entries[j] = sl
+		}
+	}
+	mask := uint64(len(sh.entries) - 1)
+	i := mixExecFP(fp) & mask
+	for {
+		sl := sh.entries[i]
+		if sl.ent == nil {
+			sh.entries[i] = tieredSlot{key: fp, ent: ent}
+			sh.count++
+			return
+		}
+		if sl.key == fp {
+			sh.entries[i].ent = ent
+			return
+		}
+		i = (i + 1) & mask
+	}
 }
 
 func (sh *tieredShard) lookupFast(fp uint64) *tieredEntry {
@@ -80,9 +147,6 @@ func NewTieredExecutor(maxCodeBytes, promoteRows, promoteHits int) *TieredExecut
 		promoteRows: promoteRows,
 		promoteHits: uint64(promoteHits),
 	}
-	for i := range te.shards {
-		te.shards[i].entries = make(map[uint64]*tieredEntry)
-	}
 	return te
 }
 
@@ -105,12 +169,15 @@ func (e *TieredExecutor) Close() error {
 		for j := range sh.fast {
 			sh.fast[j].Store(nil)
 		}
-		for k, ent := range sh.entries {
-			if cp := ent.compiled.Swap(nil); cp != nil {
-				cp.Release()
+		for j, sl := range sh.entries {
+			if sl.ent != nil {
+				if cp := sl.ent.compiled.Swap(nil); cp != nil {
+					cp.Release()
+				}
+				sh.entries[j] = tieredSlot{}
 			}
-			delete(sh.entries, k)
 		}
+		sh.count = 0
 		sh.mu.Unlock()
 	}
 	return e.cache.Close()
@@ -127,7 +194,7 @@ func (e *TieredExecutor) IsCompiled(p *Program) bool {
 		return true
 	}
 	sh.mu.RLock()
-	ent := sh.entries[fp]
+	ent := sh.lookupTableLocked(fp)
 	sh.mu.RUnlock()
 	return ent != nil && ent.compiled.Load() != nil
 }
@@ -150,7 +217,7 @@ func (e *TieredExecutor) Eval(p *Program, in *EvalInput, res *EvalResult) error 
 	}
 
 	sh.mu.RLock()
-	ent := sh.entries[fp]
+	ent := sh.lookupTableLocked(fp)
 	sh.mu.RUnlock()
 
 	if ent != nil {
@@ -162,10 +229,10 @@ func (e *TieredExecutor) Eval(p *Program, in *EvalInput, res *EvalResult) error 
 
 	if ent == nil {
 		sh.mu.Lock()
-		ent = sh.entries[fp]
+		ent = sh.lookupTableLocked(fp)
 		if ent == nil {
 			ent = &tieredEntry{fp: fp}
-			sh.entries[fp] = ent
+			sh.insertTableLocked(fp, ent)
 		}
 		sh.mu.Unlock()
 	}

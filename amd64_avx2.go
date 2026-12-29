@@ -3,12 +3,7 @@ package exprjit
 import (
 	"fmt"
 	"math"
-
-	"golang.org/x/sys/cpu"
 )
-
-// hostHasAVX2 reports runtime AVX2 availability on amd64 (always false elsewhere).
-func hostHasAVX2() bool { return cpu.X86.HasAVX2 }
 
 func (a *x64Asm) addImm8(rd, imm uint8) {
 	a.emit(rex(1, 0, 0, rd), 0x83, modrm(3, 0, rd), imm)

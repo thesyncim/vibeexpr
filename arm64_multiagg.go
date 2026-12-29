@@ -20,9 +20,12 @@ func (vp *VerifiedProgram) EmitARM64MultiAgg() ([]uint32, []byte, []byte, error)
 		}
 	}
 	var noNullRaw []byte
-	if _, neonRaw, nerr := vp.emitARM64MultiAggNEON(); nerr == nil {
-		noNullRaw = neonRaw
-	} else if !hasNullIf {
+	if hostHasASIMD() {
+		if _, neonRaw, nerr := vp.emitARM64MultiAggNEON(); nerr == nil {
+			noNullRaw = neonRaw
+		}
+	}
+	if noNullRaw == nil && !hasNullIf {
 		if _, nnRaw, nerr := vp.emitARM64MultiAggVariant(false); nerr == nil {
 			noNullRaw = nnRaw
 		}

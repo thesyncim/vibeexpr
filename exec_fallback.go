@@ -25,6 +25,21 @@ func (c *CodeCache) EntryCount() int { return 0 }
 // UsedBytes returns the executable bytes retained (0 on fallback builds).
 func (c *CodeCache) UsedBytes() int { return 0 }
 
+// CompileBatch verifies each program and returns pure-Go fallback handles.
+func (c *CodeCache) CompileBatch(progs ...*Program) ([]*CompiledProgram, error) {
+	out := make([]*CompiledProgram, len(progs))
+	for i, p := range progs {
+		cp, err := c.Compile(p)
+		if err != nil {
+			return nil, err
+		}
+		out[i] = cp
+	}
+	return out, nil
+}
+
+func carveOffHeapScratch(_ []byte, _ *PipelineScratch, _, _ int) bool { return false }
+
 // Compile verifies p and returns a pure-Go fallback handle.
 func (c *CodeCache) Compile(p *Program) (*CompiledProgram, error) {
 	vp, err := VerifyIR(p)

@@ -80,6 +80,7 @@ func (k KernelKind) String() string {
 type CompileInfo struct {
 	Sink             SinkKind
 	Arch             string
+	CPU              CPUFeatures
 	Native           bool
 	PrimaryKernel    KernelKind
 	FastKernel       KernelKind
@@ -104,6 +105,9 @@ func (ci CompileInfo) Format() string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "Sink: %s\n", sinkName)
 	fmt.Fprintf(&b, "Arch: %s (native=%t)\n", ci.Arch, ci.Native)
+	if ci.CPU.Source != "" {
+		fmt.Fprintf(&b, "CPU: %s\n", ci.CPU.String())
+	}
 	fmt.Fprintf(&b, "Primary kernel: %s (%d B)\n", ci.PrimaryKernel, ci.CodeBytes)
 	if ci.HasFastKernel {
 		fmt.Fprintf(&b, "Fast kernel: %s (%d B)\n", ci.FastKernel, ci.NoNullCodeBytes)
@@ -121,11 +125,12 @@ func (ci CompileInfo) Format() string {
 
 func baseCompileInfo(vp *VerifiedProgram) CompileInfo {
 	if vp == nil {
-		return CompileInfo{Arch: runtime.GOARCH, PrimaryKernel: KernelInterpreted}
+		return CompileInfo{Arch: runtime.GOARCH, CPU: HostCPUFeatures(), PrimaryKernel: KernelInterpreted}
 	}
 	return CompileInfo{
 		Sink:          vp.Program.Sink,
 		Arch:          runtime.GOARCH,
+		CPU:           HostCPUFeatures(),
 		PrimaryKernel: KernelInterpreted,
 		NumCols:       vp.Program.NumCols,
 		NodeCount:     len(vp.Program.Nodes),

@@ -35,21 +35,22 @@ type CompiledProgram struct {
 	entry    *execEntry
 	vp       *VerifiedProgram
 	info     CompileInfo
+	cleanup  runtime.Cleanup
 	released atomic.Bool
 }
 
 // Release drops this handle's reference to the backing executable mapping.
-// Safe to call multiple times; a finalizer also guards against omitted calls.
+// Safe to call multiple times; a runtime.AddCleanup hook also guards against omitted calls.
 func (cp *CompiledProgram) Release() {
 	if cp != nil && cp.released.CompareAndSwap(false, true) {
-		runtime.SetFinalizer(cp, nil)
+		cp.cleanup.Stop()
 		cp.entry.dropRef()
 	}
 }
 
 func (e *execEntry) newHandleOwned() *CompiledProgram {
 	cp := &CompiledProgram{entry: e, vp: e.vp, info: e.info}
-	runtime.SetFinalizer(cp, (*CompiledProgram).Release)
+	cp.cleanup = runtime.AddCleanup(cp, (*execEntry).dropRef, e)
 	return cp
 }
 
@@ -97,14 +98,6 @@ type codeCacheShard struct {
 	hand     int // CLOCK eviction hand
 	closed   bool
 	inflight map[uint64]*compileWait
-}
-
-func mixExecFP(k uint64) uint64 {
-	k ^= k >> 33
-	k *= 0xff51afd7ed558ccd
-	k ^= k >> 33
-	k *= 0xc4ceb9fe1a85ec53
-	return k ^ (k >> 33)
 }
 
 // CodeCache manages bounded W^X executable mappings for verified expression DAGs.
@@ -369,6 +362,33 @@ func (c *CodeCache) Compile(p *Program) (*CompiledProgram, error) {
 	return c.compileVerified(vp)
 }
 
+func (s *codeCacheShard) evictForLocked(needed, maxByte int) {
+	for s.used+needed > maxByte && s.count > 0 && len(s.entries) > 0 {
+		victimIdx := -1
+		n := len(s.entries)
+		for steps := 0; steps < n*2; steps++ {
+			idx := s.hand % n
+			s.hand = (idx + 1) % n
+			e := s.entries[idx].entry
+			if e == nil {
+				continue
+			}
+			if e.accessed.CompareAndSwap(1, 0) {
+				continue
+			}
+			victimIdx = idx
+			break
+		}
+		if victimIdx < 0 {
+			break
+		}
+		v := s.entries[victimIdx].entry
+		s.used -= v.size()
+		s.deleteSlotLocked(uint64(victimIdx))
+		v.dropRef()
+	}
+}
+
 func (c *CodeCache) compileVerified(vp *VerifiedProgram) (*CompiledProgram, error) {
 	if vp == nil {
 		return nil, ErrInvalidIR
@@ -445,30 +465,7 @@ func (c *CodeCache) compileVerified(vp *VerifiedProgram) (*CompiledProgram, erro
 
 	// Approximate CLOCK eviction bounded by shardMaxByte.
 	needed := entry.size()
-	for sh.used+needed > c.shardMaxByte && sh.count > 0 && len(sh.entries) > 0 {
-		victimIdx := -1
-		n := len(sh.entries)
-		for steps := 0; steps < n*2; steps++ {
-			idx := sh.hand % n
-			sh.hand = (idx + 1) % n
-			e := sh.entries[idx].entry
-			if e == nil {
-				continue
-			}
-			if e.accessed.CompareAndSwap(1, 0) {
-				continue
-			}
-			victimIdx = idx
-			break
-		}
-		if victimIdx < 0 {
-			break
-		}
-		v := sh.entries[victimIdx].entry
-		sh.used -= v.size()
-		sh.deleteSlotLocked(uint64(victimIdx))
-		v.dropRef()
-	}
+	sh.evictForLocked(needed, c.shardMaxByte)
 
 	entry.accessed.Store(1)
 	sh.insertLocked(fp, entry)
@@ -501,6 +498,13 @@ func (c *CodeCache) buildEntry(vp *VerifiedProgram) (*execEntry, *CompiledProgra
 
 	raw, noNullRaw, info, err := optVP.emitAndVerifyHost()
 	if err != nil {
+		if err == ErrUnsupported {
+			// Unsupported ISA / CPU feature / backend path: fail safe to verified interpreter.
+			info.Native = false
+			info.PrimaryKernel = KernelInterpreted
+			info.ParamCount = vp.ParamCount
+			return nil, &CompiledProgram{vp: vp, info: info}, nil
+		}
 		// Verifier failures are hard security errors, never silently ignored.
 		return nil, nil, err
 	}
@@ -533,10 +537,6 @@ func (vp *VerifiedProgram) emitAndVerifyHost() ([]byte, []byte, CompileInfo, err
 	switch runtime.GOARCH {
 	case "arm64":
 		if vp.Program.Sink == SinkHashGroupSum || vp.Program.Sink == SinkHashGroupMinMaxSumCount {
-			if vp.Program.HasGroupCol2 {
-				info.SIMDRejectReason = "composite 2-column hash group uses interpreter until Phase 2 backends land"
-				return nil, nil, info, ErrUnsupported
-			}
 			_, raw, noNullRaw, err := vp.EmitARM64Hash()
 			info.Native = err == nil
 			info.PrimaryKernel = KernelARM64Hash
@@ -554,16 +554,29 @@ func (vp *VerifiedProgram) emitAndVerifyHost() ([]byte, []byte, CompileInfo, err
 			info.Native = err == nil
 			info.PrimaryKernel = KernelARM64MultiAgg
 			info.CodeBytes = len(raw)
+			if hostHasASIMD() {
+				if _, nullNeonRaw, nerr := vp.EmitARM64NEONNullable(); nerr == nil {
+					raw = nullNeonRaw
+					info.PrimaryKernel = KernelARM64NEONNullable
+					info.CodeBytes = len(raw)
+					info.VectorWidth = 2
+					info.Unroll = 1
+				}
+			}
 			if len(noNullRaw) > 0 {
 				info.HasFastKernel = true
 				info.NoNullCodeBytes = len(noNullRaw)
-				if vp.isNEONMultiAggEligible() {
+				if hostHasASIMD() && vp.isNEONMultiAggEligible() {
 					info.FastKernel = KernelARM64NEON
 					info.VectorWidth = 2
 					info.Unroll = 1
 				} else {
 					info.FastKernel = KernelARM64MultiAgg
-					info.SIMDRejectReason = "multi-aggregate fusion uses scalar non-null loop (f64 or non-NEON op)"
+					if !hostHasASIMD() {
+						info.SIMDRejectReason = "CPU lacks ASIMD"
+					} else {
+						info.SIMDRejectReason = "multi-aggregate fusion uses scalar non-null loop (f64 or non-NEON op)"
+					}
 				}
 			} else {
 				info.SIMDRejectReason = "multi-aggregate fusion uses single-pass scalar loop"
@@ -578,8 +591,46 @@ func (vp *VerifiedProgram) emitAndVerifyHost() ([]byte, []byte, CompileInfo, err
 			info.Native = true
 			info.PrimaryKernel = KernelARM64F64Scalar
 			info.CodeBytes = len(raw)
-			if _, neonRaw, nerr := vp.EmitARM64F64NEON(); nerr == nil {
-				info.FastKernel = KernelARM64F64NEON
+			if hostHasASIMD() {
+				if _, neonRaw, nerr := vp.EmitARM64F64NEON(); nerr == nil {
+					info.FastKernel = KernelARM64F64NEON
+					info.HasFastKernel = true
+					info.NoNullCodeBytes = len(neonRaw)
+					info.VectorWidth = 2
+					info.Unroll = 2
+					return raw, neonRaw, info, nil
+				} else {
+					info.SIMDRejectReason = nerr.Error()
+				}
+			} else {
+				info.SIMDRejectReason = "CPU lacks ASIMD"
+			}
+			return raw, nil, info, nil
+		}
+		var raw []byte
+		var err error
+		if hostHasASIMD() {
+			if _, nullNeonRaw, nerr := vp.EmitARM64NEONNullable(); nerr == nil {
+				raw = nullNeonRaw
+				info.Native = true
+				info.PrimaryKernel = KernelARM64NEONNullable
+				info.CodeBytes = len(raw)
+				info.VectorWidth = 2
+				info.Unroll = 1
+			}
+		}
+		if raw == nil {
+			_, raw, err = vp.EmitARM64()
+			if err != nil {
+				return nil, nil, info, err
+			}
+			info.Native = true
+			info.PrimaryKernel = KernelARM64Scalar
+			info.CodeBytes = len(raw)
+		}
+		if hostHasASIMD() {
+			if _, neonRaw, nerr := vp.EmitARM64NEON(); nerr == nil {
+				info.FastKernel = KernelARM64NEON
 				info.HasFastKernel = true
 				info.NoNullCodeBytes = len(neonRaw)
 				info.VectorWidth = 2
@@ -588,24 +639,8 @@ func (vp *VerifiedProgram) emitAndVerifyHost() ([]byte, []byte, CompileInfo, err
 			} else {
 				info.SIMDRejectReason = nerr.Error()
 			}
-			return raw, nil, info, nil
-		}
-		_, raw, err := vp.EmitARM64()
-		if err != nil {
-			return nil, nil, info, err
-		}
-		info.Native = true
-		info.PrimaryKernel = KernelARM64Scalar
-		info.CodeBytes = len(raw)
-		if _, neonRaw, nerr := vp.EmitARM64NEON(); nerr == nil {
-			info.FastKernel = KernelARM64NEON
-			info.HasFastKernel = true
-			info.NoNullCodeBytes = len(neonRaw)
-			info.VectorWidth = 2
-			info.Unroll = 2
-			return raw, neonRaw, info, nil
 		} else {
-			info.SIMDRejectReason = nerr.Error()
+			info.SIMDRejectReason = "CPU lacks ASIMD"
 		}
 		if _, noNullRaw, nerr := vp.EmitARM64NoNull(); nerr == nil {
 			info.FastKernel = KernelARM64NoNull
@@ -616,6 +651,10 @@ func (vp *VerifiedProgram) emitAndVerifyHost() ([]byte, []byte, CompileInfo, err
 		return raw, nil, info, nil
 	case "amd64":
 		if vp.Program.Sink == SinkHashGroupSum || vp.Program.Sink == SinkHashGroupMinMaxSumCount {
+			if vp.UsesF64 && !hostHasAVX() {
+				info.SIMDRejectReason = "CPU lacks AVX for VEX scalar float64"
+				return nil, nil, info, ErrUnsupported
+			}
 			raw, err := vp.EmitAMD64Hash()
 			info.Native = err == nil
 			info.PrimaryKernel = KernelAMD64Hash
@@ -624,14 +663,35 @@ func (vp *VerifiedProgram) emitAndVerifyHost() ([]byte, []byte, CompileInfo, err
 			return raw, nil, info, err
 		}
 		if vp.Program.Sink == SinkMultiAgg {
+			if vp.UsesF64 && !hostHasAVX() {
+				info.SIMDRejectReason = "CPU lacks AVX for VEX scalar float64"
+				return nil, nil, info, ErrUnsupported
+			}
 			raw, err := vp.EmitAMD64MultiAgg()
 			info.Native = err == nil
 			info.PrimaryKernel = KernelAMD64MultiAgg
 			info.CodeBytes = len(raw)
-			info.SIMDRejectReason = "multi-aggregate fusion uses single-pass scalar loop"
+			if hostHasAVX2() {
+				if avxRaw, aerr := vp.EmitAMD64MultiAggAVX2(); aerr == nil {
+					info.FastKernel = KernelAMD64AVX2
+					info.HasFastKernel = true
+					info.NoNullCodeBytes = len(avxRaw)
+					info.VectorWidth = 4
+					info.Unroll = 1
+					return raw, avxRaw, info, err
+				} else {
+					info.SIMDRejectReason = aerr.Error()
+				}
+			} else {
+				info.SIMDRejectReason = "CPU lacks AVX2"
+			}
 			return raw, nil, info, err
 		}
 		if vp.UsesF64 {
+			if !hostHasAVX() {
+				info.SIMDRejectReason = "CPU lacks AVX for VEX scalar float64"
+				return nil, nil, info, ErrUnsupported
+			}
 			raw, err := vp.EmitAMD64F64()
 			if err != nil {
 				return nil, nil, info, err
@@ -655,13 +715,27 @@ func (vp *VerifiedProgram) emitAndVerifyHost() ([]byte, []byte, CompileInfo, err
 			}
 			return raw, nil, info, nil
 		}
-		raw, err := vp.EmitAMD64()
-		if err != nil {
-			return nil, nil, info, err
+		var raw []byte
+		var err error
+		if hostHasAVX2() {
+			if avxNullRaw, aerr := vp.EmitAMD64AVX2Nullable(); aerr == nil {
+				raw = avxNullRaw
+				info.Native = true
+				info.PrimaryKernel = KernelAMD64AVX2Nullable
+				info.CodeBytes = len(raw)
+				info.VectorWidth = 4
+				info.Unroll = 1
+			}
 		}
-		info.Native = true
-		info.PrimaryKernel = KernelAMD64Scalar
-		info.CodeBytes = len(raw)
+		if raw == nil {
+			raw, err = vp.EmitAMD64()
+			if err != nil {
+				return nil, nil, info, err
+			}
+			info.Native = true
+			info.PrimaryKernel = KernelAMD64Scalar
+			info.CodeBytes = len(raw)
+		}
 		if hostHasAVX2() {
 			if avxRaw, aerr := vp.EmitAMD64AVX2(); aerr == nil {
 				info.FastKernel = KernelAMD64AVX2
@@ -701,6 +775,9 @@ func CompilePacked(q PackedQuery) (*CompiledPacked, error) {
 	var raw []byte
 	switch runtime.GOARCH {
 	case "arm64":
+		if !hostHasASIMD() {
+			return &CompiledPacked{q: q, pl: pl}, nil
+		}
 		_, raw, err = EmitARM64Packed(pl)
 	case "amd64":
 		if hostHasAVX2() {
@@ -723,8 +800,165 @@ func CompilePacked(q PackedQuery) (*CompiledPacked, error) {
 		cp.Release()
 		return &CompiledPacked{q: q, pl: pl}, nil
 	}
-	runtime.SetFinalizer(cp, (*CompiledPacked).Release)
+	cp.cleanup = runtime.AddCleanup(cp, (*execSlab).dropRef, cp.slab)
 	return cp, nil
+}
+
+// CompileBatch verifies and emits all cold programs in progs, packing their
+// verified machine-code pairs (16-byte aligned) into a single shared W^X slab
+// (RW -> RX flipped once on seal). Dramatically reduces executable page waste
+// (15x-40x on 16 KiB Apple Silicon pages) and iTLB pressure for multi-query sets.
+func (c *CodeCache) CompileBatch(progs ...*Program) ([]*CompiledProgram, error) {
+	if len(progs) == 0 {
+		return nil, nil
+	}
+	out := make([]*CompiledProgram, len(progs))
+	type pendingItem struct {
+		idx   int
+		fp    uint64
+		vp    *VerifiedProgram
+		optVP *VerifiedProgram
+		info  CompileInfo
+	}
+	var pending []pendingItem
+	var codeItems []batchCodeItem
+
+	for i, p := range progs {
+		if err := p.verify(nil, false); err != nil {
+			if _, derr := VerifyIR(p); derr != nil {
+				return nil, derr
+			}
+			return nil, err
+		}
+		fp := p.Fingerprint()
+		sh := c.shardFor(fp)
+		sh.mu.RLock()
+		if sh.closed {
+			sh.mu.RUnlock()
+			for _, h := range out {
+				if h != nil {
+					h.Release()
+				}
+			}
+			return nil, ErrCacheClosed
+		}
+		if e := sh.lookupLocked(fp); e != nil {
+			e.accessed.Store(1)
+			out[i] = e.newHandle()
+			sh.mu.RUnlock()
+			continue
+		}
+		sh.mu.RUnlock()
+
+		vp, err := VerifyIR(p)
+		if err != nil {
+			for _, h := range out {
+				if h != nil {
+					h.Release()
+				}
+			}
+			return nil, err
+		}
+		if vp.Program.Sink == SinkTopKF64 {
+			info := baseCompileInfo(vp)
+			info.SIMDRejectReason = "TopKF64 uses specialized pure-Go heap kernel"
+			out[i] = &CompiledProgram{vp: vp, info: info}
+			continue
+		}
+		var nodes [MaxOps]Node
+		optP, _ := vp.Program.optimizeCore(nil, nodes[:0])
+		optVP, err := VerifyIR(&optP)
+		if err != nil {
+			optVP = vp
+		}
+		raw, noNullRaw, info, err := optVP.emitAndVerifyHost()
+		if err != nil {
+			if err == ErrUnsupported {
+				out[i] = &CompiledProgram{vp: vp, info: info}
+				continue
+			}
+			for _, h := range out {
+				if h != nil {
+					h.Release()
+				}
+			}
+			return nil, err
+		}
+		info.ParamCount = vp.ParamCount
+		pending = append(pending, pendingItem{idx: i, fp: fp, vp: vp, optVP: optVP, info: info})
+		codeItems = append(codeItems, batchCodeItem{code: raw, noNullCode: noNullRaw})
+	}
+
+	if len(pending) == 0 {
+		return out, nil
+	}
+	mapped, err := mapWXBatch(codeItems, c.pageSize)
+	if err != nil {
+		// Fall back cleanly to individual Compile calls (or interpreter on mmap denial).
+		for _, pi := range pending {
+			cp, cerr := c.compileVerified(pi.vp)
+			if cerr != nil {
+				for _, h := range out {
+					if h != nil {
+						h.Release()
+					}
+				}
+				return nil, cerr
+			}
+			out[pi.idx] = cp
+		}
+		return out, nil
+	}
+
+	for j, pi := range pending {
+		mi := mapped[j]
+		entry := &execEntry{
+			vp:            pi.optVP,
+			execMapping:   execMapping{slab: mi.slab, byteSize: mi.byteSize},
+			codePtr:       mi.codePtr,
+			codeNoNullPtr: mi.codeNoNullPtr,
+			info:          pi.info,
+		}
+		entry.refs.Store(1)
+		probe := &CompiledProgram{entry: entry, vp: pi.optVP, info: pi.info}
+		if err := probe.VerifyAgainstOracle(pi.vp); err != nil {
+			entry.dropRef()
+			fb := baseCompileInfo(pi.vp)
+			fb.SIMDRejectReason = "oracle self-check mismatch; failed closed to interpreter"
+			out[pi.idx] = &CompiledProgram{vp: pi.vp, info: fb}
+			continue
+		}
+
+		sh := c.shardFor(pi.fp)
+		sh.mu.Lock()
+		if sh.closed {
+			entry.dropRef()
+			for k := j + 1; k < len(mapped); k++ {
+				mapped[k].slab.dropRef()
+			}
+			sh.mu.Unlock()
+			for _, h := range out {
+				if h != nil {
+					h.Release()
+				}
+			}
+			return nil, ErrCacheClosed
+		}
+		if existing := sh.lookupLocked(pi.fp); existing != nil {
+			entry.dropRef()
+			existing.accessed.Store(1)
+			out[pi.idx] = existing.newHandle()
+			sh.mu.Unlock()
+			continue
+		}
+		sh.evictForLocked(entry.size(), c.shardMaxByte)
+		entry.accessed.Store(1)
+		sh.insertLocked(pi.fp, entry)
+		sh.used += entry.size()
+		out[pi.idx] = entry.newHandle()
+		sh.mu.Unlock()
+	}
+	return out, nil
 }
 
 // Place the optional second kernel on a 16-byte boundary and round the

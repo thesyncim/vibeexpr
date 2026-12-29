@@ -164,8 +164,8 @@ func TestCrossArchFormalDifferentialFuzz100K(t *testing.T) {
 	}
 
 	// Phase 1: 12,000 SIMD-eligible programs x 7 backends = 84,000 differential checks!
-	// (Also guarantees heavy coverage of ARM64 NEON, AMD64 AVX2, and fast fallback.)
-	for iter := range 12000 {
+	// (Also guarantees heavy coverage of ARM64 NEON, AMD64 AVX2, and fast fallback; scaled under -race.)
+	for iter := range scaleRaceIters(12000) {
 		p := genSIMDEligibleProgram(rng)
 		vp, err := VerifyIR(p)
 		if err != nil {
@@ -242,8 +242,8 @@ func TestCrossArchFormalDifferentialFuzz100K(t *testing.T) {
 		}
 	}
 
-	// Phase 2: 2,000 full arbitrary DAG programs (3VL nulls + all sinks + div/mod) x 4 backends = 8,000 checks!
-	for iter := range 2000 {
+	// Phase 2: 2,000 full arbitrary DAG programs (3VL nulls + all sinks + div/mod) x 4 backends = 8,000 checks! (scaled under -race)
+	for iter := range scaleRaceIters(2000) {
 		p := genRandomProgram(rng)
 		vp, err := VerifyIR(p)
 		if err != nil {
