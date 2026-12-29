@@ -9,6 +9,12 @@ func (o *optimizer) fold(n Node, ranges []ColRange) int32 {
 	switch n.Op {
 	case OpConstI64:
 		return o.emitConst(n.Imm)
+	case OpF64Const:
+		return o.emitF64Const(uint64(n.Imm))
+	case OpParamI64:
+		return o.keep(n, TypeInt64, nsNever, fullRange(), false)
+	case OpParamF64:
+		return o.keepF64(n, nsNever, f64FullRange())
 	case OpColRef:
 		ns, iv := nsMaybe, fullRange()
 		if int(n.Col) < len(ranges) {
@@ -24,6 +30,22 @@ func (o *optimizer) fold(n Node, ranges []ColRange) int32 {
 			}
 		}
 		return o.keep(n, TypeInt64, ns, iv, false)
+	case OpF64ColRef:
+		ns, fr := nsMaybe, f64FullRange()
+		if int(n.Col) < len(ranges) {
+			cr := ranges[n.Col]
+			if !cr.HasNulls {
+				ns = nsNever
+			}
+			if cr.HasF64 && !math.IsNaN(cr.MinF64) && !math.IsNaN(cr.MaxF64) && cr.MinF64 <= cr.MaxF64 {
+				fr = f64Range{lo: cr.MinF64, hi: cr.MaxF64, mayNaN: cr.HasNaN}
+				// Guard against -0.0 / +0.0 sign-bit conflation: only fold non-zero exact singletons.
+				if cr.MinF64 == cr.MaxF64 && cr.MinF64 != 0.0 && !cr.HasNaN && !cr.HasNulls {
+					return o.emitF64Const(math.Float64bits(cr.MinF64))
+				}
+			}
+		}
+		return o.keepF64(n, ns, fr)
 	case OpNeg, OpAbs, OpDivConst, OpModConst:
 		return o.foldUnary(n)
 	case OpAdd, OpSub, OpMul, OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr, OpMin2, OpMax2:
@@ -32,11 +54,23 @@ func (o *optimizer) fold(n Node, ranges []ColRange) int32 {
 		return o.foldCompare(n)
 	case OpBetween, OpInBitset64, OpNot, OpIsNull, OpIsNotNull:
 		return o.foldPredicate(n)
+	case OpF64Neg, OpF64Abs, OpF64Sqrt:
+		return o.foldF64Unary(n)
+	case OpF64Add, OpF64Sub, OpF64Mul, OpF64Div, OpF64Min2, OpF64Max2:
+		return o.foldF64Binary(n)
+	case OpF64Eq, OpF64Ne, OpF64Lt, OpF64Le, OpF64Gt, OpF64Ge:
+		return o.foldF64Compare(n)
+	case OpF64Between, OpF64IsNull, OpF64IsNotNull:
+		return o.foldF64Predicate(n)
+	case OpI64ToF64:
+		return o.foldI64ToF64(n)
+	case OpF64ToI64Trunc:
+		return o.foldF64ToI64Trunc(n)
 	case OpAnd:
 		return o.foldAnd(n)
 	case OpOr:
 		return o.foldOr(n)
-	case OpSelect, OpCoalesce:
+	case OpSelect, OpCoalesce, OpF64Select, OpF64Coalesce:
 		return o.foldChoice(n)
 	default:
 		return -1
@@ -90,11 +124,13 @@ func (o *optimizer) foldUnary(n Node) int32 {
 		if n.Imm == -1 {
 			n = Unary(OpNeg, n.A)
 			iv = negRange(o.ivs[n.A])
-		} else if o.ivs[n.A].lo >= 0 && n.Imm > 0 && o.workLen+4 < MaxOps {
-			if sh, ok := isPow2I64(n.Imm); ok {
+		} else if o.ivs[n.A].lo >= 0 && n.Imm > 0 {
+			if sh, ok := isPow2I64(n.Imm); ok && o.workLen+4 < MaxOps {
 				shC := o.emitConst(sh)
 				n = Binary(OpShr, n.A, shC)
 				iv = ivRange{lo: o.ivs[n.A].lo >> uint(sh), hi: o.ivs[n.A].hi >> uint(sh)}
+			} else {
+				iv = ivRange{lo: o.ivs[n.A].lo / n.Imm, hi: o.ivs[n.A].hi / n.Imm}
 			}
 		}
 
@@ -105,10 +141,12 @@ func (o *optimizer) foldUnary(n Node) int32 {
 			}
 			return o.emitConst(o.constVal[n.A] % n.Imm)
 		}
-		if (n.Imm == 1 || n.Imm == -1) && ns == nsNever {
-			return o.emitConst(0)
-		}
-		if o.ivs[n.A].lo >= 0 && n.Imm > 0 && o.workLen+4 < MaxOps {
+		if n.Imm == 1 || n.Imm == -1 {
+			if ns == nsNever {
+				return o.emitConst(0)
+			}
+			iv = ivRange{lo: 0, hi: 0}
+		} else if o.ivs[n.A].lo >= 0 && n.Imm > 0 && o.workLen+4 < MaxOps {
 			if _, ok := isPow2I64(n.Imm); ok {
 				mask := n.Imm - 1
 				maskC := o.emitConst(mask)
@@ -245,11 +283,145 @@ func (o *optimizer) foldBinary(n Node) int32 {
 	return o.keep(n, TypeInt64, ns, iv, false)
 }
 
+func (o *optimizer) foldF64Unary(n Node) int32 {
+	ns := o.nState[n.A]
+	cA := o.isConst[n.A] && ns == nsNever
+	switch n.Op {
+	case OpF64Neg:
+		if cA {
+			return o.emitF64Const(uint64(o.constVal[n.A]) ^ (uint64(1) << 63))
+		}
+		if o.work[n.A].Op == OpF64Neg {
+			// Bit-exact for all 2^64 IEEE-754 patterns including -0.0, +0.0, ±Inf, subnormals, NaN.
+			return o.work[n.A].A
+		}
+		return o.keepF64(n, ns, f64NegRange(o.f64s[n.A]))
+	case OpF64Abs:
+		if cA {
+			return o.emitF64Const(uint64(o.constVal[n.A]) &^ (uint64(1) << 63))
+		}
+		if o.work[n.A].Op == OpF64Abs {
+			return n.A
+		}
+		if o.work[n.A].Op == OpF64Neg {
+			n = Unary(OpF64Abs, o.work[n.A].A)
+		}
+		return o.keepF64(n, ns, f64AbsRange(o.f64s[n.A]))
+	case OpF64Sqrt:
+		if cA {
+			return o.emitF64Const(math.Float64bits(math.Sqrt(math.Float64frombits(uint64(o.constVal[n.A])))))
+		}
+		return o.keepF64(n, ns, f64SqrtRange(o.f64s[n.A]))
+	}
+	return -1
+}
+
+func (o *optimizer) foldF64Binary(n Node) int32 {
+	ns := nsMaybe
+	nsA, nsB := o.nState[n.A], o.nState[n.B]
+	if nsA == nsNever && nsB == nsNever {
+		ns = nsNever
+	}
+	cA := o.isConst[n.A] && nsA == nsNever
+	cB := o.isConst[n.B] && nsB == nsNever
+	bitsA, bitsB := uint64(o.constVal[n.A]), uint64(o.constVal[n.B])
+	vA, vB := math.Float64frombits(bitsA), math.Float64frombits(bitsB)
+	if cA && cB {
+		if fb, ok := foldF64BinaryConst(n.Op, vA, vB); ok {
+			return o.emitF64Const(fb)
+		}
+	}
+	const f64PosOneBits = 0x3FF0000000000000
+	const f64NegOneBits = 0xBFF0000000000000
+	var fr f64Range
+	switch n.Op {
+	case OpF64Add:
+		// NEVER fold x + 0.0 -> x because -0.0 + +0.0 == +0.0.
+		fr = f64AddRange(o.f64s[n.A], o.f64s[n.B])
+	case OpF64Sub:
+		// NEVER fold x - x -> 0.0 (fails for ±Inf and NaN).
+		fr = f64SubRange(o.f64s[n.A], o.f64s[n.B])
+	case OpF64Mul:
+		// NEVER fold x * 0.0 -> 0.0 (fails for negative x, -0.0, ±Inf, NaN).
+		if cB && bitsB == f64PosOneBits {
+			return n.A
+		}
+		if cA && bitsA == f64PosOneBits {
+			return n.B
+		}
+		if cB && bitsB == f64NegOneBits {
+			return o.keepF64(Unary(OpF64Neg, n.A), nsA, f64NegRange(o.f64s[n.A]))
+		}
+		if cA && bitsA == f64NegOneBits {
+			return o.keepF64(Unary(OpF64Neg, n.B), nsB, f64NegRange(o.f64s[n.B]))
+		}
+		fr = f64MulRange(o.f64s[n.A], o.f64s[n.B])
+	case OpF64Div:
+		if cB && bitsB == f64PosOneBits {
+			return n.A
+		}
+		if cB && bitsB == f64NegOneBits {
+			return o.keepF64(Unary(OpF64Neg, n.A), nsA, f64NegRange(o.f64s[n.A]))
+		}
+		if cB && o.workLen+4 < MaxOps {
+			if inv, ok := exactPow2ReciprocalF64(vB); ok {
+				invC := o.emitF64Const(math.Float64bits(inv))
+				if invC < 0 {
+					return -1
+				}
+				return o.keepF64(Binary(OpF64Mul, n.A, invC), ns, f64DivRange(o.f64s[n.A], o.f64s[n.B]))
+			}
+		}
+		fr = f64DivRange(o.f64s[n.A], o.f64s[n.B])
+	case OpF64Min2:
+		if math.IsNaN(o.f64s[n.A].lo) || math.IsNaN(o.f64s[n.A].hi) || math.IsNaN(o.f64s[n.B].lo) || math.IsNaN(o.f64s[n.B].hi) {
+			fr = f64FullRange()
+		} else {
+			fr = f64Range{
+				lo:     min(o.f64s[n.A].lo, o.f64s[n.B].lo),
+				hi:     min(o.f64s[n.A].hi, o.f64s[n.B].hi),
+				mayNaN: o.f64s[n.A].mayNaN || o.f64s[n.B].mayNaN,
+			}
+		}
+	case OpF64Max2:
+		if math.IsNaN(o.f64s[n.A].lo) || math.IsNaN(o.f64s[n.A].hi) || math.IsNaN(o.f64s[n.B].lo) || math.IsNaN(o.f64s[n.B].hi) {
+			fr = f64FullRange()
+		} else {
+			fr = f64Range{
+				lo:     max(o.f64s[n.A].lo, o.f64s[n.B].lo),
+				hi:     max(o.f64s[n.A].hi, o.f64s[n.B].hi),
+				mayNaN: o.f64s[n.A].mayNaN || o.f64s[n.B].mayNaN,
+			}
+		}
+	default:
+		fr = f64FullRange()
+	}
+	return o.keepF64(n, ns, fr)
+}
+
+func (o *optimizer) foldI64ToF64(n Node) int32 {
+	ns := o.nState[n.A]
+	if o.isConst[n.A] && ns == nsNever {
+		return o.emitF64Const(math.Float64bits(float64(o.constVal[n.A])))
+	}
+	r := o.ivs[n.A]
+	return o.keepF64(n, ns, f64Range{lo: float64(r.lo), hi: float64(r.hi), mayNaN: false})
+}
+
+func (o *optimizer) foldF64ToI64Trunc(n Node) int32 {
+	ns := o.nState[n.A]
+	if o.isConst[n.A] && ns == nsNever {
+		return o.emitConst(F64ToI64Trunc(math.Float64frombits(uint64(o.constVal[n.A]))))
+	}
+	return o.keep(n, TypeInt64, ns, fullRange(), false)
+}
+
 func (o *optimizer) foldChoice(n Node) int32 {
 	var tp ValueType
 	ns, iv := nsMaybe, fullRange()
+	fr := f64FullRange()
 	switch n.Op {
-	case OpSelect:
+	case OpSelect, OpF64Select:
 		tp = o.workTypes[n.B]
 		if o.isConst[n.A] && o.nState[n.A] == nsNever {
 			if o.constVal[n.A] != 0 {
@@ -263,9 +435,13 @@ func (o *optimizer) foldChoice(n Node) int32 {
 		if o.nState[n.B] == nsNever && o.nState[n.C] == nsNever {
 			ns = nsNever
 		}
-		iv = ivRange{lo: min(o.ivs[n.B].lo, o.ivs[n.C].lo), hi: max(o.ivs[n.B].hi, o.ivs[n.C].hi)}
+		if tp == TypeFloat64 {
+			fr = f64UnionRange(o.f64s[n.B], o.f64s[n.C])
+		} else {
+			iv = ivRange{lo: min(o.ivs[n.B].lo, o.ivs[n.C].lo), hi: max(o.ivs[n.B].hi, o.ivs[n.C].hi)}
+		}
 
-	case OpCoalesce:
+	case OpCoalesce, OpF64Coalesce:
 		tp = o.workTypes[n.A]
 		if o.nState[n.A] == nsNever {
 			return n.A
@@ -276,7 +452,14 @@ func (o *optimizer) foldChoice(n Node) int32 {
 		if o.nState[n.B] == nsNever {
 			ns = nsNever
 		}
-		iv = ivRange{lo: min(o.ivs[n.A].lo, o.ivs[n.B].lo), hi: max(o.ivs[n.A].hi, o.ivs[n.B].hi)}
+		if tp == TypeFloat64 {
+			fr = f64UnionRange(o.f64s[n.A], o.f64s[n.B])
+		} else {
+			iv = ivRange{lo: min(o.ivs[n.A].lo, o.ivs[n.B].lo), hi: max(o.ivs[n.A].hi, o.ivs[n.B].hi)}
+		}
+	}
+	if tp == TypeFloat64 {
+		return o.keepF64(n, ns, fr)
 	}
 	return o.keep(n, tp, ns, iv, false)
 }

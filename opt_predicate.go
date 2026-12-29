@@ -176,6 +176,113 @@ func (o *optimizer) foldPredicate(n Node) int32 {
 	return o.keep(n, TypeBool, ns, ivRange{hi: 1}, afn)
 }
 
+func (o *optimizer) foldF64Compare(n Node) int32 {
+	ns := nsMaybe
+	nsA, nsB := o.nState[n.A], o.nState[n.B]
+	if nsA == nsNever && nsB == nsNever {
+		ns = nsNever
+	}
+	cA := o.isConst[n.A] && nsA == nsNever
+	cB := o.isConst[n.B] && nsB == nsNever
+	if cA && cB {
+		vA := math.Float64frombits(uint64(o.constVal[n.A]))
+		vB := math.Float64frombits(uint64(o.constVal[n.B]))
+		fv, _ := foldF64CmpConst(n.Op, vA, vB)
+		return o.emitBoolConst(fv)
+	}
+	rA, rB := o.f64s[n.A], o.f64s[n.B]
+	mayNaN := rA.mayNaN || rB.mayNaN
+	boundsOK := !math.IsNaN(rA.lo) && !math.IsNaN(rA.hi) && !math.IsNaN(rB.lo) && !math.IsNaN(rB.hi)
+	known := -1
+	if boundsOK {
+		// In IEEE-754, NaN makes ==, <, <=, >, >= false and != true.
+		// Therefore always-false proofs for ordered ops stay sound even when mayNaN is true,
+		// whereas always-true proofs (and always-false for !=) require !mayNaN.
+		switch n.Op {
+		case OpF64Eq:
+			if rA.hi < rB.lo || rB.hi < rA.lo {
+				known = 0
+			} else if !mayNaN && rA.lo == rA.hi && rB.lo == rB.hi && rA.lo == rB.lo {
+				known = 1
+			}
+		case OpF64Ne:
+			if rA.hi < rB.lo || rB.hi < rA.lo {
+				known = 1
+			} else if !mayNaN && rA.lo == rA.hi && rB.lo == rB.hi && rA.lo == rB.lo {
+				known = 0
+			}
+		case OpF64Lt:
+			if rA.lo >= rB.hi {
+				known = 0
+			} else if !mayNaN && rA.hi < rB.lo {
+				known = 1
+			}
+		case OpF64Le:
+			if rA.lo > rB.hi {
+				known = 0
+			} else if !mayNaN && rA.hi <= rB.lo {
+				known = 1
+			}
+		case OpF64Gt:
+			if rA.hi <= rB.lo {
+				known = 0
+			} else if !mayNaN && rA.lo > rB.hi {
+				known = 1
+			}
+		case OpF64Ge:
+			if rA.hi < rB.lo {
+				known = 0
+			} else if !mayNaN && rA.lo >= rB.hi {
+				known = 1
+			}
+		}
+	}
+	if known >= 0 && ns == nsNever {
+		return o.emitBoolConst(int64(known))
+	}
+	return o.keep(n, TypeBool, ns, ivRange{hi: 1}, known == 0)
+}
+
+func (o *optimizer) foldF64Predicate(n Node) int32 {
+	ns, afn := nsMaybe, false
+	switch n.Op {
+	case OpF64Between:
+		if o.nState[n.A] == nsNever && o.nState[n.B] == nsNever && o.nState[n.C] == nsNever {
+			ns = nsNever
+		}
+		if o.isConst[n.A] && o.isConst[n.B] && o.isConst[n.C] && ns == nsNever {
+			a := math.Float64frombits(uint64(o.constVal[n.A]))
+			b := math.Float64frombits(uint64(o.constVal[n.B]))
+			c := math.Float64frombits(uint64(o.constVal[n.C]))
+			return o.emitBoolConst(b2i64(a >= b && a <= c))
+		}
+		rA, rB, rC := o.f64s[n.A], o.f64s[n.B], o.f64s[n.C]
+		mayNaN := rA.mayNaN || rB.mayNaN || rC.mayNaN
+		boundsOK := !math.IsNaN(rA.lo) && !math.IsNaN(rA.hi) &&
+			!math.IsNaN(rB.lo) && !math.IsNaN(rB.hi) &&
+			!math.IsNaN(rC.lo) && !math.IsNaN(rC.hi)
+		if boundsOK {
+			if rA.hi < rB.lo || rA.lo > rC.hi || rB.lo > rC.hi {
+				if ns == nsNever {
+					return o.emitBoolConst(0)
+				}
+				afn = true
+			} else if !mayNaN && rA.lo >= rB.hi && rA.hi <= rC.lo && ns == nsNever {
+				return o.emitBoolConst(1)
+			}
+		}
+	case OpF64IsNull, OpF64IsNotNull:
+		ns = nsNever
+		if o.nState[n.A] == nsNever {
+			if n.Op == OpF64IsNull {
+				return o.emitBoolConst(0)
+			}
+			return o.emitBoolConst(1)
+		}
+	}
+	return o.keep(n, TypeBool, ns, ivRange{hi: 1}, afn)
+}
+
 func (o *optimizer) foldAnd(n Node) int32 {
 	nsA, nsB := o.nState[n.A], o.nState[n.B]
 	cA, vA := o.isConst[n.A] && nsA == nsNever, o.constVal[n.A]
@@ -197,6 +304,31 @@ func (o *optimizer) foldAnd(n Node) int32 {
 		ns = nsNever
 	}
 	afn := o.alwaysFN[n.A] || o.alwaysFN[n.B]
+	// Null-safe complement and absorption: a && !a -> false, a && (a || b) -> a.
+	if ns == nsNever {
+		if (o.work[n.A].Op == OpNot && o.work[n.A].A == n.B) ||
+			(o.work[n.B].Op == OpNot && o.work[n.B].A == n.A) {
+			return o.emitBoolConst(0)
+		}
+		if o.work[n.B].Op == OpOr && (o.work[n.B].A == n.A || o.work[n.B].B == n.A) {
+			return n.A
+		}
+		if o.work[n.A].Op == OpOr && (o.work[n.A].A == n.B || o.work[n.A].B == n.B) {
+			return n.B
+		}
+	} else if (o.work[n.A].Op == OpNot && o.work[n.A].A == n.B) ||
+		(o.work[n.B].Op == OpNot && o.work[n.B].A == n.A) {
+		afn = true
+	}
+	// De Morgan canonicalization (strictly reduces OpNot count): (!p) && (!q) -> !(p || q).
+	if o.work[n.A].Op == OpNot && o.work[n.B].Op == OpNot && o.workLen+4 < MaxOps {
+		p := o.work[n.A].A
+		q := o.work[n.B].A
+		orIdx := o.insertWork(Binary(OpOr, p, q), TypeBool, ns, ivRange{hi: 1}, false, 0, false)
+		if orIdx >= 0 {
+			return o.insertWork(Unary(OpNot, orIdx), TypeBool, ns, ivRange{hi: 1}, false, 0, afn)
+		}
+	}
 	tA, opA, kA, okA := o.matchCmpConst(n.A)
 	tB, opB, kB, okB := o.matchCmpConst(n.B)
 	if okA && okB && tA == tB && o.workLen+5 < MaxOps {
@@ -306,6 +438,33 @@ func (o *optimizer) foldOr(n Node) int32 {
 	if n.A == n.B {
 		return n.A
 	}
+	ns := nsMaybe
+	if nsA == nsNever && nsB == nsNever {
+		ns = nsNever
+	}
+	afn := o.alwaysFN[n.A] && o.alwaysFN[n.B]
+	// Null-safe complement and absorption: a || !a -> true, a || (a && b) -> a.
+	if ns == nsNever {
+		if (o.work[n.A].Op == OpNot && o.work[n.A].A == n.B) ||
+			(o.work[n.B].Op == OpNot && o.work[n.B].A == n.A) {
+			return o.emitBoolConst(1)
+		}
+		if o.work[n.B].Op == OpAnd && (o.work[n.B].A == n.A || o.work[n.B].B == n.A) {
+			return n.A
+		}
+		if o.work[n.A].Op == OpAnd && (o.work[n.A].A == n.B || o.work[n.A].B == n.B) {
+			return n.B
+		}
+	}
+	// De Morgan canonicalization (strictly reduces OpNot count): (!p) || (!q) -> !(p && q).
+	if o.work[n.A].Op == OpNot && o.work[n.B].Op == OpNot && o.workLen+4 < MaxOps {
+		p := o.work[n.A].A
+		q := o.work[n.B].A
+		andIdx := o.insertWork(Binary(OpAnd, p, q), TypeBool, ns, ivRange{hi: 1}, false, 0, false)
+		if andIdx >= 0 {
+			return o.insertWork(Unary(OpNot, andIdx), TypeBool, ns, ivRange{hi: 1}, false, 0, afn)
+		}
+	}
 	// Collapse equality chains on one target into a single membership test.
 	tA, bA, mA, okA := o.matchInSet(n.A)
 	tB, bB, mB, okB := o.matchInSet(n.B)
@@ -322,9 +481,5 @@ func (o *optimizer) foldOr(n Node) int32 {
 			return o.insertWork(InBitset64(tA, base, mask), TypeBool, o.nState[tA], ivRange{lo: 0, hi: 1}, false, 0, f)
 		}
 	}
-	ns := nsMaybe
-	if nsA == nsNever && nsB == nsNever {
-		ns = nsNever
-	}
-	return o.keep(n, TypeBool, ns, ivRange{hi: 1}, o.alwaysFN[n.A] && o.alwaysFN[n.B])
+	return o.keep(n, TypeBool, ns, ivRange{hi: 1}, afn)
 }

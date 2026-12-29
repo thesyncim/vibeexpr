@@ -7,10 +7,16 @@ import (
 
 // ColRange supplies per-column min/max zone-map bounds and nullability metadata
 // for sound abstract-interpretation partial evaluation.
+// For float64 columns, MinF64/MaxF64/HasNaN are consulted only when HasF64 is true;
+// when HasF64 is false, float64 columns conservatively assume [-Inf, +Inf] with possible NaN.
 type ColRange struct {
 	Min      int64
 	Max      int64
 	HasNulls bool
+	HasF64   bool
+	MinF64   float64
+	MaxF64   float64
+	HasNaN   bool
 }
 
 // BlockStatus classifies the static outcome of evaluating a program's filter
@@ -252,9 +258,184 @@ func foldBinaryConst(op Op, a, b int64) (int64, bool) {
 	return 0, false
 }
 
-// Optimize performs 3VL-exact constant folding, algebraic simplification,
-// strength reduction, OpEq OR-chain -> OpInBitset64 collapsing, hash-consed
-// CSE, and dead-code elimination without losing any SQL NULL semantics.
+type f64Range struct {
+	lo, hi float64
+	mayNaN bool
+}
+
+func f64FullRange() f64Range {
+	return f64Range{lo: math.Inf(-1), hi: math.Inf(1), mayNaN: true}
+}
+
+func f64AddRange(a, b f64Range) f64Range {
+	if math.IsNaN(a.lo) || math.IsNaN(a.hi) || math.IsNaN(b.lo) || math.IsNaN(b.hi) ||
+		math.IsInf(a.lo, 0) || math.IsInf(a.hi, 0) || math.IsInf(b.lo, 0) || math.IsInf(b.hi, 0) {
+		return f64FullRange()
+	}
+	lo := a.lo + b.lo
+	hi := a.hi + b.hi
+	if math.IsNaN(lo) || math.IsNaN(hi) || lo > hi {
+		return f64FullRange()
+	}
+	return f64Range{lo: lo, hi: hi, mayNaN: a.mayNaN || b.mayNaN}
+}
+
+func f64SubRange(a, b f64Range) f64Range {
+	if math.IsNaN(a.lo) || math.IsNaN(a.hi) || math.IsNaN(b.lo) || math.IsNaN(b.hi) ||
+		math.IsInf(a.lo, 0) || math.IsInf(a.hi, 0) || math.IsInf(b.lo, 0) || math.IsInf(b.hi, 0) {
+		return f64FullRange()
+	}
+	lo := a.lo - b.hi
+	hi := a.hi - b.lo
+	if math.IsNaN(lo) || math.IsNaN(hi) || lo > hi {
+		return f64FullRange()
+	}
+	return f64Range{lo: lo, hi: hi, mayNaN: a.mayNaN || b.mayNaN}
+}
+
+func f64MulRange(a, b f64Range) f64Range {
+	if math.IsNaN(a.lo) || math.IsNaN(a.hi) || math.IsNaN(b.lo) || math.IsNaN(b.hi) ||
+		math.IsInf(a.lo, 0) || math.IsInf(a.hi, 0) || math.IsInf(b.lo, 0) || math.IsInf(b.hi, 0) {
+		return f64FullRange()
+	}
+	p1 := a.lo * b.lo
+	p2 := a.lo * b.hi
+	p3 := a.hi * b.lo
+	p4 := a.hi * b.hi
+	if math.IsNaN(p1) || math.IsNaN(p2) || math.IsNaN(p3) || math.IsNaN(p4) {
+		return f64FullRange()
+	}
+	return f64Range{lo: min(p1, p2, p3, p4), hi: max(p1, p2, p3, p4), mayNaN: a.mayNaN || b.mayNaN}
+}
+
+func f64NegRange(a f64Range) f64Range {
+	if math.IsNaN(a.lo) || math.IsNaN(a.hi) {
+		return f64FullRange()
+	}
+	return f64Range{lo: -a.hi, hi: -a.lo, mayNaN: a.mayNaN}
+}
+
+func f64AbsRange(a f64Range) f64Range {
+	if math.IsNaN(a.lo) || math.IsNaN(a.hi) {
+		return f64FullRange()
+	}
+	if a.lo >= 0 {
+		return a
+	}
+	if a.hi <= 0 {
+		return f64Range{lo: -a.hi, hi: -a.lo, mayNaN: a.mayNaN}
+	}
+	return f64Range{lo: 0, hi: max(-a.lo, a.hi), mayNaN: a.mayNaN}
+}
+
+func f64SqrtRange(a f64Range) f64Range {
+	if math.IsNaN(a.lo) || math.IsNaN(a.hi) || a.hi < 0 {
+		return f64FullRange()
+	}
+	if a.lo < 0 {
+		return f64Range{lo: 0, hi: math.Sqrt(a.hi), mayNaN: true}
+	}
+	return f64Range{lo: math.Sqrt(a.lo), hi: math.Sqrt(a.hi), mayNaN: a.mayNaN}
+}
+
+func f64DivRange(a, b f64Range) f64Range {
+	if math.IsNaN(a.lo) || math.IsNaN(a.hi) || math.IsNaN(b.lo) || math.IsNaN(b.hi) ||
+		math.IsInf(a.lo, 0) || math.IsInf(a.hi, 0) || math.IsInf(b.lo, 0) || math.IsInf(b.hi, 0) {
+		return f64FullRange()
+	}
+	if b.lo <= 0 && b.hi >= 0 {
+		return f64FullRange()
+	}
+	q1 := a.lo / b.lo
+	q2 := a.lo / b.hi
+	q3 := a.hi / b.lo
+	q4 := a.hi / b.hi
+	if math.IsNaN(q1) || math.IsNaN(q2) || math.IsNaN(q3) || math.IsNaN(q4) {
+		return f64FullRange()
+	}
+	return f64Range{lo: min(q1, q2, q3, q4), hi: max(q1, q2, q3, q4), mayNaN: a.mayNaN || b.mayNaN}
+}
+
+func f64UnionRange(a, b f64Range) f64Range {
+	if math.IsNaN(a.lo) || math.IsNaN(a.hi) || math.IsNaN(b.lo) || math.IsNaN(b.hi) {
+		return f64FullRange()
+	}
+	return f64Range{lo: min(a.lo, b.lo), hi: max(a.hi, b.hi), mayNaN: a.mayNaN || b.mayNaN}
+}
+
+// exactPow2ReciprocalF64 returns the exact normal finite IEEE-754 reciprocal of
+// d = ±2^exp (exp != 0) when both d and 1/d are normal finite powers of two.
+// Rejects 0, ±1, subnormals, ±Inf, NaN, and 2^1023 (whose reciprocal is subnormal).
+func exactPow2ReciprocalF64(d float64) (float64, bool) {
+	b := math.Float64bits(d)
+	frac := b & ((uint64(1) << 52) - 1)
+	rawExp := int((b >> 52) & 0x7FF)
+	if frac != 0 || rawExp == 0 || rawExp == 0x7FF {
+		return 0, false
+	}
+	exp := rawExp - 1023
+	if exp == 0 || -exp < -1022 || -exp > 1022 {
+		return 0, false
+	}
+	inv := math.Copysign(math.Ldexp(1.0, -exp), d)
+	invBits := math.Float64bits(inv)
+	invExp := int((invBits >> 52) & 0x7FF)
+	if invExp == 0 || invExp == 0x7FF || (invBits&((uint64(1)<<52)-1)) != 0 {
+		return 0, false
+	}
+	return inv, true
+}
+
+func foldF64BinaryConst(op Op, a, b float64) (uint64, bool) {
+	switch op {
+	case OpF64Add:
+		return math.Float64bits(a + b), true
+	case OpF64Sub:
+		return math.Float64bits(a - b), true
+	case OpF64Mul:
+		return math.Float64bits(a * b), true
+	case OpF64Div:
+		return math.Float64bits(a / b), true
+	case OpF64Min2:
+		if a <= b {
+			return math.Float64bits(a), true
+		}
+		return math.Float64bits(b), true
+	case OpF64Max2:
+		if a >= b {
+			return math.Float64bits(a), true
+		}
+		return math.Float64bits(b), true
+	}
+	return 0, false
+}
+
+func foldF64CmpConst(op Op, a, b float64) (int64, bool) {
+	switch op {
+	case OpF64Eq:
+		return b2i64(a == b), true
+	case OpF64Ne:
+		return b2i64(a != b), true
+	case OpF64Lt:
+		return b2i64(a < b), true
+	case OpF64Le:
+		return b2i64(a <= b), true
+	case OpF64Gt:
+		return b2i64(a > b), true
+	case OpF64Ge:
+		return b2i64(a >= b), true
+	}
+	return 0, false
+}
+
+func isMultiAggSink(s SinkKind) bool {
+	return s == SinkMultiAgg || s == SinkHashGroupMultiAgg || s == SinkGroupMultiAgg
+}
+
+// Optimize performs 3VL-exact constant folding, bit-exact IEEE-754 float64
+// simplification, algebraic simplification, strength reduction, OpEq OR-chain
+// -> OpInBitset64 collapsing, hash-consed CSE, and dead-code elimination
+// without losing any SQL NULL semantics.
 // Returns a newly allocated optimized copy of p.
 func Optimize(p *Program) (*Program, error) {
 	if err := p.verify(nil, true); err != nil {
@@ -319,7 +500,7 @@ func hashNodeKey(n Node) uint32 {
 
 const cseSize = 2 * MaxOps // power of two, at most half full
 
-// The integer optimizer holds one canonical DAG and its inferred facts.
+// The optimizer holds one canonical DAG and its inferred int64/float64 facts.
 // Source and destination may share storage, so only compact writes to dst.
 type optimizer struct {
 	work      [MaxOps]Node
@@ -329,6 +510,7 @@ type optimizer struct {
 	constVal  [MaxOps]int64
 	nState    [MaxOps]nullState
 	ivs       [MaxOps]ivRange
+	f64s      [MaxOps]f64Range
 	alwaysFN  [MaxOps]bool // provably false or NULL on every row (sound for FilterNode -> BlockSkip)
 	cseSlots  [cseSize]int32
 	workLen   int
@@ -336,7 +518,7 @@ type optimizer struct {
 }
 
 func (p *Program) optimizeCore(ranges []ColRange, dstNodes []Node) (Program, BlockStatus) {
-	if !p.canOptimizeInts() {
+	if !p.canOptimize() {
 		return p.copyInto(dstNodes), BlockPartial
 	}
 	var o optimizer
@@ -360,12 +542,12 @@ func (p *Program) copyInto(dst []Node) Program {
 	return out
 }
 
-func (p *Program) canOptimizeInts() bool {
-	// Float64, semi-join bitmap probe, prefix, hash, and special NULL-semantics ops
-	// bypass integer-only algebraic rewrites cleanly (driven by opMeta.FPEligible).
+func (p *Program) canOptimize() bool {
+	// Semi-join bitmap probe, prefix, hash, and special NULL-semantics ops
+	// bypass algebraic rewrites cleanly.
 	for i := range p.Nodes {
 		op := p.Nodes[i].Op
-		if op <= OpInvalid || op >= opMax || opMeta[op].FPEligible {
+		if op <= OpInvalid || op >= opMax {
 			return false
 		}
 		switch op {
@@ -423,6 +605,26 @@ func (o *optimizer) insertWork(n Node, tp ValueType, ns nullState, iv ivRange, h
 
 func (o *optimizer) emitConst(v int64) int32 {
 	return o.insertWork(ConstI64(v), TypeInt64, nsNever, ivRange{lo: v, hi: v}, true, v, v == 0)
+}
+
+func (o *optimizer) emitF64Const(rawBits uint64) int32 {
+	v := math.Float64frombits(rawBits)
+	idx := o.insertWork(Node{Op: OpF64Const, Imm: int64(rawBits), A: -1, B: -1, C: -1}, TypeFloat64, nsNever, fullRange(), true, int64(rawBits), false)
+	if idx >= 0 {
+		o.f64s[idx] = f64Range{lo: v, hi: v, mayNaN: math.IsNaN(v)}
+	}
+	return idx
+}
+
+func (o *optimizer) keepF64(n Node, ns nullState, r f64Range) int32 {
+	if o.workLen+4 >= MaxOps {
+		return -1
+	}
+	idx := o.insertWork(n, TypeFloat64, ns, fullRange(), false, 0, false)
+	if idx >= 0 {
+		o.f64s[idx] = r
+	}
+	return idx
 }
 
 func (o *optimizer) emitBoolConst(v int64) int32 {
@@ -487,10 +689,10 @@ func (o *optimizer) compact(out Program, dstNodes []Node) Program {
 	if out.ValueNode >= 0 && sinkMeta[out.Sink].NeedsValue {
 		o.mark(int32(out.ValueNode))
 	}
-	if out.Sink == SinkMultiAgg {
+	if isMultiAggSink(out.Sink) {
 		for _, a := range out.Aggs {
 			if a.ValueNode >= 0 {
-				o.mark(a.ValueNode)
+				o.mark(o.remap[a.ValueNode])
 			}
 		}
 	}
@@ -512,11 +714,11 @@ func (o *optimizer) compact(out Program, dstNodes []Node) Program {
 	if out.ValueNode >= 0 {
 		out.ValueNode = int(indices[out.ValueNode])
 	}
-	if out.Sink == SinkMultiAgg && len(out.Aggs) > 0 {
+	if isMultiAggSink(out.Sink) && len(out.Aggs) > 0 {
 		aggs := make([]AggSpec, len(out.Aggs))
 		for i, a := range out.Aggs {
 			if a.ValueNode >= 0 {
-				a.ValueNode = indices[a.ValueNode]
+				a.ValueNode = indices[o.remap[a.ValueNode]]
 			}
 			aggs[i] = a
 		}
