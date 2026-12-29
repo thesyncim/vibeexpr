@@ -413,19 +413,49 @@ func (a *a64Asm) spillEmitIntNodeOpt(i int, n Node, checkNulls bool) (bool, erro
 		a.cmp(a64TmpA, a64TmpB)
 		a.cset(a64TmpA, a64CondGE)
 		a.spillStoreNode(i, a64TmpA)
+		if checkNulls {
+			a.getNull(a64TmpB, int(n.A))
+			a.getNull(a64TmpC, int(n.B))
+			a.orr(a64TmpB, a64TmpB, a64TmpC) // gNull
+			a.orr(a64TmpB, a64TmpA, a64TmpB) // ge | gNull
+			a.cmpImm(a64TmpB, 0)
+			a.cset(a64TmpB, a64CondEQ) // gFalse
+			a.setNull(i, a64TmpB)
+		}
 		a.spillLoadNode(a64TmpA, int(n.A))
 		a.spillLoadNode(a64TmpB, int(n.C))
 		a.cmp(a64TmpA, a64TmpB)
-		a.cset(a64TmpB, a64CondLE)
-		a.spillLoadNode(a64TmpA, i)
-		a.and(a64TmpA, a64TmpA, a64TmpB)
+		a.cset(a64TmpA, a64CondLE) // le
+		if checkNulls {
+			a.getNull(a64TmpB, int(n.A))
+			a.getNull(a64TmpC, int(n.C))
+			a.orr(a64TmpB, a64TmpB, a64TmpC) // lNull
+			a.orr(a64TmpB, a64TmpA, a64TmpB) // le | lNull
+			a.cmpImm(a64TmpB, 0)
+			a.cset(a64TmpB, a64CondEQ)       // lFalse
+			a.getNull(a64TmpC, i)            // gFalse
+			a.orr(a64TmpB, a64TmpB, a64TmpC) // anyFalse
+			a.setNull(i, a64TmpB)
+			a.getNull(a64TmpB, int(n.A))
+			a.getNull(a64TmpC, int(n.B))
+			a.orr(a64TmpB, a64TmpB, a64TmpC)
+			a.getNull(a64TmpC, int(n.C))
+			a.orr(a64TmpB, a64TmpB, a64TmpC) // anyNull
+			a.getNull(a64TmpC, i)            // anyFalse
+			a.bic(a64TmpB, a64TmpB, a64TmpC) // outNull
+			a.setNull(i, a64TmpB)
+		}
+		a.spillLoadNode(a64TmpB, i) // ge (clobbers tmpC only, preserving le in tmpA)
+		a.and(a64TmpA, a64TmpB, a64TmpA)
+		if checkNulls {
+			a.getNull(a64TmpB, int(n.A))
+			a.getNull(a64TmpC, int(n.B))
+			a.orr(a64TmpB, a64TmpB, a64TmpC)
+			a.getNull(a64TmpC, int(n.C))
+			a.orr(a64TmpB, a64TmpB, a64TmpC) // anyNull
+			a.bic(a64TmpA, a64TmpA, a64TmpB)
+		}
 		a.spillStoreNode(i, a64TmpA)
-		a.getNull(a64TmpA, int(n.A))
-		a.getNull(a64TmpB, int(n.B))
-		a.orr(a64TmpA, a64TmpA, a64TmpB)
-		a.getNull(a64TmpB, int(n.C))
-		a.orr(a64TmpA, a64TmpA, a64TmpB)
-		a.setNull(i, a64TmpA)
 	default:
 		return false, nil
 	}
@@ -542,21 +572,46 @@ func (a *a64Asm) spillEmitNode(i int, n Node, checkNulls bool) error {
 		a.fmovXtoD(0, a64TmpA)
 		a.fmovXtoD(1, a64TmpB)
 		a.fcmpD(0, 1)
-		a.cset(a64TmpA, a64CondGE)
+		a.cset(a64TmpA, a64CondGE) // ge (0 on NaN)
+		if checkNulls {
+			a.spillStoreNode(i, a64TmpA)
+			a.getNull(a64TmpB, int(n.A))
+			a.getNull(a64TmpC, int(n.B))
+			a.orr(a64TmpB, a64TmpB, a64TmpC) // gNull
+			a.orr(a64TmpB, a64TmpA, a64TmpB) // ge | gNull
+			a.cmpImm(a64TmpB, 0)
+			a.cset(a64TmpB, a64CondEQ) // gFalse
+			a.setNull(i, a64TmpB)
+		}
 		a.spillLoadNode(a64TmpB, int(n.C))
 		a.fmovXtoD(1, a64TmpB)
 		a.fcmpD(0, 1)
-		a.cset(a64TmpB, a64CondLS)
-		a.and(a64TmpA, a64TmpA, a64TmpB)
-		a.spillStoreNode(i, a64TmpA)
+		a.cset(a64TmpB, a64CondLS) // le (0 on NaN)
 		if checkNulls {
 			a.getNull(a64TmpA, int(n.A))
-			a.getNull(a64TmpB, int(n.B))
-			a.orr(a64TmpA, a64TmpA, a64TmpB)
-			a.getNull(a64TmpB, int(n.C))
-			a.orr(a64TmpA, a64TmpA, a64TmpB)
+			a.getNull(a64TmpC, int(n.C))
+			a.orr(a64TmpA, a64TmpA, a64TmpC) // lNull
+			a.orr(a64TmpA, a64TmpB, a64TmpA) // le | lNull
+			a.cmpImm(a64TmpA, 0)
+			a.cset(a64TmpA, a64CondEQ)       // lFalse
+			a.getNull(a64TmpC, i)            // gFalse
+			a.orr(a64TmpA, a64TmpA, a64TmpC) // anyFalse
 			a.setNull(i, a64TmpA)
+			a.getNull(a64TmpA, int(n.A))
+			a.getNull(a64TmpC, int(n.B))
+			a.orr(a64TmpA, a64TmpA, a64TmpC)
+			a.getNull(a64TmpC, int(n.C))
+			a.orr(a64TmpA, a64TmpA, a64TmpC) // anyNull
+			a.getNull(a64TmpC, i)            // anyFalse
+			a.bic(a64TmpC, a64TmpA, a64TmpC) // outNull
+			a.setNull(i, a64TmpC)
+			a.spillLoadNode(a64TmpC, i)      // ge (clobbers tmpC then loads ge)
+			a.and(a64TmpB, a64TmpC, a64TmpB) // ge & le
+			a.bic(a64TmpA, a64TmpB, a64TmpA) // (ge & le) &^ anyNull
+		} else {
+			a.and(a64TmpA, a64TmpA, a64TmpB)
 		}
+		a.spillStoreNode(i, a64TmpA)
 	case OpF64Min2, OpF64Max2:
 		a.spillLoadNode(a64TmpA, int(n.A))
 		a.spillLoadNode(a64TmpB, int(n.B))

@@ -324,17 +324,9 @@ func (vp *VerifiedProgram) EmitARM64F64NEON() ([]uint32, []byte, error) {
 		return a64VecPool[idx]
 	}
 
-	// Preserve strict left-to-right IEEE-754 summation order when OpI64ToF64
-	// is present so mixed int64/float64 programs match scalar EvalInterpreted bit-for-bit.
-	strictSeqSum := false
-	if isSum {
-		for _, n := range nodes {
-			if n.Op == OpI64ToF64 {
-				strictSeqSum = true
-				break
-			}
-		}
-	}
+	// Preserve strict left-to-right IEEE-754 summation order unless FloatFast
+	// explicitly permits SIMD lane reassociation.
+	strictSeqSum := isSum && p.FloatMode != FloatFast
 
 	a.ldrOff(a64Count, a64Args, offRowCount)
 	earlyRet := a.pos()
@@ -787,11 +779,13 @@ func (vp *VerifiedProgram) EmitARM64F64MultiAggNEON() ([]uint32, []byte, error) 
 			return nil, nil, fmt.Errorf("%w: unsupported float64 multi-agg SIMD op %d", ErrUnsupported, n.Op)
 		}
 	}
-	strictSeqSum := false
-	for _, n := range nodes {
-		if n.Op == OpI64ToF64 {
-			strictSeqSum = true
-			break
+	strictSeqSum := p.FloatMode != FloatFast
+	if !strictSeqSum {
+		for _, n := range nodes {
+			if n.Op == OpI64ToF64 {
+				strictSeqSum = true
+				break
+			}
 		}
 	}
 	hasF64MinMax := false

@@ -377,23 +377,56 @@ func (vp *VerifiedProgram) EmitARM64NEONNullable() ([]uint32, []byte, error) {
 			va := vreg(pl.loc[n.A])
 			vb := vreg(pl.loc[n.B])
 			vc := vreg(pl.loc[n.C])
-			a.neonCmge2D(vScr, vc, va)
-			a.neonCmge2D(vd, va, vb)
-			a.neonAnd16B(vd, vd, vScr)
-			if pl.mayNull[i] {
-				first := true
-				for _, idx := range [3]int32{n.A, n.B, n.C} {
-					if !pl.mayNull[idx] {
-						continue
-					}
-					nr := vreg(pl.nloc[idx])
-					if first {
-						a.neonOrr16B(nd, nr, nr)
-						first = false
-					} else {
-						a.neonOrr16B(nd, nd, nr)
+			mA, mB, mC := pl.mayNull[n.A], pl.mayNull[n.B], pl.mayNull[n.C]
+			if !mB && !mC {
+				a.neonCmge2D(vScr, vc, va)
+				a.neonCmge2D(vd, va, vb)
+				a.neonAnd16B(vd, vd, vScr)
+				if mA {
+					nA := vreg(pl.nloc[n.A])
+					a.neonOrr16B(nd, nA, nA)
+				}
+			} else {
+				// Exact branchless SQL 3VL: (A >= B) AND (A <= C).
+				// vd, nd, vScr, vScr2 are strictly disjoint from va, vb, vc, nA, nB, nC.
+				var nA, nB, nC uint32
+				if mA {
+					nA = vreg(pl.nloc[n.A])
+				}
+				if mB {
+					nB = vreg(pl.nloc[n.B])
+				}
+				if mC {
+					nC = vreg(pl.nloc[n.C])
+				}
+				orNull2 := func(dst uint32, has1 bool, r1 uint32, has2 bool, r2 uint32) {
+					switch {
+					case has1 && has2:
+						a.neonOrr16B(dst, r1, r2)
+					case has1:
+						a.neonOrr16B(dst, r1, r1)
+					case has2:
+						a.neonOrr16B(dst, r2, r2)
+					default:
+						a.neonEor16B(dst, dst, dst)
 					}
 				}
+				a.neonCmge2D(vd, va, vb)   // vGE
+				a.neonCmge2D(vScr, vc, va) // vLE
+				orNull2(nd, mA, nA, mB, nB)
+				a.neonOrr16B(vScr2, nd, vd)
+				a.neonNot16B(vScr2, vScr2) // gFalse
+				orNull2(nd, mA, nA, mC, nC)
+				a.neonOrr16B(nd, nd, vScr)
+				a.neonNot16B(nd, nd)           // lFalse
+				a.neonOrr16B(vScr2, vScr2, nd) // anyFalse
+				a.neonAnd16B(vd, vd, vScr)     // vGE & vLE
+				orNull2(vScr, mA, nA, mB, nB)  // nA | nB
+				if mC {
+					a.neonOrr16B(vScr, vScr, nC) // anyNull
+				}
+				a.neonBic16B(nd, vScr, vScr2) // outNull = anyNull &^ anyFalse
+				a.neonBic16B(vd, vd, vScr)    // outVal  = (vGE & vLE) &^ anyNull
 			}
 
 		case OpAnd:

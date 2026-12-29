@@ -134,27 +134,63 @@ func (a *a64Scalar) emitBinary(i int, n Node, dst uint32) {
 }
 
 func (a *a64Scalar) emitBetween(i int, n Node, dst uint32) {
+	// Exact branchless SQL 3VL: (A >= B) AND (A <= C)
+	// Step 1: ge = (A >= B), gNull = nA | nB, gFalse = ((ge | gNull) == 0).
+	// Preserve ge in dst (or spill[i]) and stash gFalse in node i's null bit.
 	ra := a.loadVal(int(n.A), a64TmpA)
 	rb := a.loadVal(int(n.B), a64TmpB)
 	a.cmp(ra, rb)
 	a.cset(dst, a64CondGE)
-	a.spill(a.loc[i], dst) // preserve GE bit across reload if spilled
+	a.spill(a.loc[i], dst)
+	a.getNull(a64TmpB, int(n.A))
+	a.getNull(a64TmpC, int(n.B))
+	a.orr(a64TmpB, a64TmpB, a64TmpC) // gNull
+	a.orr(a64TmpB, dst, a64TmpB)     // ge | gNull
+	a.cmpImm(a64TmpB, 0)
+	a.cset(a64TmpB, a64CondEQ) // gFalse
+	a.setNull(i, a64TmpB)
+
+	// Step 2: le = (A <= C), lNull = nA | nC, lFalse = ((le | lNull) == 0).
+	// Compute le into tmpA (if spilled, dst == tmpA while spill[i] still holds ge).
 	ra2 := a.loadVal(int(n.A), a64TmpA)
 	rc := a.loadVal(int(n.C), a64TmpB)
 	a.cmp(ra2, rc)
-	a.cset(a64TmpA, a64CondLE)
+	a.cset(a64TmpA, a64CondLE) // le
+	a.getNull(a64TmpB, int(n.A))
+	a.getNull(a64TmpC, int(n.C))
+	a.orr(a64TmpB, a64TmpB, a64TmpC) // lNull
+	a.orr(a64TmpB, a64TmpA, a64TmpB) // le | lNull
+	a.cmpImm(a64TmpB, 0)
+	a.cset(a64TmpB, a64CondEQ)       // lFalse
+	a.getNull(a64TmpC, i)            // gFalse
+	a.orr(a64TmpB, a64TmpB, a64TmpC) // anyFalse
+	a.setNull(i, a64TmpB)
+
+	// Step 3: outNull = anyNull &^ anyFalse; keep le intact in tmpA.
+	a.getNull(a64TmpB, int(n.A))
+	a.getNull(a64TmpC, int(n.B))
+	a.orr(a64TmpB, a64TmpB, a64TmpC)
+	a.getNull(a64TmpC, int(n.C))
+	a.orr(a64TmpB, a64TmpB, a64TmpC) // anyNull
+	a.getNull(a64TmpC, i)            // anyFalse
+	a.bic(a64TmpB, a64TmpB, a64TmpC) // outNull
+	a.setNull(i, a64TmpB)
+
+	// Step 4: outVal = (ge & le) &^ anyNull.
+	// Reload ge into tmpB (clobbers tmpC only, preserving le in tmpA).
 	prevGE := dst
 	if a.loc[i] < 0 {
 		prevGE = a.loadVal(i, a64TmpB)
 	}
 	a.and(dst, prevGE, a64TmpA)
+	// Use tmpB/tmpC so dst is never clobbered when dst == tmpA (spilled).
+	a.getNull(a64TmpB, int(n.A))
+	a.getNull(a64TmpC, int(n.B))
+	a.orr(a64TmpB, a64TmpB, a64TmpC)
+	a.getNull(a64TmpC, int(n.C))
+	a.orr(a64TmpB, a64TmpB, a64TmpC) // anyNull
+	a.bic(dst, dst, a64TmpB)
 	a.spill(a.loc[i], dst)
-	a.getNull(a64TmpA, int(n.A))
-	a.getNull(a64TmpB, int(n.B))
-	a.orr(a64TmpA, a64TmpA, a64TmpB)
-	a.getNull(a64TmpB, int(n.C))
-	a.orr(a64TmpA, a64TmpA, a64TmpB)
-	a.setNull(i, a64TmpA)
 }
 
 func (a *a64Scalar) emitAnd(i int, n Node, dst uint32) {
