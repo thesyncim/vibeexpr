@@ -14,7 +14,8 @@ func NativeJITSupported() bool { return true }
 const codeCacheShards = 16
 
 type execEntry struct {
-	vp *VerifiedProgram
+	vp     *VerifiedProgram
+	origVP *VerifiedProgram
 	execMapping
 	codePtr       uintptr
 	codeNoNullPtr uintptr
@@ -83,6 +84,8 @@ type execCacheSlot struct {
 }
 
 type compileWait struct {
+	prog    Program
+	next    *compileWait
 	done    chan struct{}
 	waiters int64
 	entry   *execEntry
@@ -131,8 +134,8 @@ func (c *CodeCache) shardFor(fp uint64) *codeCacheShard {
 	return &c.shards[mixExecFP(fp)&(codeCacheShards-1)]
 }
 
-func (s *codeCacheShard) lookupLocked(key uint64) *execEntry {
-	if s.count == 0 {
+func (s *codeCacheShard) lookupLocked(key uint64, p *Program) *execEntry {
+	if s.count == 0 || p == nil {
 		return nil
 	}
 	mask := uint64(len(s.entries) - 1)
@@ -142,7 +145,7 @@ func (s *codeCacheShard) lookupLocked(key uint64) *execEntry {
 		if sl.entry == nil {
 			return nil
 		}
-		if sl.key == key {
+		if sl.key == key && sl.entry.origVP != nil && sl.entry.origVP.Program.Equal(p) {
 			return sl.entry
 		}
 		i = (i + 1) & mask
@@ -184,7 +187,7 @@ func (s *codeCacheShard) insertLocked(key uint64, e *execEntry) {
 			s.count++
 			return
 		}
-		if sl.key == key {
+		if sl.key == key && sl.entry.origVP != nil && e != nil && e.origVP != nil && sl.entry.origVP.Program.Equal(&e.origVP.Program) {
 			s.entries[i].entry = e
 			return
 		}
@@ -207,6 +210,34 @@ func (s *codeCacheShard) deleteSlotLocked(hole uint64) {
 		if (i-home)&mask >= (i-hole)&mask {
 			s.entries[hole] = sl
 			hole = i
+		}
+	}
+}
+
+func (s *codeCacheShard) findInflightLocked(fp uint64, p *Program) *compileWait {
+	for w := s.inflight[fp]; w != nil; w = w.next {
+		if w.prog.Equal(p) {
+			return w
+		}
+	}
+	return nil
+}
+
+func (s *codeCacheShard) removeInflightLocked(fp uint64, target *compileWait) {
+	var prev *compileWait
+	for w := s.inflight[fp]; w != nil; prev, w = w, w.next {
+		if w == target {
+			if prev == nil {
+				if w.next == nil {
+					delete(s.inflight, fp)
+				} else {
+					s.inflight[fp] = w.next
+				}
+			} else {
+				prev.next = w.next
+			}
+			w.next = nil
+			return
 		}
 	}
 }
@@ -277,7 +308,7 @@ func (c *CodeCache) Eval(p *Program, in *EvalInput, res *EvalResult) error {
 		sh.mu.RUnlock()
 		return ErrCacheClosed
 	}
-	if e := sh.lookupLocked(fp); e != nil {
+	if e := sh.lookupLocked(fp, p); e != nil {
 		e.refs.Add(1)
 		e.accessed.Store(1)
 		sh.mu.RUnlock()
@@ -308,7 +339,7 @@ func (c *CodeCache) EvalVerified(vp *VerifiedProgram, in *EvalInput, res *EvalRe
 		sh.mu.RUnlock()
 		return ErrCacheClosed
 	}
-	if e := sh.lookupLocked(vp.FP); e != nil {
+	if e := sh.lookupLocked(vp.FP, &vp.Program); e != nil {
 		e.refs.Add(1)
 		e.accessed.Store(1)
 		sh.mu.RUnlock()
@@ -347,7 +378,7 @@ func (c *CodeCache) Compile(p *Program) (*CompiledProgram, error) {
 		sh.mu.RUnlock()
 		return nil, ErrCacheClosed
 	}
-	if e := sh.lookupLocked(fp); e != nil {
+	if e := sh.lookupLocked(fp, p); e != nil {
 		e.accessed.Store(1)
 		cp := e.newHandle()
 		sh.mu.RUnlock()
@@ -401,13 +432,13 @@ func (c *CodeCache) compileVerified(vp *VerifiedProgram) (*CompiledProgram, erro
 		sh.mu.Unlock()
 		return nil, ErrCacheClosed
 	}
-	if e := sh.lookupLocked(fp); e != nil {
+	if e := sh.lookupLocked(fp, &vp.Program); e != nil {
 		e.accessed.Store(1)
 		cp := e.newHandle()
 		sh.mu.Unlock()
 		return cp, nil
 	}
-	if w := sh.inflight[fp]; w != nil {
+	if w := sh.findInflightLocked(fp, &vp.Program); w != nil {
 		w.waiters++
 		sh.mu.Unlock()
 		<-w.done
@@ -420,7 +451,7 @@ func (c *CodeCache) compileVerified(vp *VerifiedProgram) (*CompiledProgram, erro
 		}
 		return w.cp, nil
 	}
-	w := &compileWait{done: make(chan struct{})}
+	w := &compileWait{prog: vp.Program, next: sh.inflight[fp], done: make(chan struct{})}
 	if sh.inflight == nil {
 		sh.inflight = make(map[uint64]*compileWait)
 	}
@@ -430,7 +461,7 @@ func (c *CodeCache) compileVerified(vp *VerifiedProgram) (*CompiledProgram, erro
 	entry, fallbackCP, err := c.buildEntry(vp)
 
 	sh.mu.Lock()
-	delete(sh.inflight, fp)
+	sh.removeInflightLocked(fp, w)
 	if err != nil {
 		w.err = err
 		close(w.done)
@@ -450,7 +481,7 @@ func (c *CodeCache) compileVerified(vp *VerifiedProgram) (*CompiledProgram, erro
 		sh.mu.Unlock()
 		return nil, ErrCacheClosed
 	}
-	if existing := sh.lookupLocked(fp); existing != nil {
+	if existing := sh.lookupLocked(fp, &vp.Program); existing != nil {
 		entry.dropRef()
 		existing.accessed.Store(1)
 		cp := existing.newHandle()
@@ -510,7 +541,7 @@ func (c *CodeCache) buildEntry(vp *VerifiedProgram) (*execEntry, *CompiledProgra
 	}
 	info.ParamCount = vp.ParamCount
 
-	probeEntry := &execEntry{vp: optVP, info: info}
+	probeEntry := &execEntry{vp: optVP, origVP: vp, info: info}
 	if err := probeEntry.mapCode(raw, noNullRaw, c.pageSize); err != nil {
 		// The OS denied an executable mapping. Keep the verified interpreter.
 		fb := baseCompileInfo(vp)
@@ -988,7 +1019,7 @@ func (c *CodeCache) CompileBatch(progs ...*Program) ([]*CompiledProgram, error) 
 			}
 			return nil, ErrCacheClosed
 		}
-		if e := sh.lookupLocked(fp); e != nil {
+		if e := sh.lookupLocked(fp, p); e != nil {
 			e.accessed.Store(1)
 			out[i] = e.newHandle()
 			sh.mu.RUnlock()
@@ -1060,6 +1091,7 @@ func (c *CodeCache) CompileBatch(progs ...*Program) ([]*CompiledProgram, error) 
 		mi := mapped[j]
 		entry := &execEntry{
 			vp:            pi.optVP,
+			origVP:        pi.vp,
 			execMapping:   execMapping{slab: mi.slab, byteSize: mi.byteSize},
 			codePtr:       mi.codePtr,
 			codeNoNullPtr: mi.codeNoNullPtr,
@@ -1090,7 +1122,7 @@ func (c *CodeCache) CompileBatch(progs ...*Program) ([]*CompiledProgram, error) 
 			}
 			return nil, ErrCacheClosed
 		}
-		if existing := sh.lookupLocked(pi.fp); existing != nil {
+		if existing := sh.lookupLocked(pi.fp, &pi.vp.Program); existing != nil {
 			entry.dropRef()
 			existing.accessed.Store(1)
 			out[pi.idx] = existing.newHandle()

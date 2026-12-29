@@ -541,6 +541,8 @@ func evalAVX512SimdFast(p *Program, in *EvalInput, res *EvalResult) bool {
 			return false
 		}
 		wantMM := p.Sink == SinkMinMaxSumCountF64
+		strictSum := p.FloatMode != FloatFast
+		sum := res.SumF64
 		acc := archsimd.BroadcastFloat64x8(0)
 		var vMin, vMax archsimd.Float64x8
 		hasMin := res.HasMin
@@ -550,6 +552,7 @@ func evalAVX512SimdFast(p *Program, in *EvalInput, res *EvalResult) bool {
 			vMax = archsimd.BroadcastFloat64x8(curMax)
 		}
 		var cnt uint64
+		var lanes [8]float64
 		i := 0
 		if !hasFilter {
 			if wantMM && !hasMin {
@@ -560,7 +563,21 @@ func evalAVX512SimdFast(p *Program, in *EvalInput, res *EvalResult) bool {
 			}
 			for ; i+8 <= n; i += 8 {
 				vy := vp.loadF64Vec(in, i)
-				acc = acc.Add(vy)
+				if strictSum {
+					// Fold lanes sequentially in row order 0..7 to match EvalInterpreted
+					// bit-for-bit under FloatStrict/FloatReproducible.
+					vy.Store(lanes[:])
+					sum += lanes[0]
+					sum += lanes[1]
+					sum += lanes[2]
+					sum += lanes[3]
+					sum += lanes[4]
+					sum += lanes[5]
+					sum += lanes[6]
+					sum += lanes[7]
+				} else {
+					acc = acc.Add(vy)
+				}
 				if wantMM {
 					// Use ordered Less/Greater + IfElse instead of VMINPD/VMAXPD to
 					// preserve exact IEEE-754 NaN and -0.0 semantics matching EvalInterpreted.
@@ -578,7 +595,15 @@ func evalAVX512SimdFast(p *Program, in *EvalInput, res *EvalResult) bool {
 				}
 				cnt += uint64(bits.OnesCount8(mb))
 				vy := vp.loadF64Vec(in, i)
-				acc = acc.Add(vy.Masked(m))
+				if strictSum {
+					// Skip masked-out lanes so -0.0 and cancellation match EvalInterpreted bit-for-bit.
+					vy.Store(lanes[:])
+					for b := mb; b != 0; b &= b - 1 {
+						sum += lanes[bits.TrailingZeros8(b)]
+					}
+				} else {
+					acc = acc.Add(vy.Masked(m))
+				}
 				if wantMM {
 					if !hasMin {
 						firstIdx := i + bits.TrailingZeros8(mb)
@@ -592,11 +617,11 @@ func evalAVX512SimdFast(p *Program, in *EvalInput, res *EvalResult) bool {
 				}
 			}
 		}
-		var lanes [8]float64
-		acc.Store(lanes[:])
-		sum := res.SumF64
-		for _, v := range lanes {
-			sum += v
+		if !strictSum {
+			acc.Store(lanes[:])
+			for _, v := range lanes {
+				sum += v
+			}
 		}
 		if wantMM && hasMin {
 			var minL, maxL [8]float64
