@@ -43,6 +43,8 @@ func (a *a64Scalar) emitNode(i int, n Node) error {
 		if !ok {
 			return ErrUnsupported
 		}
+	default:
+		return ErrUnsupported
 	}
 	return nil
 }

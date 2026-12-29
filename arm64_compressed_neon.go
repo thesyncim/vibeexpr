@@ -268,6 +268,24 @@ func (vp *VerifiedProgram) EmitARM64CompressedNEON() ([]uint32, []byte, error) {
 					a.neonOrr16B(vn, vreg(pl.vNull[n.A]), vreg(pl.vNull[n.A]))
 				}
 
+			case OpShl, OpShr:
+				va := vreg(pl.vLoc[n.A])
+				sh := uint32(uint64(p.Nodes[n.B].Imm) & 63)
+				if sh == 0 {
+					a.neonOrr16B(vd, va, va)
+				} else if n.Op == OpShl {
+					a.neonShl2DImm(vd, va, sh)
+				} else {
+					a.neonSshr2DImm(vd, va, sh)
+				}
+				if hasNull {
+					if pl.vNull[n.A] >= 0 {
+						a.neonOrr16B(vn, vreg(pl.vNull[n.A]), vreg(pl.vNull[n.A]))
+					} else {
+						a.neonEor16B(vn, vn, vn)
+					}
+				}
+
 			case OpAdd, OpSub, OpMul, OpBitAnd, OpBitOr, OpBitXor,
 				OpEq, OpNe, OpLt, OpLe, OpGt, OpGe, OpMin2, OpMax2:
 				va := vreg(pl.vLoc[n.A])
@@ -777,6 +795,11 @@ func tryPlanARM64CompressedNEON(p *Program, pinWidths bool) (*compNEONPlan, erro
 			hasBitset = true
 			mayNull[i] = mayNull[n.A]
 		case OpNeg, OpAbs, OpNot:
+			mayNull[i] = mayNull[n.A]
+		case OpShl, OpShr:
+			if p.Nodes[n.B].Op != OpConstI64 {
+				return nil, fmt.Errorf("%w: compressed NEON %s requires constant shift", ErrUnsupported, opMeta[n.Op].Name)
+			}
 			mayNull[i] = mayNull[n.A]
 		case OpAdd, OpSub, OpMul, OpBitAnd, OpBitOr, OpBitXor,
 			OpEq, OpNe, OpLt, OpLe, OpGt, OpGe, OpMin2, OpMax2,

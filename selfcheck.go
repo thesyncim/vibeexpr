@@ -79,6 +79,21 @@ func (cp *CompiledProgram) VerifyAgainstOracle(vp *VerifiedProgram) error {
 	}
 	var compCols [MaxCols][]byte
 	if vp.CompressedColMask != 0 {
+		// Seed probe candidates with corner values plus program constants
+		// (c-1, c, c+1) and their ZigZag encodings so compound compressed
+		// predicates exercise passing rows during oracle self-check.
+		probeVals := make([]int64, 0, len(cornerVals)+len(p.Nodes)*6)
+		probeVals = append(probeVals, cornerVals[:]...)
+		for _, n := range p.Nodes {
+			if n.Op == OpConstI64 {
+				c := n.Imm
+				probeVals = append(probeVals, c-1, c, c+1)
+				for _, v := range [3]int64{c - 1, c, c + 1} {
+					zz := int64((uint64(v) << 1) ^ uint64(v>>63))
+					probeVals = append(probeVals, zz)
+				}
+			}
+		}
 		for c := range p.NumCols {
 			if (vp.CompressedColMask & (uint32(1) << uint(c))) == 0 {
 				continue
@@ -88,6 +103,7 @@ func (cp *CompiledProgram) VerifyAgainstOracle(vp *VerifiedProgram) error {
 			buf := make([]byte, nBytes)
 			for r := range maxLen {
 				var u uint64
+				raw := probeVals[(r+c*5)%len(probeVals)]
 				switch w {
 				case 2:
 					u = uint64(r+c) & 0x3
@@ -96,13 +112,13 @@ func (cp *CompiledProgram) VerifyAgainstOracle(vp *VerifiedProgram) error {
 					u = uint64(r+c*3) & 0xF
 					buf[r>>1] |= byte(u << (uint(r&1) * 4))
 				case 8:
-					buf[r] = byte(cornerVals[(r+c*5)%len(cornerVals)])
+					buf[r] = byte(raw)
 				case 16:
-					v := uint16(cornerVals[(r+c*5)%len(cornerVals)])
+					v := uint16(raw)
 					buf[r<<1] = byte(v)
 					buf[(r<<1)+1] = byte(v >> 8)
 				case 32:
-					v := uint32(cornerVals[(r+c*5)%len(cornerVals)])
+					v := uint32(raw)
 					buf[r<<2] = byte(v)
 					buf[(r<<2)+1] = byte(v >> 8)
 					buf[(r<<2)+2] = byte(v >> 16)

@@ -24,7 +24,7 @@ A statically verified ARM64 and AMD64 expression JIT compiler for Go, featuring 
 - **Fused query pipelines**: compiles predicates/expressions directly into counts, sums, hash groups, Top-K float64, or PostgreSQL v3 DataRow (`'D'`) wire frames.
 - **Zero-decompression packed-column SIMD**: evaluates uint8/uint16 FOR/dictionary predicates and sums directly over compressed bytes.
 - **Zero-copy CRC32C IR wire framing**: `EncodeIRFrame`, `DecodeIRFrameInto`, and zero-alloc multi-aggregate `DecodeIRFrameAllInto` with caller-owned node and `AggSpec` buffers.
-- **v0.5.0 Wave C kernels** (see [docs/v0.5.0-sota.md](docs/v0.5.0-sota.md)): zero-decompression FSST exact/prefix matching (`OpColRefFSSTEq`/`Prefix`), zero-alloc binary `jsonb` field extraction (`OpJSONBGetI64`/`F64`), O(runs) RLE aggregation with exact overflow proofs (`EvalRLEAgg`, up to 129× faster at 315 GB/s on M4 Max), vertical MSB-first early-exit `ByteSlice` filtering (ARM64 NEON at 4.89 GB/s), and 2-pass off-heap `vibemem` `RadixParallelGroupAggExecutor` (4.6× vs single-table, 7.4× vs Go map at 1M rows / 524k groups, 0 allocs/op warm). SMT proof suite expanded to **21 files / 370 `unsat` checks**.
+- **v0.5.0 Wave C kernels & `InstantJITExecutor`** (see [docs/v0.5.0-sota.md](docs/v0.5.0-sota.md)): zero-decompression FSST exact/prefix matching (`OpColRefFSSTEq`/`Prefix`), zero-alloc binary `jsonb` field extraction (`OpJSONBGetI64`/`F64`), O(runs) RLE aggregation with exact overflow proofs (`EvalRLEAgg`, up to 129× faster at 315 GB/s on M4 Max), vertical MSB-first early-exit `ByteSlice` filtering (ARM64 NEON at 4.89 GB/s), 2-pass off-heap `vibemem` `RadixParallelGroupAggExecutor` (4.6× vs single-table, 7.4× vs Go map at 1M rows / 524k groups, 0 allocs/op warm), and 3-tier `InstantJITExecutor` (`StencilBank` `7.76 ns/op` / 3,674×, `FastCompiler` `32.5 ns/op` / 778×, `VerifyAgainstOracleFast` `10.9 µs/op` / 4.26×, `0 B/op, 0 allocs/op` warm). SMT proof suite expanded to **21 files / 370 `unsat` checks**.
 
 ## Quickstart
 
@@ -113,7 +113,7 @@ See [docs/api.md](docs/api.md) and [docs/dsl.md](docs/dsl.md) for full cookbook 
 | Layer | Artifact / Suite | What It Verifies |
 | --- | --- | --- |
 | IR Static Verification | `VerifyIR` (`verify.go`) | Strict DAG order, types, `MaxCols=32`/`MaxParams=16`/`MaxAggs=16` bounds, non-zero divisors |
-| SMT Optimizer & 3VL Proofs | `proofs/` (`bash proofs/verify.sh`, Z3) | 11 SMT-LIB 2.6 files / 213 `unsat` checks for optimizer rewrites & exact SQL 3VL (`OpBetween`/`OpF64Between`) |
+| SMT Optimizer & 3VL Proofs | `proofs/` (`bash proofs/verify.sh`, Z3) | 21 SMT-LIB 2.6 files / 370 `unsat` checks for optimizer rewrites, Wave C primitives & exact SQL 3VL (`OpBetween`/`OpF64Between`) |
 | Symbolic Translation Validation | `tv_smt_test.go` (`REQUIRE_Z3=1`) | Independent straight-line SMT validation: 22 ARM64 + 22 AMD64 = 44/44 `unsat` |
 | Static ISA Verifiers | `VerifyARM64*`, `VerifyAMD64*` | Opcode/register allowlists, CFG instruction boundaries, bounded backward branches, pointer-provenance taint proof |
 | Differential Oracle Self-Check | `selfcheck.go` | Compares every newly compiled entry against unoptimized `EvalInterpreted`; fails closed on mismatch |

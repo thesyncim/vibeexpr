@@ -16,13 +16,14 @@ func (vp *VerifiedProgram) EmitAMD64NoNull() ([]byte, error) {
 		return nil, ErrInvalidIR
 	}
 	p := &vp.Program
-	if p.Sink == SinkProjectI64 || p.Sink == SinkProjectF64 || p.Sink == SinkFilterBitmask ||
-		p.Sink == SinkHashGroupSum || p.Sink == SinkHashGroupMinMaxSumCount || p.Sink == SinkMultiAgg ||
-		p.Sink == SinkHashGroupMultiAgg || p.Sink == SinkGroupMultiAgg {
+	switch p.Sink {
+	case SinkCount, SinkSumI64, SinkMinMaxSumCount,
+		SinkFilterIndices, SinkGroupCodeSum, SinkGroupMinMaxSumCount:
+	default:
 		return nil, ErrUnsupported
 	}
 	for i := range p.Nodes {
-		if p.Nodes[i].Op == OpNullIf {
+		if !isNoNullAllowedOp(p.Nodes[i].Op) {
 			return nil, ErrUnsupported
 		}
 		if p.Nodes[i].Op == OpParamI64 && (p.Nodes[i].Imm < 0 || p.Nodes[i].Imm >= MaxParams) {

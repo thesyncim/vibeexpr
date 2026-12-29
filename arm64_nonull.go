@@ -120,17 +120,37 @@ func (a *a64Asm) mulConst(rd, rn uint32, v int64, tmp uint32) {
 // ARM64 loop with zero null-mask checks, hoisted column pointers, constant
 // folding, strength reduction, register-promoted sinks, branchless updates,
 // and an optional 4x unrolled main loop. Verified by VerifyARM64Code.
+func isNoNullAllowedOp(op Op) bool {
+	switch op {
+	case OpColRef, OpConstI64, OpParamI64,
+		OpNeg, OpAbs, OpAdd, OpSub, OpMul,
+		OpBitAnd, OpBitOr, OpBitXor, OpShl, OpShr,
+		OpEq, OpNe, OpLt, OpLe, OpGt, OpGe, OpBetween,
+		OpNot, OpAnd, OpOr,
+		OpSelect, OpCoalesce, OpIsNull, OpIsNotNull,
+		OpMin2, OpMax2, OpDivConst, OpModConst,
+		OpInBitset64, OpBitsetLookup, OpBitsetSlot,
+		OpPrefixEq, OpPrefixLt, OpHashMix64, OpIsDistinctFrom:
+		return true
+	default:
+		return false
+	}
+}
+
 func (vp *VerifiedProgram) EmitARM64NoNull() ([]uint32, []byte, error) {
 	if vp == nil {
 		return nil, nil, ErrInvalidIR
 	}
 	p := &vp.Program
-	if p.Sink == SinkProjectF64 || p.Sink == SinkHashGroupSum || p.Sink == SinkHashGroupMinMaxSumCount || p.Sink == SinkMultiAgg ||
-		p.Sink == SinkHashGroupMultiAgg || p.Sink == SinkGroupMultiAgg {
+	switch p.Sink {
+	case SinkCount, SinkSumI64, SinkMinMaxSumCount,
+		SinkProjectI64, SinkFilterBitmask, SinkFilterIndices,
+		SinkGroupCodeSum, SinkGroupMinMaxSumCount:
+	default:
 		return nil, nil, ErrUnsupported
 	}
 	for i := range p.Nodes {
-		if p.Nodes[i].Op == OpNullIf {
+		if !isNoNullAllowedOp(p.Nodes[i].Op) {
 			return nil, nil, ErrUnsupported
 		}
 	}

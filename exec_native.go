@@ -291,15 +291,8 @@ func (c *CodeCache) Close() error {
 // allocating a CompiledProgram handle or registering a finalizer.
 // Performs 0 B/op and 0 allocs/op on warm cache hits.
 func (c *CodeCache) Eval(p *Program, in *EvalInput, res *EvalResult) error {
-	if p == nil || res == nil {
+	if p == nil || res == nil || len(p.Nodes) == 0 {
 		return ErrBounds
-	}
-	if err := p.verify(nil, false); err != nil {
-		_, derr := VerifyIR(p)
-		if derr != nil {
-			return derr
-		}
-		return err
 	}
 	fp := p.Fingerprint()
 	sh := c.shardFor(fp)
@@ -318,6 +311,13 @@ func (c *CodeCache) Eval(p *Program, in *EvalInput, res *EvalResult) error {
 	}
 	sh.mu.RUnlock()
 
+	if err := p.verify(nil, false); err != nil {
+		_, derr := VerifyIR(p)
+		if derr != nil {
+			return derr
+		}
+		return err
+	}
 	cp, err := c.Compile(p)
 	if err != nil {
 		return err
@@ -363,28 +363,22 @@ func (c *CodeCache) EvalVerified(vp *VerifiedProgram, in *EvalInput, res *EvalRe
 // Fast path checks the shard cache under RLock before calling VerifyIR.
 // Concurrent cold misses for the same fingerprint coalesce via singleflight.
 func (c *CodeCache) Compile(p *Program) (*CompiledProgram, error) {
-	if err := p.verify(nil, false); err != nil {
-		// Re-run detailed verification to return the exact diagnostic error.
-		_, derr := VerifyIR(p)
-		if derr != nil {
-			return nil, derr
+	if p != nil && len(p.Nodes) > 0 {
+		fp := p.Fingerprint()
+		sh := c.shardFor(fp)
+		sh.mu.RLock()
+		if sh.closed {
+			sh.mu.RUnlock()
+			return nil, ErrCacheClosed
 		}
-		return nil, err
-	}
-	fp := p.Fingerprint()
-	sh := c.shardFor(fp)
-	sh.mu.RLock()
-	if sh.closed {
+		if e := sh.lookupLocked(fp, p); e != nil {
+			e.accessed.Store(1)
+			cp := e.newHandle()
+			sh.mu.RUnlock()
+			return cp, nil
+		}
 		sh.mu.RUnlock()
-		return nil, ErrCacheClosed
 	}
-	if e := sh.lookupLocked(fp, p); e != nil {
-		e.accessed.Store(1)
-		cp := e.newHandle()
-		sh.mu.RUnlock()
-		return cp, nil
-	}
-	sh.mu.RUnlock()
 
 	vp, err := VerifyIR(p)
 	if err != nil {
@@ -552,7 +546,7 @@ func (c *CodeCache) buildEntry(vp *VerifiedProgram) (*execEntry, *CompiledProgra
 	probeEntry.refs.Store(1)
 	probe := &CompiledProgram{entry: probeEntry, vp: optVP, info: info}
 	// Self-check optimized native machine code directly against the UNOPTIMIZED oracle vp.
-	if err := probe.VerifyAgainstOracle(vp); err != nil {
+	if err := probe.VerifyAgainstOracleFast(vp); err != nil {
 		// Fail closed to pure-Go interpreter if oracle self-check detects any mismatch.
 		probeEntry.dropRef()
 		fb := baseCompileInfo(vp)
@@ -1168,7 +1162,7 @@ func (c *CodeCache) CompileBatch(progs ...*Program) ([]*CompiledProgram, error) 
 		}
 		entry.refs.Store(1)
 		probe := &CompiledProgram{entry: entry, vp: pi.optVP, info: pi.info}
-		if err := probe.VerifyAgainstOracle(pi.vp); err != nil {
+		if err := probe.VerifyAgainstOracleFast(pi.vp); err != nil {
 			entry.dropRef()
 			fb := baseCompileInfo(pi.vp)
 			fb.SIMDRejectReason = "oracle self-check mismatch; failed closed to interpreter"

@@ -256,6 +256,38 @@ func templateEqual(p, tmpl *Program, usedMask uint16) bool {
 	return true
 }
 
+// Eval executes p using a stack-local FastCompiledPlan so warm Tier-1 hits
+// perform 0 B/op and 0 allocs/op.
+func (fc *FastCompiler) Eval(p *Program, in *EvalInput, res *EvalResult) error {
+	_, err := fc.evalTracked(p, in, res)
+	return err
+}
+
+func (fc *FastCompiler) evalTracked(p *Program, in *EvalInput, res *EvalResult) (hit bool, err error) {
+	if fc == nil || fc.closed.Load() {
+		return false, ErrCacheClosed
+	}
+	if p == nil || in == nil || res == nil {
+		return false, ErrBounds
+	}
+	var plan FastCompiledPlan
+	fp, usedMask, lifted := fastTemplateHash(p, &plan.bound)
+	idx := fp & (fastCacheSlots - 1)
+	if sl := fc.slots[idx].Load(); sl != nil && sl.fp == fp && templateEqual(p, &sl.tmpl, usedMask) {
+		fc.hits.Add(1)
+		if lifted {
+			fc.liftedCount.Add(1)
+		}
+		plan.cp = sl.cp
+		plan.lifted = lifted
+		return true, plan.Eval(in, res)
+	}
+	if err = fc.compileMissInto(p, fp, idx, &plan); err != nil {
+		return false, err
+	}
+	return false, plan.Eval(in, res)
+}
+
 // Compile lifts standalone literals in p into runtime parameters and probes the
 // lock-free direct-mapped L1 cache. On a cache hit, no mutex, mmap, mprotect,
 // or oracle self-check executes. On a miss, the template is compiled through
