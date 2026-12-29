@@ -5,7 +5,7 @@ import "fmt"
 func avx2NullOpRejectReason(nodes []Node, n Node) string {
 	switch n.Op {
 	case OpColRef, OpConstI64, OpNeg, OpAdd, OpSub, OpMul, OpBitAnd, OpBitOr, OpBitXor,
-		OpEq, OpNe, OpLt, OpLe, OpGt, OpGe, OpAnd, OpOr, OpNot, OpSelect,
+		OpEq, OpNe, OpLt, OpLe, OpGt, OpGe, OpBetween, OpAnd, OpOr, OpNot, OpSelect,
 		OpIsNull, OpIsNotNull, OpIsDistinctFrom, OpCoalesce, OpInBitset64:
 		return ""
 	case OpDivConst, OpModConst:
@@ -45,6 +45,8 @@ func computeMayNull(nodes []Node) []bool {
 			mayNull[i] = mayNull[n.A] && mayNull[n.B]
 		case OpSelect:
 			mayNull[i] = mayNull[n.B] || mayNull[n.C]
+		case OpBetween:
+			mayNull[i] = mayNull[n.A] || mayNull[n.B] || mayNull[n.C]
 		default:
 			mayNull[i] = mayNull[n.A] || mayNull[n.B]
 		}
@@ -53,21 +55,31 @@ func computeMayNull(nodes []Node) []bool {
 }
 
 type avx2NullPlan struct {
-	mayNull   []bool
-	nullRoot  []int
-	valReg    []int
-	nullReg   []int
-	valLive   []bool
-	nullLive  []bool
-	lastVal   []int
-	lastNull  []int
-	pinnedVal []bool
-	poolSize  int
-	yScr      uint8
-	yTmp1     uint8
-	yTmp2     uint8
-	ySum      uint8
-	hasYSum   bool
+	mayNull    []bool
+	nullRoot   []int
+	valReg     []int
+	nullReg    []int
+	betweenTmp []int
+	valLive    []bool
+	nullLive   []bool
+	lastVal    []int
+	lastNull   []int
+	pinnedVal  []bool
+	poolSize   int
+	yScr       uint8
+	yTmp1      uint8
+	yTmp2      uint8
+	ySum       uint8
+	hasYSum    bool
+}
+
+func countFreeBits(m uint8) int {
+	c := 0
+	for m != 0 {
+		m &= m - 1
+		c++
+	}
+	return c
 }
 
 func avx2NullCanReuseDead(op Op) bool {
@@ -96,18 +108,23 @@ func allocAVX2NullRegs(p *Program, poolSize int, mayNull []bool, pinConsts bool)
 			} else if !mayNull[nd.A] && mayNull[nd.B] {
 				nullRoot[i] = nullRoot[nd.B]
 			}
+		case OpBetween:
+			if mayNull[nd.A] && !mayNull[nd.B] && !mayNull[nd.C] {
+				nullRoot[i] = nullRoot[nd.A]
+			}
 		}
 	}
 
 	valReg := make([]int, n)
 	nullReg := make([]int, n)
+	betweenTmp := make([]int, n)
 	valLive := make([]bool, n)
 	nullLive := make([]bool, n)
 	lastVal := make([]int, n)
 	lastNull := make([]int, n)
 	pinnedVal := make([]bool, n)
 	for i := range n {
-		valReg[i], nullReg[i] = -1, -1
+		valReg[i], nullReg[i], betweenTmp[i] = -1, -1, -1
 		lastVal[i], lastNull[i] = -1, -1
 	}
 
@@ -203,6 +220,16 @@ func allocAVX2NullRegs(p *Program, poolSize int, mayNull []bool, pinConsts bool)
 			markVal(nd.B, i)
 			markNull(nd.A, i)
 			markNull(nd.B, i)
+		case OpBetween:
+			if ownNullLive && (mayNull[nd.B] || mayNull[nd.C]) {
+				valLive[i] = true
+			}
+			markVal(nd.A, i)
+			markVal(nd.B, i)
+			markVal(nd.C, i)
+			markNull(nd.A, i)
+			markNull(nd.B, i)
+			markNull(nd.C, i)
 		default:
 			if valLive[i] {
 				markVal(nd.A, i)
@@ -297,6 +324,40 @@ func allocAVX2NullRegs(p *Program, poolSize int, mayNull []bool, pinConsts bool)
 			continue
 		}
 		// Multi-instruction Kleene 3VL ops allocate outputs strictly before freeing dead inputs.
+		if nd.Op == OpBetween && ownNullLive && mayNull[nd.B] && mayNull[nd.C] && countFreeBits(freeMask) == 1 {
+			// When all 3 nullable inputs occupy 6 of 7 pool YMMs, keep the 1 free reg as yt = gtBA
+			// (yScr = gtAC) and alias yV/yN onto two dead distinct value regs after the two compares.
+			var deadVals [3]int
+			nDead := 0
+			for _, u := range [3]int32{nd.A, nd.B, nd.C} {
+				if u >= 0 && int(u) < i && !pinnedVal[u] && valReg[u] >= 0 && lastVal[u] == i {
+					r := valReg[u]
+					dup := false
+					for _, d := range deadVals[:nDead] {
+						if d == r {
+							dup = true
+							break
+						}
+					}
+					if !dup {
+						deadVals[nDead] = r
+						nDead++
+					}
+				}
+			}
+			if nDead >= 2 {
+				yT := allocReg()
+				if yT < 0 {
+					return avx2NullPlan{}, false
+				}
+				betweenTmp[i] = yT
+				valReg[i] = deadVals[0]
+				nullReg[i] = deadVals[1]
+				freeAt(i)
+				freeMask |= 1 << uint(yT)
+				continue
+			}
+		}
 		if valLive[i] && !pinnedVal[i] {
 			r := allocReg()
 			if r < 0 {
@@ -315,16 +376,17 @@ func allocAVX2NullRegs(p *Program, poolSize int, mayNull []bool, pinConsts bool)
 	}
 
 	return avx2NullPlan{
-		mayNull:   mayNull,
-		nullRoot:  nullRoot,
-		valReg:    valReg,
-		nullReg:   nullReg,
-		valLive:   valLive,
-		nullLive:  nullLive,
-		lastVal:   lastVal,
-		lastNull:  lastNull,
-		pinnedVal: pinnedVal,
-		poolSize:  poolSize,
+		mayNull:    mayNull,
+		nullRoot:   nullRoot,
+		valReg:     valReg,
+		nullReg:    nullReg,
+		betweenTmp: betweenTmp,
+		valLive:    valLive,
+		nullLive:   nullLive,
+		lastVal:    lastVal,
+		lastNull:   lastNull,
+		pinnedVal:  pinnedVal,
+		poolSize:   poolSize,
 	}, true
 }
 
@@ -622,6 +684,109 @@ func (vp *VerifiedProgram) EmitAMD64AVX2Nullable() ([]byte, error) {
 				a.vpxor(yV, yV, yScr)
 			}
 			emitStrictNull()
+
+		case OpBetween:
+			// Exact branchless SQL 3VL: (A >= B) AND (A <= C).
+			// gtBA = B > A (~ge), gtAC = A > C (~le).
+			// gFalse = ~gNull & gtBA, lFalse = ~lNull & gtAC.
+			// outNull = (gNull | lNull) & ~(gFalse | lFalse).
+			// outVal  = ~(outNull | gtBA | gtAC) == ge & le & ~nA & ~nB & ~nC.
+			vA, vB, vC := uint8(plan.valReg[n.A]), uint8(plan.valReg[n.B]), uint8(plan.valReg[n.C])
+			mA, mB, mC := mayNull[n.A], mayNull[n.B], mayNull[n.C]
+			if yT := plan.betweenTmp[i]; yT >= 0 {
+				yt := uint8(yT)
+				a.vpcmpgtq(yt, vB, vA)   // yt = gtBA
+				a.vpcmpgtq(yScr, vA, vC) // yScr = gtAC
+				// vA, vB, vC are dead after the two compares; yV and yN may safely alias them.
+				a.vpor(yV, yt, yScr) // yV = gtBA | gtAC
+				a.vpor(yN, nullOf(int(n.B)), nullOf(int(n.C)))
+				if mA {
+					a.vpor(yN, yN, nullOf(int(n.A)))
+					a.vpandn(yt, nullOf(int(n.A)), yt)
+				}
+				a.vpandn(yt, nullOf(int(n.B)), yt) // yt = gFalse
+				if mA {
+					a.vpandn(yScr, nullOf(int(n.A)), yScr)
+				}
+				a.vpandn(yScr, nullOf(int(n.C)), yScr) // yScr = lFalse
+				a.vpor(yt, yt, yScr)                   // yt = gFalse | lFalse
+				a.vpandn(yN, yt, yN)                   // yN = outNull
+				a.vpor(yV, yV, yN)                     // yV = gtBA | gtAC | outNull
+				a.vpcmpeqq(yScr, yScr, yScr)
+				a.vpxor(yV, yV, yScr) // yV = outVal
+			} else if ownNullLive {
+				// mB || mC is guaranteed here (otherwise nullRoot aliases n.A); valLive[i] is also forced true.
+				switch {
+				case mB && !mC:
+					if mA {
+						a.vpor(yN, nullOf(int(n.A)), nullOf(int(n.B)))
+					} else {
+						a.vpor(yN, nullOf(int(n.B)), nullOf(int(n.B)))
+					}
+					a.vpcmpgtq(yScr, vA, vC) // gtAC
+					if mA {
+						a.vpandn(yScr, nullOf(int(n.A)), yScr) // lFalse
+					}
+					a.vpcmpgtq(yV, vB, vA) // gtBA
+					a.vpandn(yV, yN, yV)   // gFalse
+					a.vpor(yScr, yScr, yV) // gFalse | lFalse
+					a.vpandn(yN, yScr, yN) // outNull
+				case !mB && mC:
+					if mA {
+						a.vpor(yN, nullOf(int(n.A)), nullOf(int(n.C)))
+					} else {
+						a.vpor(yN, nullOf(int(n.C)), nullOf(int(n.C)))
+					}
+					a.vpcmpgtq(yScr, vB, vA) // gtBA
+					if mA {
+						a.vpandn(yScr, nullOf(int(n.A)), yScr) // gFalse
+					}
+					a.vpcmpgtq(yV, vA, vC) // gtAC
+					a.vpandn(yV, yN, yV)   // lFalse
+					a.vpor(yScr, yScr, yV) // gFalse | lFalse
+					a.vpandn(yN, yScr, yN) // outNull
+				default: // mB && mC
+					a.vpcmpgtq(yV, vB, vA) // gtBA
+					if mA {
+						a.vpandn(yV, nullOf(int(n.A)), yV)
+					}
+					a.vpandn(yV, nullOf(int(n.B)), yV) // gFalse
+					a.vpcmpgtq(yScr, vA, vC)           // gtAC
+					if mA {
+						a.vpandn(yScr, nullOf(int(n.A)), yScr)
+					}
+					a.vpandn(yScr, nullOf(int(n.C)), yScr) // lFalse
+					a.vpor(yV, yV, yScr)                   // gFalse | lFalse
+					a.vpor(yN, nullOf(int(n.B)), nullOf(int(n.C)))
+					if mA {
+						a.vpor(yN, yN, nullOf(int(n.A)))
+					}
+					a.vpandn(yN, yV, yN) // outNull
+				}
+				if plan.valLive[i] {
+					a.vpcmpgtq(yScr, vB, vA)
+					a.vpcmpgtq(yV, vA, vC)
+					a.vpor(yV, yV, yScr)
+					a.vpor(yV, yV, yN)
+					a.vpcmpeqq(yScr, yScr, yScr)
+					a.vpxor(yV, yV, yScr)
+				}
+			} else if plan.valLive[i] {
+				a.vpcmpgtq(yScr, vB, vA)
+				a.vpcmpgtq(yV, vA, vC)
+				a.vpor(yV, yV, yScr)
+				if mA {
+					a.vpor(yV, yV, nullOf(int(n.A)))
+				}
+				if mB {
+					a.vpor(yV, yV, nullOf(int(n.B)))
+				}
+				if mC {
+					a.vpor(yV, yV, nullOf(int(n.C)))
+				}
+				a.vpcmpeqq(yScr, yScr, yScr)
+				a.vpxor(yV, yV, yScr)
+			}
 
 		case OpIsNull:
 			if mayNull[n.A] {

@@ -575,6 +575,7 @@ func (vp *VerifiedProgram) EmitAMD64F64AVX2() ([]byte, error) {
 	)
 	isSum := p.Sink == SinkSumF64 || p.Sink == SinkMinMaxSumCountF64
 	isMinMax := p.Sink == SinkMinMaxSumCountF64
+	strictSeqSum := isSum && p.FloatMode != FloatFast
 
 	a.loadDisp32(x64R8, x64RDI, offRowCount)
 	a.testRR(x64R8, x64R8)
@@ -591,7 +592,7 @@ func (vp *VerifiedProgram) EmitAMD64F64AVX2() ([]byte, error) {
 	a.cmpRR(x64R8, x64R9)
 	skipVec := a.jccRel32(x64CondL)
 
-	if isSum {
+	if isSum && !strictSeqSum {
 		a.vxorpd(ySum, ySum, ySum)
 	}
 	if isMinMax {
@@ -627,11 +628,19 @@ func (vp *VerifiedProgram) EmitAMD64F64AVX2() ([]byte, error) {
 			yf := uint8(nodeReg[p.FilterNode])
 			a.vmovmskpd(x64RDX, yf)
 			a.emitAVX2Popcount4Add(rCnt, x64RDX)
-			a.vandpd(yScr, yf, yv)
-			a.vaddpd(ySum, ySum, yScr)
+			if strictSeqSum {
+				a.emitSeqSumF64(yv, ySum, yScr, x64RDI, offOutSum, true)
+			} else {
+				a.vandpd(yScr, yf, yv)
+				a.vaddpd(ySum, ySum, yScr)
+			}
 		} else {
 			a.addImm8(rCnt, 4)
-			a.vaddpd(ySum, ySum, yv)
+			if strictSeqSum {
+				a.emitSeqSumF64(yv, ySum, yScr, x64RDI, offOutSum, false)
+			} else {
+				a.vaddpd(ySum, ySum, yv)
+			}
 		}
 
 	case SinkMinMaxSumCountF64:
@@ -643,12 +652,20 @@ func (vp *VerifiedProgram) EmitAMD64F64AVX2() ([]byte, error) {
 			a.emitAVX2Popcount4Add(rCnt, x64RDX)
 			a.testRR(x64RDX, x64RDX)
 			skipMM = a.jccRel32(x64CondE)
-			a.vandpd(yScr, yf, yv)
-			a.vaddpd(ySum, ySum, yScr)
+			if strictSeqSum {
+				a.emitSeqSumF64(yv, ySum, yScr, x64RDI, offOutSum, true)
+			} else {
+				a.vandpd(yScr, yf, yv)
+				a.vaddpd(ySum, ySum, yScr)
+			}
 		} else {
 			a.movImm64(x64RDX, 0xF)
 			a.addImm8(rCnt, 4)
-			a.vaddpd(ySum, ySum, yv)
+			if strictSeqSum {
+				a.emitSeqSumF64(yv, ySum, yScr, x64RDI, offOutSum, false)
+			} else {
+				a.vaddpd(ySum, ySum, yv)
+			}
 		}
 		a.testRR(rHasMM, rHasMM)
 		alreadyInit := a.jccRel32(x64CondNE)
@@ -781,7 +798,7 @@ func (vp *VerifiedProgram) EmitAMD64F64AVX2() ([]byte, error) {
 		a.loadDisp32(x64RCX, x64RDI, offOutCount)
 		a.addRR(x64RCX, rCnt)
 		a.storeDisp32(x64RDI, x64RCX, offOutCount)
-		if isSum {
+		if isSum && !strictSeqSum {
 			a.vextractf128(yScr, ySum, 1)
 			a.vaddpd(ySum, ySum, yScr)
 			a.vpunpckhqdq128(yScr, ySum, ySum)
@@ -825,6 +842,50 @@ func (vp *VerifiedProgram) EmitAMD64F64AVX2() ([]byte, error) {
 	a.emit(0xC3)
 
 	return a.finalize(VerifyAMD64Code, "amd64-f64-avx2")
+}
+
+// emitSeqSumF64 sequentially extracts lanes 0..3 from yv and adds each passing
+// lane into [rBase + valOff] using scalar VADDSD, preserving exact IEEE-754
+// evaluation order (-0.0, NaN, Inf, non-associativity).
+// Preserves RDI, RSI, R8, R9, R10, RAX, RDX, and yv; clobbers RCX, R11, yAcc, yScr.
+func (a *x64Asm) emitSeqSumF64(yv, yAcc, yScr, rBase uint8, valOff uint32, hasFilter bool) {
+	skipAll := -1
+	if hasFilter {
+		a.testRR(x64RDX, x64RDX)
+		skipAll = a.jccRel32(x64CondE)
+	}
+	a.loadDisp32(x64RCX, rBase, valOff)
+	a.vmovqFromGPR(yAcc, x64RCX)
+	for lane := range 4 {
+		skipLane := -1
+		if hasFilter {
+			a.movImm64(x64R11, int64(1)<<uint(lane))
+			a.andRR(x64R11, x64RDX)
+			skipLane = a.jccRel32(x64CondE)
+		}
+		switch lane {
+		case 0:
+			a.vaddsd(yAcc, yAcc, yv)
+		case 1:
+			a.vpunpckhqdq128(yScr, yv, yv)
+			a.vaddsd(yAcc, yAcc, yScr)
+		case 2:
+			a.vextractf128(yScr, yv, 1)
+			a.vaddsd(yAcc, yAcc, yScr)
+		case 3:
+			a.vextractf128(yScr, yv, 1)
+			a.vpunpckhqdq128(yScr, yScr, yScr)
+			a.vaddsd(yAcc, yAcc, yScr)
+		}
+		if skipLane >= 0 {
+			a.patchRel32(skipLane, len(a.b))
+		}
+	}
+	a.vmovqToGPR(x64RCX, yAcc)
+	a.storeDisp32(rBase, x64RCX, valOff)
+	if skipAll >= 0 {
+		a.patchRel32(skipAll, len(a.b))
+	}
 }
 
 // emitReduceF64Extremes folds all 4 lanes of srcY (must be in YMM1..YMM6) into
@@ -873,13 +934,35 @@ func (vp *VerifiedProgram) EmitAMD64F64MultiAggAVX2() ([]byte, error) {
 			return nil, fmt.Errorf("%w: AMD64 F64 AVX2 multiagg: %s", ErrUnsupported, r)
 		}
 	}
+	strictSeqSum := p.FloatMode != FloatFast
+	hasSum := false
+	for _, agg := range p.Aggs {
+		if agg.Op == AggSumF64 {
+			hasSum = true
+			break
+		}
+	}
 	aggYMM := make([]int, len(p.Aggs))
 	nextAcc := 6 // YMM7 = scratch
+	if strictSeqSum && hasSum {
+		// Reserve YMM6 as shared scalar accumulator scratch for sequential VADDSD.
+		nextAcc = 5
+	}
 	for ai, agg := range p.Aggs {
 		switch agg.Op {
 		case AggCount:
 			aggYMM[ai] = -1
-		case AggSumF64, AggMinF64, AggMaxF64:
+		case AggSumF64:
+			if strictSeqSum {
+				aggYMM[ai] = -1
+				continue
+			}
+			if nextAcc < 1 {
+				return nil, fmt.Errorf("%w: AMD64 F64 AVX2 multiagg: insufficient YMM accumulators", ErrUnsupported)
+			}
+			aggYMM[ai] = nextAcc
+			nextAcc--
+		case AggMinF64, AggMaxF64:
 			if nextAcc < 1 {
 				return nil, fmt.Errorf("%w: AMD64 F64 AVX2 multiagg: insufficient YMM accumulators", ErrUnsupported)
 			}
@@ -908,9 +991,10 @@ func (vp *VerifiedProgram) EmitAMD64F64MultiAggAVX2() ([]byte, error) {
 	}
 
 	const (
-		rCnt   uint8 = x64RAX
-		rHasMM uint8 = x64R10
-		yScr   uint8 = 7
+		rCnt    uint8 = x64RAX
+		rHasMM  uint8 = x64R10
+		ySeqAcc uint8 = 6
+		yScr    uint8 = 7
 	)
 	nodes := p.Nodes
 	var a x64Asm
@@ -976,21 +1060,26 @@ func (vp *VerifiedProgram) EmitAMD64F64MultiAggAVX2() ([]byte, error) {
 	}
 
 	for ai, agg := range p.Aggs {
-		if aggYMM[ai] < 0 {
+		if agg.Op == AggCount {
 			continue
 		}
-		ya := uint8(aggYMM[ai])
 		yv := uint8(nodeReg[agg.ValueNode])
 		switch agg.Op {
 		case AggSumF64:
-			if p.FilterNode >= 0 {
+			if strictSeqSum {
+				a.loadDisp32(x64R9, x64RDI, offMultiAggOutPtr)
+				a.emitSeqSumF64(yv, ySeqAcc, yScr, x64R9, uint32(ai*16), p.FilterNode >= 0)
+			} else if p.FilterNode >= 0 {
+				ya := uint8(aggYMM[ai])
 				yf := uint8(nodeReg[p.FilterNode])
 				a.vandpd(yScr, yf, yv)
 				a.vaddpd(ya, ya, yScr)
 			} else {
+				ya := uint8(aggYMM[ai])
 				a.vaddpd(ya, ya, yv)
 			}
 		case AggMinF64, AggMaxF64:
+			ya := uint8(aggYMM[ai])
 			a.movImm64(x64RCX, int64(1)<<uint(ai))
 			a.testRR(rHasMM, x64RCX)
 			alreadyInit := a.jccRel32(x64CondNE)
@@ -1044,17 +1133,19 @@ func (vp *VerifiedProgram) EmitAMD64F64MultiAggAVX2() ([]byte, error) {
 			a.addRR(x64RCX, rCnt)
 			a.storeDisp32(x64R9, x64RCX, cntOff)
 		case AggSumF64:
-			ya := uint8(aggYMM[ai])
-			a.vextractf128(yScr, ya, 1)
-			a.vaddpd(ya, ya, yScr)
-			a.vpunpckhqdq128(yScr, ya, ya)
-			a.vaddsd(ya, ya, yScr)
 			a.loadDisp32(x64R9, x64RDI, offMultiAggOutPtr)
-			a.loadDisp32(x64RCX, x64R9, valOff)
-			a.vmovqFromGPR(yScr, x64RCX)
-			a.vaddsd(yScr, yScr, ya)
-			a.vmovqToGPR(x64RCX, yScr)
-			a.storeDisp32(x64R9, x64RCX, valOff)
+			if !strictSeqSum {
+				ya := uint8(aggYMM[ai])
+				a.vextractf128(yScr, ya, 1)
+				a.vaddpd(ya, ya, yScr)
+				a.vpunpckhqdq128(yScr, ya, ya)
+				a.vaddsd(ya, ya, yScr)
+				a.loadDisp32(x64RCX, x64R9, valOff)
+				a.vmovqFromGPR(yScr, x64RCX)
+				a.vaddsd(yScr, yScr, ya)
+				a.vmovqToGPR(x64RCX, yScr)
+				a.storeDisp32(x64R9, x64RCX, valOff)
+			}
 			a.loadDisp32(x64RCX, x64R9, cntOff)
 			a.addRR(x64RCX, rCnt)
 			a.storeDisp32(x64R9, x64RCX, cntOff)

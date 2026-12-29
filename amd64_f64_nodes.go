@@ -104,22 +104,16 @@ func (a *x64Asm) emitF64Between(i int, n Node) {
 	a.loadNode(x64RCX, int(n.B))
 	a.vmovqFromGPR(0, x64RAX)
 	a.vmovqFromGPR(1, x64RCX)
-	a.vcmpsd(1, 0, 1, 13) // a >= b
+	a.vcmpsd(1, 0, 1, 13) // a >= b (_CMP_GE_OQ)
 	a.vmovqToGPR(x64RDX, 1)
 	a.loadNode(x64RCX, int(n.C))
 	a.vmovqFromGPR(1, x64RCX)
-	a.vcmpsd(1, 0, 1, 2) // a <= c
+	a.vcmpsd(1, 0, 1, 2) // a <= c (_CMP_LE_OQ)
 	a.vmovqToGPR(x64RAX, 1)
-	a.andRR(x64RAX, x64RDX)
-	a.movImm64(x64RDX, 1)
-	a.andRR(x64RAX, x64RDX)
-	a.storeNode(i, x64RAX)
-	a.getNull(x64RAX, int(n.A))
-	a.getNull(x64RCX, int(n.B))
-	a.orRR(x64RAX, x64RCX)
-	a.getNull(x64RCX, int(n.C))
-	a.orRR(x64RAX, x64RCX)
-	a.setNullBit(i, x64RAX)
+	a.movImm64(x64RCX, 1)
+	a.andRR(x64RDX, x64RCX)
+	a.andRR(x64RAX, x64RCX)
+	a.emitBetween3VLFinish(i, n)
 }
 
 func (a *x64Asm) emitF64MinMax(i int, n Node) {

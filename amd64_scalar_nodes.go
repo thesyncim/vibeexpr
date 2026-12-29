@@ -200,14 +200,47 @@ func (a *x64Asm) emitBetween(i int, n Node) {
 	a.loadNode(x64RCX, int(n.C))
 	a.cmpRR(x64RAX, x64RCX)
 	a.setCC(x64CondLE, x64RAX)
-	a.andRR(x64RAX, x64RDX)
-	a.storeNode(i, x64RAX)
+	a.emitBetween3VLFinish(i, n)
+}
+
+// emitBetween3VLFinish completes exact branchless SQL 3VL (A >= B) AND (A <= C).
+// Entry: RDX = ge (0 or 1), RAX = le (0 or 1), all loadNode calls completed.
+// Preserves R8 (RowCount), RDI (argsPtr), RSI (rowIdx).
+// getNull clobbers dst and RDX (never R9); setNullBit clobbers RCX and RDX (never R9).
+func (a *x64Asm) emitBetween3VLFinish(i int, n Node) {
+	a.movRR(x64R9, x64RAX)
+	a.shlImm(x64R9, 1)
+	a.orRR(x64R9, x64RDX) // R9 bits: 0=ge, 1=le
 	a.getNull(x64RAX, int(n.A))
 	a.getNull(x64RCX, int(n.B))
-	a.orRR(x64RAX, x64RCX)
+	a.orRR(x64RCX, x64RAX) // RCX = gNull (0 or 1)
+	a.shlImm(x64RCX, 2)
+	a.orRR(x64R9, x64RCX) // R9 bits: 0=ge, 1=le, 2=gNull
 	a.getNull(x64RCX, int(n.C))
-	a.orRR(x64RAX, x64RCX)
-	a.setNullBit(i, x64RAX)
+	a.orRR(x64RCX, x64RAX) // RCX = lNull (0 or 1)
+	// outNull = (gNull | lNull) & (gNull | ge) & (lNull | le)
+	a.movRR(x64RAX, x64R9)
+	a.shrImm(x64RAX, 2)     // RAX = gNull (0 or 1)
+	a.movRR(x64RDX, x64RAX) // RDX = gNull
+	a.orRR(x64RDX, x64RCX)  // RDX = gNull | lNull
+	a.orRR(x64RAX, x64R9)   // bit 0 = gNull | ge
+	a.andRR(x64RDX, x64RAX) // bit 0 = (gNull | lNull) & (gNull | ge)
+	a.movRR(x64RAX, x64R9)
+	a.shrImm(x64RAX, 1)     // bit 0 = le
+	a.orRR(x64RAX, x64RCX)  // bit 0 = lNull | le
+	a.andRR(x64RDX, x64RAX) // bit 0 = outNull
+	a.movImm64(x64RCX, 1)
+	a.andRR(x64RDX, x64RCX) // RDX = outNull (0 or 1)
+	// outVal = (outNull ^ 1) & ge & le (hold in R9 across setNullBit)
+	a.movRR(x64RAX, x64R9)
+	a.shrImm(x64RAX, 1)     // bit 0 = le
+	a.andRR(x64R9, x64RAX)  // bit 0 = ge & le
+	a.movRR(x64RAX, x64RDX) // RAX = outNull (0 or 1)
+	a.xorRR(x64RAX, x64RCX) // RAX = outNull ^ 1 (0 or 1)
+	a.andRR(x64R9, x64RAX)  // R9 = outVal (0 or 1)
+	a.setNullBit(i, x64RDX)
+	a.movRR(x64RAX, x64R9)
+	a.storeNode(i, x64RAX)
 }
 
 func x64CondForCmp(op Op) uint8 {
