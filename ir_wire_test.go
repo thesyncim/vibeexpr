@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/binary"
 	"errors"
+	"math"
 	"strconv"
 	"testing"
 
@@ -412,5 +413,251 @@ func TestIRWireFloatModeAndZeroAllocMultiAgg(t *testing.T) {
 		}
 	}); a != 0 {
 		t.Fatalf("DecodeIRFrameAllInto(MultiAgg) warm allocs: got %.2f, want 0", a)
+	}
+}
+
+func TestIRWireNovelOpcodesRoundTrip(t *testing.T) {
+	programs := []struct {
+		name string
+		prog Program
+	}{
+		{
+			name: "bitpacked_w2",
+			prog: Program{
+				NumCols:    1,
+				Nodes:      []Node{ColRefBitPacked(0, 2), ConstI64(2), Binary(OpGe, 0, 1)},
+				FilterNode: 2,
+				ValueNode:  0,
+				GroupCol:   -1,
+				Sink:       SinkSumI64,
+			},
+		},
+		{
+			name: "bitpacked_w32",
+			prog: Program{
+				NumCols:    1,
+				Nodes:      []Node{ColRefBitPacked(0, 32), ConstI64(1000), Binary(OpLt, 0, 1)},
+				FilterNode: 2,
+				ValueNode:  0,
+				GroupCol:   -1,
+				Sink:       SinkSumI64,
+			},
+		},
+		{
+			name: "zigzag_w4",
+			prog: Program{
+				NumCols:    1,
+				Nodes:      []Node{ColRefZigZagW(0, 4), ConstI64(-3), Binary(OpGt, 0, 1)},
+				FilterNode: 2,
+				ValueNode:  0,
+				GroupCol:   -1,
+				Sink:       SinkMinMaxSumCount,
+			},
+		},
+		{
+			name: "zigzag_w16",
+			prog: Program{
+				NumCols:    1,
+				Nodes:      []Node{ColRefZigZagW(0, 16), ConstI64(0), Binary(OpGe, 0, 1)},
+				FilterNode: 2,
+				ValueNode:  0,
+				GroupCol:   -1,
+				Sink:       SinkSumI64,
+			},
+		},
+		{
+			name: "for_w8_pos_base",
+			prog: Program{
+				NumCols:    1,
+				Nodes:      []Node{ColRefFOR(0, 8, 1_000_000), ConstI64(1_000_050), Binary(OpLe, 0, 1)},
+				FilterNode: 2,
+				ValueNode:  0,
+				GroupCol:   -1,
+				Sink:       SinkSumI64,
+			},
+		},
+		{
+			name: "for_w32_neg_base",
+			prog: Program{
+				NumCols:    1,
+				Nodes:      []Node{ColRefFOR(0, 32, math.MinInt64), ConstI64(math.MinInt64 + 100), Binary(OpGt, 0, 1)},
+				FilterNode: 2,
+				ValueNode:  0,
+				GroupCol:   -1,
+				Sink:       SinkSumI64,
+			},
+		},
+		{
+			name: "for_w8_overflow_base",
+			prog: Program{
+				NumCols:    1,
+				Nodes:      []Node{ColRefFOR(0, 8, math.MaxInt64-10)},
+				FilterNode: -1,
+				ValueNode:  0,
+				GroupCol:   -1,
+				Sink:       SinkSumI64,
+			},
+		},
+		{
+			name: "hash_probe_exists",
+			prog: Program{
+				NumCols:    2,
+				Nodes:      []Node{ColRef(0), HashProbeExists(0), ColRef(1)},
+				FilterNode: 1,
+				ValueNode:  2,
+				GroupCol:   -1,
+				Sink:       SinkSumI64,
+			},
+		},
+		{
+			name: "hash_probe_i64",
+			prog: Program{
+				NumCols:    1,
+				Nodes:      []Node{ColRef(0), HashProbeI64(0), Unary(OpIsNotNull, 1)},
+				FilterNode: 2,
+				ValueNode:  1,
+				GroupCol:   -1,
+				Sink:       SinkSumI64,
+			},
+		},
+		{
+			name: "combined_compressed_probe_multiagg",
+			prog: Program{
+				NumCols: 3,
+				Nodes: []Node{
+					ColRefBitPacked(0, 4),
+					ColRefZigZagW(1, 8),
+					ColRefFOR(2, 16, -500),
+					HashProbeExists(0),
+					HashProbeI64(2),
+					Binary(OpAdd, 1, 4),
+				},
+				FilterNode: 3,
+				ValueNode:  -1,
+				GroupCol:   -1,
+				Sink:       SinkMultiAgg,
+				Aggs: []AggSpec{
+					{Op: AggCount, ValueNode: -1},
+					{Op: AggSumI64, ValueNode: 5},
+					{Op: AggMinI64, ValueNode: 4},
+					{Op: AggMaxI64, ValueNode: 2},
+				},
+			},
+		},
+	}
+
+	var nodes [MaxOps]Node
+	var aggs [MaxAggs]AggSpec
+	encBuf := make([]byte, 0, 256)
+
+	for _, tc := range programs {
+		t.Run(tc.name, func(t *testing.T) {
+			wantVP, err := VerifyIR(&tc.prog)
+			if err != nil {
+				t.Fatalf("VerifyIR: %v", err)
+			}
+			encBuf, err = EncodeIRFrame(encBuf[:0], &tc.prog)
+			if err != nil {
+				t.Fatalf("EncodeIRFrame: %v", err)
+			}
+			gotVP, err := DecodeIRFrameAllInto(encBuf, nodes[:], aggs[:])
+			if err != nil {
+				t.Fatalf("DecodeIRFrameAllInto: %v", err)
+			}
+			if !gotVP.Program.Equal(&tc.prog) {
+				t.Fatalf("Program.Equal mismatch:\n got: %+v\nwant: %+v", gotVP.Program, tc.prog)
+			}
+			if gotVP.FP != wantVP.FP ||
+				gotVP.UsedCol != wantVP.UsedCol ||
+				gotVP.CompressedColMask != wantVP.CompressedColMask ||
+				gotVP.CompressedColWidth != wantVP.CompressedColWidth ||
+				gotVP.UsesProbe != wantVP.UsesProbe ||
+				gotVP.UsesProbeVals != wantVP.UsesProbeVals {
+				t.Fatalf("metadata mismatch: got %+v want %+v", gotVP, wantVP)
+			}
+			if a := testing.AllocsPerRun(100, func() {
+				var e error
+				encBuf, e = EncodeIRFrame(encBuf[:0], &tc.prog)
+				if e != nil {
+					panic(e)
+				}
+			}); a != 0 {
+				t.Fatalf("EncodeIRFrame warm allocs: got %.2f, want 0", a)
+			}
+			if a := testing.AllocsPerRun(100, func() {
+				if _, e := DecodeIRFrameAllInto(encBuf, nodes[:], aggs[:]); e != nil {
+					panic(e)
+				}
+			}); a != 0 {
+				t.Fatalf("DecodeIRFrameAllInto warm allocs: got %.2f, want 0", a)
+			}
+		})
+	}
+
+	// Reject invalid widths and columns fail-closed (both EncodeIRFrame and crafted wire frames).
+	for _, op := range []Op{OpColRefBitPacked, OpColRefZigZagW, OpColRefFOR} {
+		for _, badW := range []uint64{0, 1, 3, 5, 6, 7, 12, 64} {
+			p := Program{
+				NumCols:    1,
+				Nodes:      []Node{{Op: op, Col: 0, Mask: badW, A: -1, B: -1, C: -1}},
+				FilterNode: -1,
+				ValueNode:  0,
+				GroupCol:   -1,
+				Sink:       SinkSumI64,
+			}
+			if _, err := EncodeIRFrame(encBuf[:0], &p); !errors.Is(err, ErrInvalidIR) {
+				t.Fatalf("EncodeIRFrame accepted invalid op=%v width=%d: err=%v", op, badW, err)
+			}
+			// Crafted wire frame with valid CRC32C must also be rejected.
+			body := []byte{byte(op)}
+			if badW != 0 {
+				body = append(body, irPresMask)
+				var tmp [binary.MaxVarintLen64]byte
+				body = append(body, tmp[:binary.PutUvarint(tmp[:], badW)]...)
+			} else {
+				body = append(body, 0)
+			}
+			frame := []byte{'E', 'J', 'I', '1', 1, 0, 1, byte(SinkSumI64), 1, 0xFF, 0, 0xFF, 0, 0, 0, 0}
+			frame = binary.LittleEndian.AppendUint32(frame, uint32(len(body)))
+			frame = append(frame, body...)
+			frame = append(frame, 0, 0, 0, 0)
+			if _, err := DecodeIRFrameAllInto(resignIRWire(frame), nodes[:], aggs[:]); !errors.Is(err, ErrInvalidIR) {
+				t.Fatalf("DecodeIRFrameAllInto accepted forged op=%v width=%d: err=%v", op, badW, err)
+			}
+		}
+		// Invalid column index (Col == NumCols).
+		badCol := Program{
+			NumCols:    1,
+			Nodes:      []Node{{Op: op, Col: 1, Mask: 8, A: -1, B: -1, C: -1}},
+			FilterNode: -1,
+			ValueNode:  0,
+			GroupCol:   -1,
+			Sink:       SinkSumI64,
+		}
+		if _, err := EncodeIRFrame(encBuf[:0], &badCol); !errors.Is(err, ErrInvalidIR) {
+			t.Fatalf("EncodeIRFrame accepted out-of-range col for op=%v: err=%v", op, err)
+		}
+		frame := []byte{
+			'E', 'J', 'I', '1', 1, 0, 1, byte(SinkSumI64), 1, 0xFF, 0, 0xFF,
+			0, 0, 0, 0, 4, 0, 0, 0,
+			byte(op), irPresCol | irPresMask, 1, 8,
+			0, 0, 0, 0,
+		}
+		if _, err := DecodeIRFrameAllInto(resignIRWire(frame), nodes[:], aggs[:]); !errors.Is(err, ErrInvalidIR) {
+			t.Fatalf("DecodeIRFrameAllInto accepted forged out-of-range col for op=%v: err=%v", op, err)
+		}
+	}
+
+	// Conflicting storage width on same column must be rejected.
+	conflictW := Program{
+		NumCols:    1,
+		Nodes:      []Node{ColRefBitPacked(0, 4), ColRefBitPacked(0, 8), Binary(OpAdd, 0, 1)},
+		FilterNode: -1,
+		ValueNode:  2,
+		GroupCol:   -1,
+		Sink:       SinkSumI64,
+	}
+	if _, err := EncodeIRFrame(encBuf[:0], &conflictW); !errors.Is(err, ErrInvalidIR) {
+		t.Fatalf("EncodeIRFrame accepted conflicting packed width: err=%v", err)
 	}
 }

@@ -30,6 +30,33 @@ func (o *optimizer) fold(n Node, ranges []ColRange) int32 {
 			}
 		}
 		return o.keep(n, TypeInt64, ns, iv, false)
+	case OpColRefBitPacked, OpColRefZigZagW, OpColRefFOR:
+		ns, iv := nsMaybe, compressedColRange(n)
+		if int(n.Col) < len(ranges) {
+			cr := ranges[n.Col]
+			if !cr.HasNulls {
+				ns = nsNever
+			}
+			if cr.Min <= cr.Max {
+				lo := max(iv.lo, cr.Min)
+				hi := min(iv.hi, cr.Max)
+				if lo <= hi {
+					iv = ivRange{lo: lo, hi: hi}
+					if iv.lo == iv.hi && ns == nsNever {
+						return o.emitConst(iv.lo)
+					}
+				}
+			}
+		}
+		return o.keep(n, TypeInt64, ns, iv, false)
+	case OpHashProbeExists:
+		// Read-only probe table is invariant for the entire call.
+		// Propagates NULL strictly from key (n.A); never constant-fold.
+		return o.keep(n, TypeBool, o.nState[n.A], ivRange{lo: 0, hi: 1}, false)
+	case OpHashProbeI64:
+		// Read-only probe table is invariant for the entire call.
+		// May return SQL NULL even when key (n.A) is non-NULL; never constant-fold.
+		return o.keep(n, TypeInt64, nsMaybe, fullRange(), false)
 	case OpF64ColRef:
 		ns, fr := nsMaybe, f64FullRange()
 		if int(n.Col) < len(ranges) {
@@ -74,6 +101,28 @@ func (o *optimizer) fold(n Node, ranges []ColRange) int32 {
 		return o.foldChoice(n)
 	default:
 		return -1
+	}
+}
+
+func compressedColRange(n Node) ivRange {
+	if !isValidPackedWidth(n.Mask) {
+		return fullRange()
+	}
+	w := uint(n.Mask)
+	switch n.Op {
+	case OpColRefBitPacked:
+		return ivRange{lo: 0, hi: int64((uint64(1) << w) - 1)}
+	case OpColRefZigZagW:
+		half := int64(1) << (w - 1)
+		return ivRange{lo: -half, hi: half - 1}
+	case OpColRefFOR:
+		maxU := (uint64(1) << w) - 1
+		if n.Imm <= math.MaxInt64-int64(maxU) {
+			return ivRange{lo: n.Imm, hi: n.Imm + int64(maxU)}
+		}
+		return fullRange()
+	default:
+		return fullRange()
 	}
 }
 

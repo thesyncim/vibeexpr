@@ -147,6 +147,22 @@ func (o *optimizer) foldPredicate(n Node) int32 {
 				afn = true
 			} else if rA.lo >= rB.hi && rA.hi <= rC.lo && ns == nsNever {
 				return o.emitBoolConst(1)
+			} else if rA.lo >= rB.hi && nsB == nsNever {
+				// Lower half is always true for non-NULL A; SQL 3VL matches A <= C.
+				if nsA == nsNever && nsC == nsNever {
+					ns = nsNever
+				} else {
+					ns = nsMaybe
+				}
+				n = Binary(OpLe, n.A, n.C)
+			} else if rA.hi <= rC.lo && nsC == nsNever {
+				// Upper half is always true for non-NULL A; SQL 3VL matches A >= B.
+				if nsA == nsNever && nsB == nsNever {
+					ns = nsNever
+				} else {
+					ns = nsMaybe
+				}
+				n = Binary(OpGe, n.A, n.B)
 			}
 		}
 
@@ -178,7 +194,7 @@ func (o *optimizer) foldPredicate(n Node) int32 {
 			return o.work[n.A].A
 		}
 		if inv, ok := invertCmpOp(o.work[n.A].Op); ok {
-			n = Binary(inv, o.work[n.A].A, o.work[n.A].B)
+			return o.foldCompare(Binary(inv, o.work[n.A].A, o.work[n.A].B))
 		}
 
 	case OpIsNull, OpIsNotNull:
@@ -440,6 +456,25 @@ func (o *optimizer) intersect(n Node, target int32, opA Op, kA int64, opB Op, kB
 	}
 	if lo > hi {
 		return o.contradiction(n, ns)
+	}
+	rT := o.ivs[target]
+	if lo > rT.hi || hi < rT.lo {
+		return o.contradiction(n, ns)
+	}
+	// If one bound is always satisfied on non-NULL values of target and its
+	// constant operand is non-NULL (guaranteed by matchCmpConst), keeping only
+	// the other half preserves exact SQL 3VL including NULL propagation.
+	if lo <= rT.lo {
+		if isHiA {
+			return n.A
+		}
+		return n.B
+	}
+	if hi >= rT.hi {
+		if isLoA {
+			return n.A
+		}
+		return n.B
 	}
 	cLo := o.emitConst(lo)
 	if lo == hi {
