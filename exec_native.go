@@ -280,7 +280,9 @@ func (s *codeCacheShard) removeInflightLocked(fp uint64, target *compileWait) {
 				return
 			}
 		}
-		return
+		if s.inflight == nil {
+			return
+		}
 	}
 	var prev *compileWait
 	for w := s.inflight[fp]; w != nil; prev, w = w, w.next {
