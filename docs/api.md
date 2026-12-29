@@ -80,3 +80,11 @@ Import path: `github.com/thesyncim/vibeexpr` (package name `exprjit`).
 - `VerifyAMD64Code`, `VerifyAMD64HashCode`, `VerifyAMD64PackedCode`
 - `EmitARM64Packed`, `EmitAMD64Packed`, `EligibleForARM64NEON`
 - `ComputeMagicDiv64`, `HashMix64`, `EncodePrefixBE`, `F64ToI64Trunc`
+
+## v0.3.0 Additions
+
+- **Runtime scalar parameters**: `OpParamI64` / `OpParamF64` (`ParamI64(slot)`, `ParamF64(slot)`), `EvalInput.ParamsI64` / `ParamsF64` (`MaxParams = 8`). Parameters are loaded once outside vector loops and never baked into `Program.Fingerprint()`.
+- **Fused multi-aggregate & hash min/max**: `SinkMultiAgg` (`Program.Aggs`, `MaxAggs = 8`, `AggCount`/`AggSumI64`/`AggMinI64`/`AggMaxI64`/`AggSumF64`/`AggMinF64`/`AggMaxF64`) with a 24-register ARM64 NEON fast path for integer DAGs; `SinkHashGroupMinMaxSumCount` with incremental `EvalResult.HashGroups` and optional `EvalInput.HashTouched` for O(groups) clearing.
+- **Adaptive NULL dispatch**: `EvalInput.ColNoNullMask` hint plus automatic per-morsel and 1,024-row sub-block NULL-bitmap reduction on Unix and Windows so clean spans execute NEON/AVX2 even when `ColNulls[c]` is allocated.
+- **O(1) bounds & diagnostics**: `(*VerifiedProgram).CheckBounds(in)`, single `VerifyIR` in `CompilePipeline`, `CompileInfo` / `Explain()` on `CompiledProgram` and `CompiledPipeline`.
+- **Concurrency & ergonomics**: 16-shard singleflight CLOCK `CodeCache`, `TieredExecutor`, zero-alloc stack `Builder`, and typed declarative `github.com/thesyncim/vibeexpr/dsl`.

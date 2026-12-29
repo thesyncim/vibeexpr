@@ -107,3 +107,10 @@ into verified RX pages while preserving ABI invariants (including saving
 6. **Memory Lifecycle Tracking (`memtrack.go`):** cache-line-padded atomic
    counters track live bytes, live allocations, peak bytes, total allocs/frees,
    and use-after-close attempts via `ExecMemoryStats()` with zero allocations.
+
+## v0.3.0 Architecture Updates
+
+- **ARM64 caller-saved vector pool**: Expanded from `V0..V7` to `V0..V7` and `V16..V31` (24 caller-saved registers). AAPCS64 callee-saved `V8..V15` remain strictly rejected by `VerifyARM64Code`.
+- **Append-only `batchArgs` ABI (656 bytes)**: Existing offsets `0..535` remain unchanged. Appended `Params` (`536`), `HashGroups` (`600`), `HashTouchedPtr` (`608`), `HashTouchedLen` (`616`), `HashTouchedCap` (`624`), `HashMinsPtr` (`632`), `HashMaxsPtr` (`640`), and `MultiAggOutPtr` (`648`), verified in `exec_unix.go` `init()`.
+- **Sharded singleflight CLOCK cache**: 16 open-addressed shards with `RLock` warm hits, per-fingerprint singleflight compilation, and approximate CLOCK eviction.
+- **EJI1 backward compatibility**: Header flag bit `0x01` indicates an appended `Program.Aggs` block; frames with `flags == 0` decode identically to `v0.1.0`/`v0.2.0`.

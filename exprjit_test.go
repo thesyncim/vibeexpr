@@ -740,8 +740,9 @@ func TestMagicDivExactness(t *testing.T) {
 }
 
 func TestARM64NEONParityAndNegativeSecurity(t *testing.T) {
-	// Negative security: any NEON write to V8..V31 or DUP reading SP must be rejected pre-mprotect.
-	for v := uint32(8); v < 32; v++ {
+	// Negative security: any NEON write to callee-saved V8..V15 or DUP reading SP must be rejected pre-mprotect.
+	// Caller-saved V0..V7 and V16..V31 are explicitly permitted (verified in TestARM64VerifyVRegAllowlist).
+	for v := uint32(8); v < 16; v++ {
 		badCases := []struct {
 			name string
 			word uint32
@@ -952,19 +953,21 @@ func BenchmarkExprJITNEONAndMagicDiv(b *testing.B) {
 					sum += v
 				}
 			}
-			_ = sum
+			benchSinkI64 = sum
 		}
 	})
 	b.Run("NEON_ScalarNoNullJIT", func(b *testing.B) {
 		for range b.N {
 			var r EvalResult
 			_ = cpScalar.Eval(&in, &r)
+			benchSinkI64 = r.Sum
 		}
 	})
 	b.Run("NEON_VerifiedJIT", func(b *testing.B) {
 		for range b.N {
 			var r EvalResult
 			_ = cpNeon.Eval(&in, &r)
+			benchSinkI64 = r.Sum
 		}
 	})
 
@@ -995,13 +998,14 @@ func BenchmarkExprJITNEONAndMagicDiv(b *testing.B) {
 			for r := range rows {
 				sum += c0[r] / 100
 			}
-			_ = sum
+			benchSinkI64 = sum
 		}
 	})
 	b.Run("DivConst100_MagicJIT", func(b *testing.B) {
 		for range b.N {
 			var r EvalResult
 			_ = cpDiv.Eval(&in, &r)
+			benchSinkI64 = r.Sum
 		}
 	})
 

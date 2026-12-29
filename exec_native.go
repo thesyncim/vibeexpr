@@ -468,11 +468,19 @@ func (vp *VerifiedProgram) emitAndVerifyHost() ([]byte, []byte, CompileInfo, err
 			info.PrimaryKernel = KernelARM64MultiAgg
 			info.CodeBytes = len(raw)
 			if len(noNullRaw) > 0 {
-				info.FastKernel = KernelARM64MultiAgg
 				info.HasFastKernel = true
 				info.NoNullCodeBytes = len(noNullRaw)
+				if vp.isNEONMultiAggEligible() {
+					info.FastKernel = KernelARM64NEON
+					info.VectorWidth = 2
+					info.Unroll = 1
+				} else {
+					info.FastKernel = KernelARM64MultiAgg
+					info.SIMDRejectReason = "multi-aggregate fusion uses scalar non-null loop (f64 or non-NEON op)"
+				}
+			} else {
+				info.SIMDRejectReason = "multi-aggregate fusion uses single-pass scalar loop"
 			}
-			info.SIMDRejectReason = "multi-aggregate fusion uses single-pass scalar loop"
 			return raw, noNullRaw, info, err
 		}
 		if vp.UsesF64 {

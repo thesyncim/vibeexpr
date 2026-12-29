@@ -3,7 +3,6 @@ package exprjit
 import (
 	"fmt"
 	"math"
-	"sync"
 	"testing"
 )
 
@@ -266,7 +265,7 @@ func BenchmarkMatrixParamCache(b *testing.B) {
 		b.ReportAllocs()
 		i := int64(0)
 		for b.Loop() {
-			in.ParamsI64[0] = (i & 63) * 10 - 320
+			in.ParamsI64[0] = (i&63)*10 - 320
 			i++
 			var res EvalResult
 			if err := cp.Eval(&in, &res); err != nil {
@@ -370,9 +369,7 @@ func BenchmarkMatrixCacheConcurrent(b *testing.B) {
 	}
 
 	b.ResetTimer()
-	var wg sync.WaitGroup
 	b.RunParallel(func(pb *testing.PB) {
-		_ = wg
 		idx := 0
 		for pb.Next() {
 			cp, err := cache.Compile(&progs[idx&15])

@@ -76,49 +76,44 @@ func main() {
 | AMD64 Backend | `amd64_*.go`, `flush_amd64.go`, `call_amd64*.s` | Scalar, no-null, AVX2, F64, hash-group, packed-column emitters & static verifier |
 | W^X Runtime | `exec_native.go`, `exec_unix.go`, `exec_windows.go`, `exec_fallback*.go`, `memtrack.go` | LRU `CodeCache`, strict W^X page lifecycle, atomic memory stats, pure-Go fallback |
 | Wire & Pipelines | `ir_wire.go`, `pipeline_compiler.go`, `pipeline_wire.go`, `packed.go`, `jsonb_tin_bridge.go` | CRC32C IR framing, fused pipelines, direct PGv3 DataRow emission, JSONB/BM25 builders |
+| Runtime & Ergonomics (`v0.3.0`) | `null_scan.go`, `explain.go`, `tiered.go`, `builder.go`, `arm64_multiagg.go`, `amd64_multiagg.go`, `dsl/` | Runtime `OpParamI64`/`OpParamF64`, adaptive per-sub-block NULL dispatch, 16-shard singleflight CLOCK `CodeCache`, `TieredExecutor`, `Explain()`, NEON `SinkMultiAgg`, `SinkHashGroupMinMaxSumCount` + `HashGroups`/`HashTouched`, 24-reg ARM64 NEON (`V0..V7,V16..V31`), NEON/AVX2 `MinMaxSumCount`/`FilterBitmask`/`FilterIndices`, stack `Builder`, typed `dsl` package |
 | SQL Scalar Packages (`v0.2.0`) | `sqldecimal/`, `sqltext/`, `sqldatetime/`, `sqlregex/`, `sqlarray/`, `sqlval/`, `sqljson/` | Pure, zero-`unsafe`, zero-alloc SQL decimal, text, datetime, Pike-VM regex, array, cast/3VL, and JSON scalar kernels |
 
 See [docs/](docs/README.md) for full details:
 - [docs/architecture.md](docs/architecture.md)
 - [docs/api.md](docs/api.md)
+- [docs/dsl.md](docs/dsl.md)
 - [docs/sql-scalar-packages.md](docs/sql-scalar-packages.md)
 - [docs/testing.md](docs/testing.md)
 
-## Benchmarks (Apple M4 Max, `darwin/arm64`, `GOMAXPROCS=2`)
+## Benchmarks (Apple M4 Max, `darwin/arm64`, `GOMAXPROCS=2`, `v0.3.0`)
 
 Measured with:
 ```sh
-GOMAXPROCS=2 go test -run=^$ -bench='Benchmark(ExprJIT65k|Float64AndSemijoin|PackedDirect1MRows|PrefixAndHashGroup1M|IRWireEncodeDecode|PipelineCompiledVsRowCell)' -benchmem -count=1 .
+GOMAXPROCS=2 go test -run='^$' -bench='Benchmark(Matrix|ExprJIT65k|DSLVsRawVsHandwritten)' -benchtime=250ms -benchmem -count=1 . ./dsl
 ```
 
-| Benchmark | Time | Throughput / Speedup | Alloc |
+| Benchmark | Time | Comparison / Notes | Alloc |
 | --- | ---: | ---: | ---: |
-| `ExprJIT65k/Compound_Interpreted` | `4,102,504 ns/op` | 1.0× | `0 B/op`, `0 allocs/op` |
-| `ExprJIT65k/Compound_HandCompiledGo` | `187,581 ns/op` | 21.9× | `0 B/op`, `0 allocs/op` |
-| `ExprJIT65k/Compound_VerifiedJIT` | **`127,135 ns/op`** | **32.3×** | **`0 B/op`, `0 allocs/op`** |
-| `ExprJIT65k/GroupSum_Interpreted` | `1,783,182 ns/op` | 1.0× | `0 B/op`, `0 allocs/op` |
-| `ExprJIT65k/GroupSum_VerifiedJIT` | **`96,768 ns/op`** | **18.4×** | **`0 B/op`, `0 allocs/op`** |
-| `ExprJIT65k/FilterIdx_Interpreted` | `2,907,492 ns/op` | 1.0× | `0 B/op`, `0 allocs/op` |
-| `ExprJIT65k/FilterIdx_VerifiedJIT` | **`60,726 ns/op`** | **47.9×** | **`0 B/op`, `0 allocs/op`** |
-| `ExprJIT65k/CompileAndVerify` | `85,956 ns/op` | — | `18,505 B/op`, `28 allocs/op` |
-| `Float64AndSemijoin/f64_interp` | `525,166 ns/op` | 1.0× | `0 B/op`, `0 allocs/op` |
-| `Float64AndSemijoin/f64_native_neon` | **`12,878 ns/op`** | **40.8×** | **`0 B/op`, `0 allocs/op`** |
-| `Float64AndSemijoin/semijoin_f64_native` | **`70,207 ns/op`** | **4.8×** vs `338,275 ns/op` | **`0 B/op`, `0 allocs/op`** |
-| `PackedDirect1MRows/u8_eq_count_native_neon` | **`35,585 ns/op`** | **28.10 Brows/s** | **`0 B/op`, `0 allocs/op`** |
-| `PackedDirect1MRows/u8_range_count_native_neon` | **`41,228 ns/op`** | **24.26 Brows/s** (64.1× vs fallback) | **`0 B/op`, `0 allocs/op`** |
-| `PackedDirect1MRows/u16_range_count_native_neon` | **`69,324 ns/op`** | **14.43 Brows/s** | **`0 B/op`, `0 allocs/op`** |
-| `PackedDirect1MRows/int64_range_count_native_neon` | **`301,508 ns/op`** | **3.32 Brows/s** | **`0 B/op`, `0 allocs/op`** |
-| `PrefixAndHashGroup1M/prefix_eq_native_1M` | **`168,436 ns/op`** | **6.23 Brows/s** (72.9× vs interp) | **`0 B/op`, `0 allocs/op`** |
-| `PrefixAndHashGroup1M/hashmix64_native_1M` | **`528,387 ns/op`** | **1.98 Brows/s** (14.6× vs interp) | **`0 B/op`, `0 allocs/op`** |
-| `PrefixAndHashGroup1M/hashgroup_100k_native_1M` | **`6,692,082 ns/op`** | **2.1×** vs Go map (`13.87 ms`) | **`0 B/op`, `0 allocs/op`** |
-| `IRWireEncodeDecode/Encode` | **`159.5 ns/op`** | **263.37 MB/s** | **`0 B/op`, `0 allocs/op`** |
-| `IRWireEncodeDecode/DecodeVerify` | **`226.2 ns/op`** | **185.70 MB/s** | **`0 B/op`, `0 allocs/op`** |
-| `PipelineCompiledVsRowCell/Count/Compiled` | **`406,723 ns/op`** | **15.1×** vs RowCell (`6.14 ms`) | **`0 B/op`, `0 allocs/op`** |
-| `PipelineCompiledVsRowCell/SumI64/Compiled` | **`408,395 ns/op`** | **16.2×** vs RowCell (`6.62 ms`) | **`0 B/op`, `0 allocs/op`** |
-| `PipelineCompiledVsRowCell/HashGroupSum/Compiled` | **`2,221,298 ns/op`** | **8.8×** vs RowCell (`19.60 ms`) | **`0 B/op`, `0 allocs/op`** |
-| `PipelineCompiledVsRowCell/TopKF64/Compiled` | **`1,856,979 ns/op`** | **3.0×** vs RowCell (`5.51 ms`, `1.43 MB`, `46 allocs`) | **`0 B/op`, `0 allocs/op`** |
-| `PipelineCompiledVsRowCell/DirectPGv3_Text/Compiled` | **`1,961,976 ns/op`** | **3.1×** vs RowCell (`6.12 ms`, `616 KB`, `76,877 allocs`) | **`0 B/op`, `0 allocs/op`** |
-| `PipelineCompiledVsRowCell/DirectPGv3_Binary/Compiled` | **`610,143 ns/op`** | **6.9×** vs RowCell (`4.20 ms`) | **`0 B/op`, `0 allocs/op`** |
+| `ExprJIT65k/Compound_Interpreted` | `3,913,365 ns/op` | 1.0× | `0 B/op`, `0 allocs/op` |
+| `ExprJIT65k/Compound_HandCompiledGo` | `88,512 ns/op` | 44.2× | `0 B/op`, `0 allocs/op` |
+| `ExprJIT65k/Compound_VerifiedJIT` | **`63,943 ns/op`** | **61.2×** vs interp, **1.38×** vs Go (was `127 µs`) | **`0 B/op`, `0 allocs/op`** |
+| `ExprJIT65k/GroupSum_VerifiedJIT` | **`50,843 ns/op`** | **20.6×** vs interp (was `96.8 µs`) | **`0 B/op`, `0 allocs/op`** |
+| `ExprJIT65k/FilterIdx_VerifiedJIT` | **`37,114 ns/op`** | **59.3×** vs interp, **2.0×** vs Go (was `60.7 µs`) | **`0 B/op`, `0 allocs/op`** |
+| `ExprJIT65k/CompileAndVerify` | **`56,504 ns/op`** | was `86.0 µs` | `21,228 B/op`, `42 allocs/op` |
+| `MatrixBatchSize/JIT/rows=256` | **`102.3 ns/op`** | **2.32×** vs Go (`237.2 ns`) | **`0 B/op`, `0 allocs/op`** |
+| `MatrixBatchSize/JIT/rows=1024` | **`223.3 ns/op`** | **5.11×** vs Go (`1,142 ns`) | **`0 B/op`, `0 allocs/op`** |
+| `MatrixBatchSize/JIT/rows=16384` | **`3,099 ns/op`** | **15.7×** vs Go (`48,768 ns`) | **`0 B/op`, `0 allocs/op`** |
+| `MatrixBatchSize/JIT/rows=1048576` | **`212,301 ns/op`** | **20.3×** vs Go (`4.31 ms`, 4.94 Brows/s) | **`0 B/op`, `0 allocs/op`** |
+| `MatrixNullDensity/0pct_allzero_bitmap` | **`12,153 ns/op`** | **32.4×** vs 50% nullable (`393 µs`) | **`0 B/op`, `0 allocs/op`** |
+| `MatrixNullDensity/0pct_hint_mask` | **`11,623 ns/op`** | skips bitmap scan via `ColNoNullMask` | **`0 B/op`, `0 allocs/op`** |
+| `MatrixNullDensity/0.1pct` | **`120,442 ns/op`** | 3.26× faster than full-morsel nullable | **`0 B/op`, `0 allocs/op`** |
+| `MatrixSelectivity/FilterIndices/0pct` | **`28,411 ns/op`** | 65,536 rows, 2.31 Brows/s | **`0 B/op`, `0 allocs/op`** |
+| `MatrixSelectivity/MinMaxSumCount/50pct` | **`64,307 ns/op`** | 65,536 rows, NEON 2-wide `CMGT+BSL` | **`0 B/op`, `0 allocs/op`** |
+| `MatrixParamCache/ParamCompileOnce_64Values` | **`3,872 ns/op`** | **1** cache entry across 64 rotating params | **`0 B/op`, `0 allocs/op`** |
+| `MatrixCacheConcurrent` | **`518.8 ns/op`** | 16-shard `RLock` warm hit | `128 B/op`, `1 allocs/op` |
+| `MatrixMultiAgg/JIT_MultiAgg` | **`60,227 ns/op`** | **2.67×** vs Go (`160,555 ns/op`), 24-reg NEON | **`0 B/op`, `0 allocs/op`** |
+| `DSLVsRawVsHandwritten/DSL_EvalInto` | **`19,583 ns/op`** | **16.5×** vs Go (`322.9 µs`), parity w/ raw (`20.5 µs`) | **`0 B/op`, `0 allocs/op`** |
 
 ## License
 

@@ -70,12 +70,19 @@ func TestAllBackendsCoverAllOpsAndSinks(t *testing.T) {
 			t.Fatalf("sink %s EvalInterpreted failed: %v", sm.Name, err)
 		}
 		switch {
-		case s == SinkHashGroupSum:
+		case s == SinkHashGroupSum || s == SinkHashGroupMinMaxSumCount:
 			if _, _, _, err := vp.EmitARM64Hash(); err != nil {
 				t.Fatalf("sink %s EmitARM64Hash failed: %v", sm.Name, err)
 			}
 			if _, err := vp.EmitAMD64Hash(); err != nil {
 				t.Fatalf("sink %s EmitAMD64Hash failed: %v", sm.Name, err)
+			}
+		case s == SinkMultiAgg:
+			if _, _, _, err := vp.EmitARM64MultiAgg(); err != nil {
+				t.Fatalf("sink %s EmitARM64MultiAgg failed: %v", sm.Name, err)
+			}
+			if _, err := vp.EmitAMD64MultiAgg(); err != nil {
+				t.Fatalf("sink %s EmitAMD64MultiAgg failed: %v", sm.Name, err)
 			}
 		case s == SinkTopKF64:
 			// SinkTopKF64 executes via verified inline-heap evalTopKF64Fast / EvalInterpreted
@@ -204,6 +211,18 @@ func buildCanonicalOpProgram(op Op) *Program {
 }
 
 func buildCanonicalSinkProgram(s SinkKind) *Program {
+	if s == SinkMultiAgg {
+		return &Program{
+			NumCols: 2, FilterNode: 2, ValueNode: -1, Sink: s,
+			Nodes: []Node{ColRef(0), ConstI64(0), Binary(OpGt, 0, 1), ColRef(1)},
+			Aggs: []AggSpec{
+				{Op: AggCount, ValueNode: -1},
+				{Op: AggSumI64, ValueNode: 3},
+				{Op: AggMinI64, ValueNode: 3},
+				{Op: AggMaxI64, ValueNode: 3},
+			},
+		}
+	}
 	sm := sinkMeta[s]
 	switch {
 	case !sm.NeedsValue:
@@ -269,6 +288,13 @@ func buildCanonicalInput(vp *VerifiedProgram, rows int) EvalInput {
 		in.HashKeys = make([]int64, 32)
 		in.HashSums = make([]int64, 32)
 		in.HashCounts = make([]uint64, 32)
+	case SinkHashGroupMinMaxSumCount:
+		in.HashKeys = make([]int64, 32)
+		in.HashSums = make([]int64, 32)
+		in.HashCounts = make([]uint64, 32)
+		in.HashMins = make([]int64, 32)
+		in.HashMaxs = make([]int64, 32)
+		in.HashTouched = make([]uint32, 32)
 	case SinkProjectI64:
 		in.OutI64 = make([]int64, rows)
 		in.OutNulls = make([]uint64, nw)
