@@ -88,7 +88,10 @@ func (c *CodeCache) Eval(p *Program, in *EvalInput, res *EvalResult) error {
 	if p.evalFallbackFastNoNull(in, res) {
 		return nil
 	}
-	return EvalInterpreted(p, in, res)
+	if in.RowCount == 0 {
+		return nil
+	}
+	return p.evalRows(in, res)
 }
 
 // EvalVerified executes vp using the fast pure-Go fallback path with 0 B/op warm.
@@ -106,7 +109,10 @@ func (c *CodeCache) EvalVerified(vp *VerifiedProgram, in *EvalInput, res *EvalRe
 	if p.evalFallbackFastNoNull(in, res) {
 		return nil
 	}
-	return EvalInterpreted(p, in, res)
+	if in.RowCount == 0 {
+		return nil
+	}
+	return p.evalRows(in, res)
 }
 
 // Info returns diagnostic metadata describing the selected fallback kernel.
@@ -142,7 +148,10 @@ func (cp *CompiledProgram) Eval(in *EvalInput, res *EvalResult) error {
 	if p.evalFallbackFastNoNull(in, res) {
 		return nil
 	}
-	return EvalInterpreted(p, in, res)
+	if in.RowCount == 0 {
+		return nil
+	}
+	return p.evalRows(in, res)
 }
 
 // IsNative reports whether cp executes verified native machine code.

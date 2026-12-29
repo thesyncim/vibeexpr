@@ -125,8 +125,10 @@ func (c *smtCtx) bvLShrUnmasked64(a, b string) string {
 }
 
 // toDefineFunScript rewrites fresh SSA pairs:
-//   (declare-const <sym> <sort>)
-//   (assert (= <sym> <expr>))
+//
+//	(declare-const <sym> <sort>)
+//	(assert (= <sym> <expr>))
+//
 // into (define-fun <sym> () <sort> <expr>).
 // Logically identical, and lets Z3's QF_BV preprocessor flatten associative
 // bvadd/bvand/ite trees in ~15ms instead of stalling in bit-blasted SAT.

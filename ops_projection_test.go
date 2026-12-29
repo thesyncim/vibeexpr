@@ -171,6 +171,19 @@ func buildCanonicalOpProgram(op Op) *Program {
 	case OpColRef:
 		nodes = append(nodes, ColRef(0))
 		opIdx = 0
+	case OpColRefBitPacked:
+		nodes = append(nodes, ColRefBitPacked(0, 8))
+		opIdx = 0
+	case OpColRefZigZagW:
+		nodes = append(nodes, ColRefZigZagW(0, 8))
+		opIdx = 0
+	case OpColRefFOR:
+		nodes = append(nodes, ColRefFOR(0, 8, 100))
+		opIdx = 0
+	case OpHashProbeExists, OpHashProbeI64:
+		a := getI64(0)
+		nodes = append(nodes, Node{Op: op, A: a, B: -1, C: -1})
+		opIdx = len(nodes) - 1
 	case OpConstI64:
 		nodes = append(nodes, ConstI64(7))
 		opIdx = 0
@@ -285,6 +298,17 @@ func buildCanonicalInput(vp *VerifiedProgram, rows int) EvalInput {
 				fb[r] = float64(r+c) * 1.25
 			}
 			in.F64Cols[c] = fb
+		} else if (vp.CompressedColMask & (uint32(1) << uint(c))) != 0 {
+			w := int(vp.CompressedColWidth[c])
+			nb := (rows*w + 7) >> 3
+			cb := make([]byte, nb)
+			for r := range rows {
+				switch w {
+				case 8:
+					cb[r] = byte((r + c) * 3)
+				}
+			}
+			in.CompressedCols[c] = cb
 		} else {
 			ib := make([]int64, rows)
 			for r := range rows {
@@ -292,6 +316,14 @@ func buildCanonicalInput(vp *VerifiedProgram, rows int) EvalInput {
 			}
 			in.Cols[c] = ib
 		}
+	}
+	if vp.UsesProbe {
+		srcK := []int64{0, 2, 4, 6}
+		var srcV []int64
+		if vp.UsesProbeVals {
+			srcV = []int64{100, 200, 300, 400}
+		}
+		in.ProbeKeys, in.ProbeVals, in.ProbeOccupied = BuildHashProbeTable(srcK, srcV)
 	}
 	if vp.UsesBitset {
 		in.Bitset = []uint64{0x55}

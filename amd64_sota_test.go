@@ -167,11 +167,11 @@ func TestAMD64SOTAVerifierNegative(t *testing.T) {
 	}
 	{
 		var a x64Asm
-		a.loadDisp32(x64R9, x64RDI, offHashKeysPtr)
+		a.movImm64(x64R9, 0x1000)
 		a.xorRR(x64R11, x64R11)
 		a.prefetcht0SIB(x64R9, x64R11)
 		a.emit(0xC3)
-		mustReject("prefetcht0_in_nonhash_verifier", VerifyAMD64Code, a.b)
+		mustReject("prefetcht0_untrusted_base_in_nonhash_verifier", VerifyAMD64Code, a.b)
 	}
 }
 

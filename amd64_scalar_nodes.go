@@ -497,10 +497,63 @@ func (a *x64Asm) emitIntScalarNode(i int, n Node) (bool, error) {
 			return false, err
 		}
 	case OpHashProbeExists, OpHashProbeI64:
-		// Linear hash-probe loops require a dedicated verifier-recognized backward
-		// branch (like VerifyAMD64HashCode). Return (false, nil) so EmitAMD64()
-		// cleanly returns ErrUnsupported until wired into the probe verifier path.
-		return false, nil
+		withPayload := n.Op == OpHashProbeI64
+		// Save scalar null words R10/R11 to reserved tail spill slots MaxOps-2/MaxOps-1
+		// because the bounded probe loop uses R10 as step counter and R11 as slot index.
+		a.loadDisp32(x64R9, x64RDI, offSpill)
+		a.storeDisp32(x64R9, x64R10, uint32((MaxOps-2)*8))
+		a.storeDisp32(x64R9, x64R11, uint32((MaxOps-1)*8))
+
+		// NULL input key propagates NULL immediately.
+		a.getNull(x64RAX, int(n.A))
+		a.testRR(x64RAX, x64RAX)
+		keyNullJmp := a.jccRel32(x64CondNE)
+
+		// Load non-NULL key into RCX and run pure-GPR bounded linear probe loop.
+		a.loadNode(x64RCX, int(n.A))
+		var dummyVP VerifiedProgram
+		emptyJmp, matchJmp, fullPos := dummyVP.emitAMD64HashProbeLoop(a, withPayload)
+
+		// Miss / table empty / full: restore R10/R11, store 0, set NULL iff OpHashProbeI64.
+		a.patchRel32(emptyJmp, fullPos)
+		a.loadDisp32(x64R9, x64RDI, offSpill)
+		a.loadDisp32(x64R10, x64R9, uint32((MaxOps-2)*8))
+		a.loadDisp32(x64R11, x64R9, uint32((MaxOps-1)*8))
+		a.xorRR(x64RAX, x64RAX)
+		a.storeNode(i, x64RAX)
+		if withPayload {
+			a.movImm64(x64RAX, 1)
+			a.setNullBit(i, x64RAX)
+		}
+		doneMiss := a.jmpRel32()
+
+		// NULL key path: restore R10/R11, store 0, set NULL bit.
+		a.patchRel32(keyNullJmp, len(a.b))
+		a.loadDisp32(x64R9, x64RDI, offSpill)
+		a.loadDisp32(x64R10, x64R9, uint32((MaxOps-2)*8))
+		a.loadDisp32(x64R11, x64R9, uint32((MaxOps-1)*8))
+		a.xorRR(x64RAX, x64RAX)
+		a.storeNode(i, x64RAX)
+		a.movImm64(x64RAX, 1)
+		a.setNullBit(i, x64RAX)
+		doneNull := a.jmpRel32()
+
+		// Hit path: load payload (or 1), restore R10/R11, store non-NULL result.
+		a.patchRel32(matchJmp, len(a.b))
+		if withPayload {
+			a.loadDisp32(x64R9, x64RDI, offProbeValsPtr)
+			a.loadIdx8(x64RAX, x64R9, x64R11)
+		} else {
+			a.movImm64(x64RAX, 1)
+		}
+		a.loadDisp32(x64R9, x64RDI, offSpill)
+		a.loadDisp32(x64R10, x64R9, uint32((MaxOps-2)*8))
+		a.loadDisp32(x64R11, x64R9, uint32((MaxOps-1)*8))
+		a.storeNode(i, x64RAX)
+
+		done := len(a.b)
+		a.patchRel32(doneMiss, done)
+		a.patchRel32(doneNull, done)
 	case OpConstI64:
 		a.movImm64(x64RAX, n.Imm)
 		a.storeNode(i, x64RAX)

@@ -930,11 +930,10 @@ func (vp *VerifiedProgram) emitAMD64HashProbeLoop(a *x64Asm, withPayload bool) (
 
 	probeHead := len(a.b)
 	// Test occupancy bit: (ProbeOccupied[slot>>6] >> (slot & 63)) & 1.
-	// Save ProbeCap-bearing RDX in XMM0? Wait: keep RDX intact for verifier!
-	// Use RAX/R9 only for occupancy test? Shift requires CL, so we stash key in
-	// XMM/spill or load mask into RAX using R10/R11... Wait: here we preserve
-	// RCX=key and RDX=ProbeCap by reloading key only on hit; shift count goes in RCX.
-	a.vmovqFromGPR(0, x64RCX) // stash key in XMM0 (caller emits VZEROUPPER before RET)
+	// Stash search key in reserved spill slot MaxOps-3 (baseline x86-64, no AVX/XMM needed)
+	// so RDX remains untouched holding ProbeCap across the probe loop.
+	a.loadDisp32(x64R9, x64RDI, offSpill)
+	a.storeDisp32(x64R9, x64RCX, uint32((MaxOps-3)*8))
 	a.loadDisp32(x64R9, x64RDI, offProbeOccupiedPtr)
 	a.movRR(x64RAX, x64R11)
 	a.shrImm(x64RAX, 6)
@@ -946,7 +945,8 @@ func (vp *VerifiedProgram) emitAMD64HashProbeLoop(a *x64Asm, withPayload bool) (
 	a.testRR(x64RAX, x64RAX)
 	emptyJmp = a.jccRel32(x64CondE)
 
-	a.vmovqToGPR(x64RCX, 0) // restore key
+	a.loadDisp32(x64R9, x64RDI, offSpill)
+	a.loadDisp32(x64RCX, x64R9, uint32((MaxOps-3)*8))
 	a.loadDisp32(x64R9, x64RDI, offProbeKeysPtr)
 	a.loadIdx8(x64RAX, x64R9, x64R11)
 	a.cmpRR(x64RAX, x64RCX)

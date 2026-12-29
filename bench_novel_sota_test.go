@@ -6,7 +6,7 @@ import (
 	"testing"
 )
 
-func packUintRows(vals []uint64, width uint) []byte {
+func benchPackUintRows(vals []uint64, width uint) []byte {
 	n := len(vals)
 	out := make([]byte, (n*int(width)+7)>>3)
 	for r, v := range vals {
@@ -32,7 +32,7 @@ func packUintRows(vals []uint64, width uint) []byte {
 	return out
 }
 
-func unpackUintRowsInto(dst []int64, data []byte, rows int, width uint) {
+func unbenchPackUintRowsInto(dst []int64, data []byte, rows int, width uint) {
 	for r := range rows {
 		dst[r] = int64(readPackedUint(data, r, width))
 	}
@@ -142,7 +142,7 @@ func TestOptNovelCompressedBounds(t *testing.T) {
 
 func TestOptNovelPredicate3VL(t *testing.T) {
 	// Include every representable value of 2-bit unsigned [0..3] plus a NULL row.
-	packed := packUintRows([]uint64{0, 1, 2, 3, 2, 0}, 2)
+	packed := benchPackUintRows([]uint64{0, 1, 2, 3, 2, 0}, 2)
 	nulls := []uint64{1 << 4} // row 4 is NULL
 	inNull := EvalInput{RowCount: 6}
 	inNull.CompressedCols[0] = packed
@@ -419,9 +419,9 @@ func BenchmarkNovelCompressedCols(b *testing.B) {
 			rawFOR[r] = u
 		}
 
-		packedBP := packUintRows(rawU, uint(w))
-		packedZZ := packUintRows(rawZZ, uint(w))
-		packedFOR := packUintRows(rawFOR, uint(w))
+		packedBP := benchPackUintRows(rawU, uint(w))
+		packedZZ := benchPackUintRows(rawZZ, uint(w))
+		packedFOR := benchPackUintRows(rawFOR, uint(w))
 		unpacked := make([]int64, rows)
 
 		// Threshold selects ~50% of rows for each encoding.
@@ -441,7 +441,7 @@ func BenchmarkNovelCompressedCols(b *testing.B) {
 				colOp:  ColRefBitPacked(0, w),
 				packed: packedBP,
 				thresh: bpThresh,
-				unpack: func(dst []int64, src []byte) { unpackUintRowsInto(dst, src, rows, uint(w)) },
+				unpack: func(dst []int64, src []byte) { unbenchPackUintRowsInto(dst, src, rows, uint(w)) },
 			},
 			{
 				name:   "ZigZagW",

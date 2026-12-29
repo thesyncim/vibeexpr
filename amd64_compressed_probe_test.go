@@ -541,7 +541,13 @@ func TestAMD64CompressedRandomizedFuzz(t *testing.T) {
 	}
 }
 
-func TestAMD64ProbeUnsupportedCleanly(t *testing.T) {
+func TestAMD64ProbeScalarParity(t *testing.T) {
+	dimKeys := []int64{-100, -1, 0, 1, 7, 42, 99999}
+	dimVals := []int64{10, 20, 30, 40, 50, 60, 70}
+	pk, pv, occ := BuildHashProbeTable(dimKeys, dimVals)
+	probeCol := []int64{-100, 2, -1, 0, 7, 8, 42, 99999, 1, -50, 0, 42}
+	nulls := []uint64{1<<2 | 1<<10}
+
 	for _, tc := range []struct {
 		name string
 		p    *Program
@@ -572,11 +578,39 @@ func TestAMD64ProbeUnsupportedCleanly(t *testing.T) {
 			if err != nil {
 				t.Fatalf("VerifyIR failed: %v", err)
 			}
-			if _, err := vp.EmitAMD64(); err != ErrUnsupported {
-				t.Fatalf("EmitAMD64 got err=%v, want ErrUnsupported", err)
+			code, err := vp.EmitAMD64()
+			if err != nil {
+				t.Fatalf("EmitAMD64 failed: %v", err)
 			}
 			if _, err := vp.EmitAMD64CompressedAVX2(); err != ErrUnsupported {
 				t.Fatalf("EmitAMD64CompressedAVX2 got err=%v, want ErrUnsupported", err)
+			}
+			for _, withNull := range []bool{false, true} {
+				for _, withEmpty := range []bool{false, true} {
+					inGot := EvalInput{RowCount: len(probeCol)}
+					inGot.Cols[0] = probeCol
+					if withNull {
+						inGot.ColNulls[0] = nulls
+					}
+					if !withEmpty {
+						inGot.ProbeKeys = pk
+						inGot.ProbeVals = pv
+						inGot.ProbeOccupied = occ
+					}
+					inWant := inGot
+					var got, want EvalResult
+					m := newEmuMem(tc.p, &inGot, &got)
+					if err := runAMD64Emu(code, m); err != nil {
+						t.Fatalf("null=%v empty=%v runAMD64Emu failed: %v", withNull, withEmpty, err)
+					}
+					m.syncResult(&got)
+					if err := EvalInterpreted(tc.p, &inWant, &want); err != nil {
+						t.Fatalf("EvalInterpreted failed: %v", err)
+					}
+					if got != want {
+						t.Fatalf("null=%v empty=%v mismatch got=%+v want=%+v", withNull, withEmpty, got, want)
+					}
+				}
 			}
 		})
 	}

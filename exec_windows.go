@@ -514,6 +514,102 @@ func init() {
 		unsafe.Sizeof(s16) != strView16ArgsSize {
 		panic("exprjit: strView16Args ABI offset mismatch")
 	}
+	var wa wireArgs
+	if unsafe.Offsetof(wa.RowCount) != offWireRowCount ||
+		unsafe.Offsetof(wa.OutPtr) != offWireOutPtr ||
+		unsafe.Offsetof(wa.OutCap) != offWireOutCap ||
+		unsafe.Offsetof(wa.OutPos) != offWireOutPos ||
+		unsafe.Offsetof(wa.ColCount) != offWireColCount ||
+		unsafe.Offsetof(wa.SelIndicesPtr) != offWireSelIndicesPtr ||
+		unsafe.Offsetof(wa.SelCount) != offWireSelCount ||
+		unsafe.Offsetof(wa.OOBFlag) != offWireOOBFlag ||
+		unsafe.Offsetof(wa.ColKinds) != offWireColKinds ||
+		unsafe.Offsetof(wa.ColPtrs) != offWireColPtrs ||
+		unsafe.Offsetof(wa.ColNullsPtrs) != offWireColNullsPtrs ||
+		unsafe.Sizeof(wa) != wireArgsSize {
+		panic("exprjit: wireArgs ABI offset mismatch")
+	}
+	compileWireBinaryHook = compileWireBinaryNative
+}
+
+func compileWireBinaryNative(specs []WireColSpec) (func(in *WireBinaryInput) (int, error), func() error, error) {
+	var code []byte
+	var err error
+	switch runtime.GOARCH {
+	case "arm64":
+		_, code, err = EmitARM64WireBinary(specs)
+	case "amd64":
+		code, err = EmitAMD64WireBinary(specs)
+	default:
+		return nil, nil, ErrUnsupported
+	}
+	if err != nil {
+		return nil, nil, err
+	}
+	base, allocLen, ptr, _, err := mapWXWindowsPair(code, nil, nativePageSize())
+	if err != nil {
+		return nil, nil, err
+	}
+	slab := &execSlab{base: base, allocLen: allocLen}
+	slab.refs.Store(1)
+	specCopy := append([]WireColSpec(nil), specs...)
+	emitFn := func(in *WireBinaryInput) (int, error) {
+		if in == nil || in.RowCount < 0 {
+			return 0, ErrBounds
+		}
+		if in.RowCount == 0 {
+			return 0, nil
+		}
+		needWords := (in.RowCount + 63) >> 6
+		var wa wireArgs
+		wa.RowCount = uint64(in.RowCount)
+		wa.ColCount = uint64(len(specCopy))
+		if len(in.Out) > 0 {
+			wa.OutPtr = uintptr(unsafe.Pointer(&in.Out[0]))
+			wa.OutCap = uint64(len(in.Out))
+		}
+		if len(in.SelIndices) > 0 {
+			wa.SelIndicesPtr = uintptr(unsafe.Pointer(&in.SelIndices[0]))
+			wa.SelCount = uint64(len(in.SelIndices))
+		}
+		for i, sp := range specCopy {
+			c := sp.ColIdx
+			wa.ColKinds[i] = uint64(sp.Kind)
+			switch sp.Kind {
+			case WireColInt64, WireColBool:
+				if len(in.Cols[c]) < in.RowCount {
+					return 0, ErrBounds
+				}
+				wa.ColPtrs[i] = uintptr(unsafe.Pointer(&in.Cols[c][0]))
+			case WireColFloat64:
+				if len(in.F64Cols[c]) < in.RowCount {
+					return 0, ErrBounds
+				}
+				wa.ColPtrs[i] = uintptr(unsafe.Pointer(&in.F64Cols[c][0]))
+			default:
+				return 0, ErrUnsupported
+			}
+			if len(in.ColNulls[c]) > 0 {
+				if len(in.ColNulls[c]) < needWords {
+					return 0, ErrBounds
+				}
+				wa.ColNullsPtrs[i] = uintptr(unsafe.Pointer(&in.ColNulls[c][0]))
+			}
+		}
+		callJITCode(ptr, unsafe.Pointer(&wa))
+		runtime.KeepAlive(slab)
+		runtime.KeepAlive(in)
+		runtime.KeepAlive(&wa)
+		if wa.OOBFlag != 0 {
+			return 0, ErrBounds
+		}
+		return int(wa.OutPos), nil
+	}
+	closeFn := func() error {
+		slab.dropRef()
+		return nil
+	}
+	return emitFn, closeFn, nil
 }
 
 // Eval executes cp in MorselRows chunks with 0 B/op and 0 allocs/op warm.

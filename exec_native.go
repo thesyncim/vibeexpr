@@ -683,6 +683,20 @@ func (vp *VerifiedProgram) emitAndVerifyHost() ([]byte, []byte, CompileInfo, err
 		}
 		var raw []byte
 		var err error
+		if vp.CompressedColMask != 0 && hostHasASIMD() {
+			if _, compRaw, cerr := vp.EmitARM64CompressedNEON(); cerr == nil {
+				raw = compRaw
+				info.Native = true
+				info.PrimaryKernel = KernelARM64NEONNullable
+				info.FastKernel = KernelARM64NEON
+				info.HasFastKernel = true
+				info.CodeBytes = len(compRaw)
+				info.NoNullCodeBytes = len(compRaw)
+				info.VectorWidth = 2
+				info.Unroll = 2
+				return raw, compRaw, info, nil
+			}
+		}
 		if hostHasASIMD() {
 			if _, nullNeonRaw, nerr := vp.EmitARM64NEONNullable(); nerr == nil {
 				raw = nullNeonRaw
@@ -826,6 +840,20 @@ func (vp *VerifiedProgram) emitAndVerifyHost() ([]byte, []byte, CompileInfo, err
 		}
 		var raw []byte
 		var err error
+		if vp.CompressedColMask != 0 && hostHasAVX2() {
+			if compRaw, cerr := vp.EmitAMD64CompressedAVX2(); cerr == nil {
+				raw = compRaw
+				info.Native = true
+				info.PrimaryKernel = KernelAMD64AVX2Nullable
+				info.FastKernel = KernelAMD64AVX2
+				info.HasFastKernel = true
+				info.CodeBytes = len(compRaw)
+				info.NoNullCodeBytes = len(compRaw)
+				info.VectorWidth = 4
+				info.Unroll = 1
+				return raw, compRaw, info, nil
+			}
+		}
 		if hostHasAVX2() {
 			if avxNullRaw, aerr := vp.EmitAMD64AVX2Nullable(); aerr == nil {
 				raw = avxNullRaw

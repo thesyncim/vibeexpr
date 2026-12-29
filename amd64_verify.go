@@ -52,6 +52,7 @@ type x64Inst struct {
 	src       uint8
 	isPtrLoad bool
 	isJL      bool
+	isJB      bool
 	isBack    bool
 	isAVX2    bool
 	clobMask  uint16
@@ -100,8 +101,12 @@ func VerifyAMD64Code(code []byte) error {
 	prevLoopInc4 := -1
 	prevLoopCopy := -1
 	prevLoopAdd3 := -1
+	prevIncR10 := -1
+	rdxIsCap := false
 	var loopCmpsInline [4]int
 	validLoopCmps := loopCmpsInline[:0]
+	var probeCmpsInline [4]int
+	validProbeCmps := probeCmpsInline[:0]
 
 	pos := 0
 	for pos < len(code)-1 {
@@ -155,12 +160,14 @@ func VerifyAMD64Code(code []byte) error {
 				return fmt.Errorf("%w: pc=%d out-of-bounds Jcc target %d", ErrVerifyRejected, start, t)
 			}
 			isJL := code[pos+1] == 0x80|x64CondL
+			isJB := code[pos+1] == 0x80|x64CondB
 			insts = append(insts, x64Inst{
 				pc:     start,
 				next:   pos + 6,
 				target: t,
 				kind:   x64KindJcc,
 				isJL:   isJL,
+				isJB:   isJB,
 				isBack: t <= start,
 			})
 			pos += 6
@@ -190,6 +197,9 @@ func VerifyAMD64Code(code []byte) error {
 			if pos+8 > len(code)-1 {
 				return fmt.Errorf("%w: pc=%d truncated mov imm64", ErrVerifyRejected, start)
 			}
+			if rd == x64RDX {
+				rdxIsCap = false
+			}
 			insts = append(insts, x64Inst{pc: start, next: pos + 8, kind: x64KindClobberReg, dst: rd, clobMask: 1 << rd})
 			pos += 8
 			continue
@@ -209,6 +219,9 @@ func VerifyAMD64Code(code []byte) error {
 				}
 				pos++
 				insts = append(insts, x64Inst{pc: start, next: pos, kind: x64KindClobberReg, dst: rd, clobMask: 1 << rd})
+				if rd == x64RDX {
+					rdxIsCap = false
+				}
 				continue
 			}
 			if pos+2 > len(code)-1 {
@@ -252,6 +265,9 @@ func VerifyAMD64Code(code []byte) error {
 					return fmt.Errorf("%w: pc=%d invalid MOVZX SIB reg=R%d base=R%d idx=R%d scale=%d", ErrVerifyRejected, start, reg, base, idx, scale)
 				}
 				insts = append(insts, x64Inst{pc: start, next: pos, kind: x64KindDerefSIB, src: base, dst: reg, clobMask: 1 << reg})
+				if reg == x64RDX {
+					rdxIsCap = false
+				}
 				continue
 			}
 			if mod != 3 || !x64AllowedReg(reg) || !x64AllowedReg(rm) {
@@ -271,6 +287,9 @@ func VerifyAMD64Code(code []byte) error {
 				clob = 1 << rm
 			default:
 				return fmt.Errorf("%w: pc=%d forbidden 0F opcode %#02x", ErrVerifyRejected, start, op2)
+			}
+			if (clob & (1 << x64RDX)) != 0 {
+				rdxIsCap = false
 			}
 			insts = append(insts, x64Inst{pc: start, next: pos, kind: x64KindClobberReg, clobMask: clob})
 			continue
@@ -308,7 +327,10 @@ func VerifyAMD64Code(code []byte) error {
 			if op == 0x39 && rm == x64R9 && reg == x64R8 && prevLoopAdd3 == start-4 && prevLoopCopy == start-7 && prevLoopInc4 == start-11 {
 				validLoopCmps = append(validLoopCmps, start)
 			}
-		case 0x83: // ADD rm, imm8 (1x or 4x loop step, or +3 bound check)
+			if op == 0x39 && rm == x64R10 && reg == x64RDX && prevIncR10 == start-4 && rdxIsCap {
+				validProbeCmps = append(validProbeCmps, start)
+			}
+		case 0x83: // ADD rm, imm8 (1x or 4x loop step, +3 bound check, or R10 probe step)
 			if mod != 3 || ((m>>3)&7) != 0 || !x64AllowedReg(rm) || rm == x64RDI || pos >= len(code)-1 {
 				return fmt.Errorf("%w: pc=%d invalid 0x83 op", ErrVerifyRejected, start)
 			}
@@ -320,6 +342,8 @@ func VerifyAMD64Code(code []byte) error {
 				prevLoopInc4 = start
 			} else if rm == x64R9 && imm == 3 {
 				prevLoopAdd3 = start
+			} else if rm == x64R10 && imm == 1 {
+				prevIncR10 = start
 			}
 			// Adding a small constant preserves pointer safety only if not forging a ptr.
 			// For scalar counters it is harmless; mark clobber for safety.
@@ -440,6 +464,12 @@ func VerifyAMD64Code(code []byte) error {
 		default:
 			return fmt.Errorf("%w: pc=%d forbidden AMD64 opcode %#02x", ErrVerifyRejected, start, op)
 		}
+		if (inst.clobMask&(1<<x64RDX)) != 0 || (inst.kind == x64KindMovRR && inst.dst == x64RDX) || (inst.kind == x64KindAddRR && inst.dst == x64RDX) {
+			rdxIsCap = false
+		} else if inst.kind == x64KindLoadArgs && inst.dst == x64RDX {
+			disp := binary.LittleEndian.Uint32(code[pos-4 : pos])
+			rdxIsCap = disp == offProbeCap
+		}
 		inst.next = pos
 		insts = append(insts, inst)
 	}
@@ -457,6 +487,7 @@ func VerifyAMD64Code(code []byte) error {
 	// Verify exact instruction-boundary CFG targets and bounded guarded loops.
 	retPC := len(code) - 1
 	backCount := 0
+	probeBackCount := 0
 	for _, ins := range insts {
 		if ins.kind != x64KindJMP && ins.kind != x64KindJcc {
 			continue
@@ -465,6 +496,20 @@ func VerifyAMD64Code(code []byte) error {
 			return fmt.Errorf("%w: pc=%d branch target %d not on instruction boundary", ErrVerifyRejected, ins.pc, ins.target)
 		}
 		if ins.isBack {
+			isProbeCmp := false
+			for _, pc := range validProbeCmps {
+				if pc == ins.pc-3 {
+					isProbeCmp = true
+					break
+				}
+			}
+			if isProbeCmp && ins.isJB {
+				probeBackCount++
+				if probeBackCount > 16 {
+					return fmt.Errorf("%w: pc=%d too many probe backward branches", ErrVerifyRejected, ins.pc)
+				}
+				continue
+			}
 			backCount++
 			isValidCmp := false
 			for _, pc := range validLoopCmps {
