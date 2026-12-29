@@ -225,6 +225,447 @@ func (vp *VerifiedProgram) EmitAMD64Hash() ([]byte, error) {
 	return a.finalize(VerifyAMD64HashCode, "amd64-hash")
 }
 
+func (a *x64Asm) emitApplyGroupedMultiAgg(p *Program) error {
+	// Preconditions:
+	//   RCX = destination slot (hash slot or dense group code)
+	//   R10 = null mask bits 0..63, R11 = null mask bits 64..127
+	// Clobbers: RAX, RDX, R9, XMM0, XMM1. Preserves: RCX, RSI, RDI, R8, R10, R11.
+	for ai, agg := range p.Aggs {
+		valsPtrOff := uint32(offHashAggValsPtr + ai*8)
+		cntsPtrOff := uint32(offHashAggCountsPtr + ai*8)
+		skipAgg := -1
+
+		switch agg.Op {
+		case AggCount:
+			if agg.ValueNode >= 0 {
+				a.getNull(x64RAX, int(agg.ValueNode))
+				a.testRR(x64RAX, x64RAX)
+				skipAgg = a.jccRel32(x64CondNE)
+			}
+			a.loadDisp32(x64R9, x64RDI, cntsPtrOff)
+			a.loadIdx8(x64RAX, x64R9, x64RCX)
+			a.addImm1(x64RAX)
+			a.storeIdx8(x64R9, x64RCX, x64RAX)
+
+		case AggSumI64:
+			a.getNull(x64RAX, int(agg.ValueNode))
+			a.testRR(x64RAX, x64RAX)
+			skipAgg = a.jccRel32(x64CondNE)
+			a.loadNode(x64RAX, int(agg.ValueNode))
+			a.loadDisp32(x64R9, x64RDI, valsPtrOff)
+			a.loadIdx8(x64RDX, x64R9, x64RCX)
+			a.addRR(x64RDX, x64RAX)
+			a.storeIdx8(x64R9, x64RCX, x64RDX)
+			a.loadDisp32(x64R9, x64RDI, cntsPtrOff)
+			a.loadIdx8(x64RDX, x64R9, x64RCX)
+			a.addImm1(x64RDX)
+			a.storeIdx8(x64R9, x64RCX, x64RDX)
+
+		case AggMinI64, AggMaxI64:
+			a.getNull(x64RAX, int(agg.ValueNode))
+			a.testRR(x64RAX, x64RAX)
+			skipAgg = a.jccRel32(x64CondNE)
+			a.loadNode(x64RAX, int(agg.ValueNode))
+			a.loadDisp32(x64R9, x64RDI, cntsPtrOff)
+			a.loadIdx8(x64RDX, x64R9, x64RCX)
+			a.testRR(x64RDX, x64RDX)
+			hasVal := a.jccRel32(x64CondNE)
+			a.loadDisp32(x64R9, x64RDI, valsPtrOff)
+			a.storeIdx8(x64R9, x64RCX, x64RAX)
+			a.loadDisp32(x64R9, x64RDI, cntsPtrOff)
+			a.movImm64(x64RDX, 1)
+			a.storeIdx8(x64R9, x64RCX, x64RDX)
+			doneFirst := a.jmpRel32()
+			a.patchRel32(hasVal, len(a.b))
+			a.loadDisp32(x64R9, x64RDI, valsPtrOff)
+			a.loadIdx8(x64RDX, x64R9, x64RCX)
+			a.cmpRR(x64RAX, x64RDX)
+			cond := x64CondL
+			if agg.Op == AggMaxI64 {
+				cond = x64CondG
+			}
+			a.cmovCC(cond, x64RDX, x64RAX)
+			a.storeIdx8(x64R9, x64RCX, x64RDX)
+			a.loadDisp32(x64R9, x64RDI, cntsPtrOff)
+			a.loadIdx8(x64RDX, x64R9, x64RCX)
+			a.addImm1(x64RDX)
+			a.storeIdx8(x64R9, x64RCX, x64RDX)
+			a.patchRel32(doneFirst, len(a.b))
+
+		case AggSumF64:
+			a.getNull(x64RAX, int(agg.ValueNode))
+			a.testRR(x64RAX, x64RAX)
+			skipAgg = a.jccRel32(x64CondNE)
+			a.loadNode(x64RAX, int(agg.ValueNode))
+			a.loadDisp32(x64R9, x64RDI, cntsPtrOff)
+			a.loadIdx8(x64RDX, x64R9, x64RCX)
+			a.testRR(x64RDX, x64RDX)
+			hasVal := a.jccRel32(x64CondNE)
+			// Match EvalInterpreted: cur = 0.0 when count == 0 (+0.0 + (-0.0) == +0.0).
+			a.vpxor(0, 0, 0)
+			a.vmovqFromGPR(1, x64RAX)
+			a.vaddsd(0, 0, 1)
+			a.vmovqToGPR(x64RAX, 0)
+			a.loadDisp32(x64R9, x64RDI, valsPtrOff)
+			a.storeIdx8(x64R9, x64RCX, x64RAX)
+			a.loadDisp32(x64R9, x64RDI, cntsPtrOff)
+			a.movImm64(x64RDX, 1)
+			a.storeIdx8(x64R9, x64RCX, x64RDX)
+			doneFirst := a.jmpRel32()
+			a.patchRel32(hasVal, len(a.b))
+			a.loadDisp32(x64R9, x64RDI, valsPtrOff)
+			a.loadIdx8(x64RDX, x64R9, x64RCX)
+			a.vmovqFromGPR(0, x64RDX)
+			a.vmovqFromGPR(1, x64RAX)
+			a.vaddsd(0, 0, 1)
+			a.vmovqToGPR(x64RDX, 0)
+			a.storeIdx8(x64R9, x64RCX, x64RDX)
+			a.loadDisp32(x64R9, x64RDI, cntsPtrOff)
+			a.loadIdx8(x64RDX, x64R9, x64RCX)
+			a.addImm1(x64RDX)
+			a.storeIdx8(x64R9, x64RCX, x64RDX)
+			a.patchRel32(doneFirst, len(a.b))
+
+		case AggMinF64, AggMaxF64:
+			a.getNull(x64RAX, int(agg.ValueNode))
+			a.testRR(x64RAX, x64RAX)
+			skipAgg = a.jccRel32(x64CondNE)
+			a.loadNode(x64RAX, int(agg.ValueNode))
+			a.loadDisp32(x64R9, x64RDI, cntsPtrOff)
+			a.loadIdx8(x64RDX, x64R9, x64RCX)
+			a.testRR(x64RDX, x64RDX)
+			hasVal := a.jccRel32(x64CondNE)
+			a.loadDisp32(x64R9, x64RDI, valsPtrOff)
+			a.storeIdx8(x64R9, x64RCX, x64RAX)
+			a.loadDisp32(x64R9, x64RDI, cntsPtrOff)
+			a.movImm64(x64RDX, 1)
+			a.storeIdx8(x64R9, x64RCX, x64RDX)
+			doneFirst := a.jmpRel32()
+			a.patchRel32(hasVal, len(a.b))
+			a.loadDisp32(x64R9, x64RDI, valsPtrOff)
+			a.loadIdx8(x64RDX, x64R9, x64RCX)
+			a.vmovqFromGPR(0, x64RDX)
+			a.vmovqFromGPR(1, x64RAX)
+			pred := uint8(1) // new < cur
+			if agg.Op == AggMaxF64 {
+				pred = 14 // new > cur
+			}
+			a.vcmpsd(1, 1, 0, pred)
+			a.vmovqToGPR(x64RDX, 1)
+			a.testRR(x64RDX, x64RDX)
+			a.vmovqToGPR(x64RDX, 0) // VMOVQ preserves RFLAGS
+			a.cmovCC(x64CondNE, x64RDX, x64RAX)
+			a.storeIdx8(x64R9, x64RCX, x64RDX)
+			a.loadDisp32(x64R9, x64RDI, cntsPtrOff)
+			a.loadIdx8(x64RDX, x64R9, x64RCX)
+			a.addImm1(x64RDX)
+			a.storeIdx8(x64R9, x64RCX, x64RDX)
+			a.patchRel32(doneFirst, len(a.b))
+
+		default:
+			return ErrInvalidIR
+		}
+
+		if skipAgg >= 0 {
+			a.patchRel32(skipAgg, len(a.b))
+		}
+	}
+	return nil
+}
+
+// EmitAMD64HashMultiAgg compiles a verified SinkHashGroupMultiAgg program
+// (1-col or 2-col composite GROUP BY, 1..MaxAggs mixed I64/F64 aggs, optional
+// FilterNode, PREFETCHT0, HashTouched/HashGroups/HashOverflow) into AMD64
+// machine code verified by VerifyAMD64HashCode.
+func (vp *VerifiedProgram) EmitAMD64HashMultiAgg() ([]byte, error) {
+	if vp == nil || vp.Program.Sink != SinkHashGroupMultiAgg {
+		return nil, ErrInvalidIR
+	}
+	p := &vp.Program
+	if len(p.Aggs) == 0 || len(p.Aggs) > MaxAggs {
+		return nil, ErrInvalidIR
+	}
+	var a x64Asm
+
+	a.loadDisp32(x64R8, x64RDI, offRowCount)
+	a.testRR(x64R8, x64R8)
+	earlyRet := a.jccRel32(x64CondE)
+	a.xorRR(x64RSI, x64RSI)
+
+	loopHead := len(a.b)
+	a.xorRR(x64R10, x64R10)
+	a.xorRR(x64R11, x64R11)
+
+	for i, n := range p.Nodes {
+		if vp.UsesF64 {
+			if err := a.emitF64Node(i, n); err != nil {
+				return nil, err
+			}
+		} else {
+			ok, err := a.emitIntScalarNode(i, n)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				return nil, ErrUnsupported
+			}
+		}
+	}
+
+	skipFiltN, skipFiltF, skipGrpN, skipGrp2N := -1, -1, -1, -1
+	if p.FilterNode >= 0 {
+		a.getNull(x64RAX, p.FilterNode)
+		a.testRR(x64RAX, x64RAX)
+		skipFiltN = a.jccRel32(x64CondNE)
+		a.loadNode(x64RAX, p.FilterNode)
+		a.testRR(x64RAX, x64RAX)
+		skipFiltF = a.jccRel32(x64CondE)
+	}
+
+	gc := uint32(p.GroupCol)
+	skipGrpN = a.emitGroupNullCheck(gc)
+	if p.HasGroupCol2 {
+		skipGrp2N = a.emitGroupNullCheck(uint32(p.GroupCol2))
+	}
+
+	// Preserve node null masks across linear probing (offOutSum/offOutMin are unused by SinkHashGroupMultiAgg).
+	a.storeDisp32(x64RDI, x64R10, offOutSum)
+	if len(p.Nodes) > 64 {
+		a.storeDisp32(x64RDI, x64R11, offOutMin)
+	}
+
+	// Load key into RCX, compute SplitMix64(key) [or SplitMix64(key ^ SplitMix64(key2))] & (hashCap-1) into R11.
+	a.loadDisp32(x64R9, x64RDI, offCols+gc*8)
+	a.loadIdx8(x64RCX, x64R9, x64RSI)
+	if p.HasGroupCol2 {
+		a.loadDisp32(x64R9, x64RDI, offCols+uint32(p.GroupCol2)*8)
+		a.loadIdx8(x64RAX, x64R9, x64RSI)
+		a.emitSplitMix64(x64RAX, x64RDX)
+		a.xorRR(x64RAX, x64RCX)
+		a.emitSplitMix64(x64RAX, x64RDX)
+	} else {
+		a.movRR(x64RAX, x64RCX)
+		a.emitSplitMix64(x64RAX, x64RDX)
+	}
+	a.loadDisp32(x64RDX, x64RDI, offHashCap)
+	a.movImm64(x64R10, -1)
+	a.addRR(x64RDX, x64R10)
+	a.andRR(x64RAX, x64RDX)
+	a.movRR(x64R11, x64RAX) // slot
+	a.xorRR(x64R10, x64R10) // step = 0
+
+	// Prefetch initial HashKeys[slot] line while probing HashCounts[slot].
+	a.loadDisp32(x64R9, x64RDI, offHashKeysPtr)
+	a.prefetcht0SIB(x64R9, x64R11)
+
+	probeHead := len(a.b)
+	a.loadDisp32(x64R9, x64RDI, offHashCountsPtr)
+	a.loadIdx8(x64RAX, x64R9, x64R11)
+	a.testRR(x64RAX, x64RAX)
+	emptyJmp := a.jccRel32(x64CondE)
+
+	a.loadDisp32(x64R9, x64RDI, offHashKeysPtr)
+	a.loadIdx8(x64RAX, x64R9, x64R11)
+	a.cmpRR(x64RAX, x64RCX)
+	matchJmp, missK1, missK2 := -1, -1, -1
+	if p.HasGroupCol2 {
+		missK1 = a.jccRel32(x64CondNE)
+		a.loadDisp32(x64R9, x64RDI, offCols+uint32(p.GroupCol2)*8)
+		a.loadIdx8(x64RDX, x64R9, x64RSI)
+		a.loadDisp32(x64R9, x64RDI, offHashKeys2Ptr)
+		a.loadIdx8(x64RAX, x64R9, x64R11)
+		a.cmpRR(x64RAX, x64RDX)
+		matchJmp = a.jccRel32(x64CondE)
+		missK2 = a.jmpRel32()
+	} else {
+		matchJmp = a.jccRel32(x64CondE)
+	}
+
+	nextProbe := len(a.b)
+	if missK1 >= 0 {
+		a.patchRel32(missK1, nextProbe)
+		a.patchRel32(missK2, nextProbe)
+	}
+	a.addImm1(x64R11)
+	a.loadDisp32(x64RDX, x64RDI, offHashCap)
+	a.movImm64(x64RAX, -1)
+	a.addRR(x64RAX, x64RDX)
+	a.andRR(x64R11, x64RAX)
+	a.addImm1(x64R10)
+	a.cmpRR(x64R10, x64RDX)
+	probeBack := a.jccRel32(x64CondB)
+	a.patchRel32(probeBack, probeHead)
+
+	// Table full -> fail-closed HashOverflow = 1.
+	a.movImm64(x64RAX, 1)
+	a.storeDisp32(x64RDI, x64RAX, offHashOverflow)
+	jmpOverflow := a.jmpRel32()
+
+	// Empty slot: insert key(s), HashCounts[slot]=1, HashGroups++, HashTouched.
+	a.patchRel32(emptyJmp, len(a.b))
+	a.loadDisp32(x64R9, x64RDI, offHashKeysPtr)
+	a.storeIdx8(x64R9, x64R11, x64RCX)
+	if p.HasGroupCol2 {
+		a.loadDisp32(x64R9, x64RDI, offCols+uint32(p.GroupCol2)*8)
+		a.loadIdx8(x64RAX, x64R9, x64RSI)
+		a.loadDisp32(x64R9, x64RDI, offHashKeys2Ptr)
+		a.storeIdx8(x64R9, x64R11, x64RAX)
+	}
+	a.movImm64(x64RAX, 1)
+	a.loadDisp32(x64R9, x64RDI, offHashCountsPtr)
+	a.storeIdx8(x64R9, x64R11, x64RAX)
+	a.loadDisp32(x64RAX, x64RDI, offHashGroups)
+	a.addImm1(x64RAX)
+	a.storeDisp32(x64RDI, x64RAX, offHashGroups)
+	a.loadDisp32(x64RDX, x64RDI, offHashTouchedLen)
+	a.loadDisp32(x64R9, x64RDI, offHashTouchedPtr)
+	a.testRR(x64R9, x64R9)
+	skipHT1 := a.jccRel32(x64CondE)
+	a.loadDisp32(x64RAX, x64RDI, offHashTouchedCap)
+	a.cmpRR(x64RDX, x64RAX)
+	skipHT2 := a.jccRel32(x64CondAE)
+	a.storeWIdx4(x64R9, x64RDX, x64R11)
+	a.patchRel32(skipHT1, len(a.b))
+	a.patchRel32(skipHT2, len(a.b))
+	a.addImm1(x64RDX)
+	a.storeDisp32(x64RDI, x64RDX, offHashTouchedLen)
+	jmpEmptyApply := a.jmpRel32()
+
+	// Match slot: HashCounts[slot]++.
+	a.patchRel32(matchJmp, len(a.b))
+	a.loadDisp32(x64R9, x64RDI, offHashCountsPtr)
+	a.loadIdx8(x64RAX, x64R9, x64R11)
+	a.addImm1(x64RAX)
+	a.storeIdx8(x64R9, x64R11, x64RAX)
+
+	// Shared multi-agg update: move slot to RCX and restore node null masks.
+	a.patchRel32(jmpEmptyApply, len(a.b))
+	a.movRR(x64RCX, x64R11)
+	a.loadDisp32(x64R10, x64RDI, offOutSum)
+	if len(p.Nodes) > 64 {
+		a.loadDisp32(x64R11, x64RDI, offOutMin)
+	} else {
+		a.xorRR(x64R11, x64R11)
+	}
+	if err := a.emitApplyGroupedMultiAgg(p); err != nil {
+		return nil, err
+	}
+	a.emitIncOutCount()
+
+	nextRow := len(a.b)
+	for _, j := range []int{skipFiltN, skipFiltF, skipGrpN, skipGrp2N, jmpOverflow} {
+		if j >= 0 {
+			a.patchRel32(j, nextRow)
+		}
+	}
+
+	a.addImm1(x64RSI)
+	a.cmpRR(x64RSI, x64R8)
+	back := a.jccRel32(x64CondL)
+	a.patchRel32(back, loopHead)
+
+	// Clear scratch slots so res.Sum/res.Min remain 0.
+	a.xorRR(x64RAX, x64RAX)
+	a.storeDisp32(x64RDI, x64RAX, offOutSum)
+	if len(p.Nodes) > 64 {
+		a.storeDisp32(x64RDI, x64RAX, offOutMin)
+	}
+
+	a.patchRel32(earlyRet, len(a.b))
+	if vp.UsesF64 {
+		a.vzeroupper()
+	}
+	a.emit(0xC3)
+
+	return a.finalize(VerifyAMD64HashCode, "amd64-hash-multiagg")
+}
+
+// EmitAMD64GroupMultiAgg compiles a verified direct-indexed dense
+// SinkGroupMultiAgg program (0..MaxGroups-1, zero hashing, single unsigned
+// bounds check, optional FilterNode, 1..MaxAggs mixed I64/F64 aggs) into
+// AMD64 machine code verified by VerifyAMD64Code (and also accepted by
+// VerifyAMD64HashCode).
+func (vp *VerifiedProgram) EmitAMD64GroupMultiAgg() ([]byte, error) {
+	if vp == nil || vp.Program.Sink != SinkGroupMultiAgg {
+		return nil, ErrInvalidIR
+	}
+	p := &vp.Program
+	if len(p.Aggs) == 0 || len(p.Aggs) > MaxAggs || p.MaxGroups <= 0 || p.MaxGroups > MaxGroups {
+		return nil, ErrInvalidIR
+	}
+	var a x64Asm
+
+	a.loadDisp32(x64R8, x64RDI, offRowCount)
+	a.testRR(x64R8, x64R8)
+	earlyRet := a.jccRel32(x64CondE)
+	a.xorRR(x64RSI, x64RSI)
+
+	loopHead := len(a.b)
+	a.xorRR(x64R10, x64R10)
+	a.xorRR(x64R11, x64R11)
+
+	for i, n := range p.Nodes {
+		if vp.UsesF64 {
+			if err := a.emitF64Node(i, n); err != nil {
+				return nil, err
+			}
+		} else {
+			ok, err := a.emitIntScalarNode(i, n)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				return nil, ErrUnsupported
+			}
+		}
+	}
+
+	skipFiltN, skipFiltF := -1, -1
+	if p.FilterNode >= 0 {
+		a.getNull(x64RAX, p.FilterNode)
+		a.testRR(x64RAX, x64RAX)
+		skipFiltN = a.jccRel32(x64CondNE)
+		a.loadNode(x64RAX, p.FilterNode)
+		a.testRR(x64RAX, x64RAX)
+		skipFiltF = a.jccRel32(x64CondE)
+	}
+
+	gc := uint32(p.GroupCol)
+	skipGrpN := a.emitGroupNullCheck(gc)
+
+	a.loadDisp32(x64R9, x64RDI, offCols+gc*8)
+	a.loadIdx8(x64RCX, x64R9, x64RSI)
+	// Single unsigned bounds check rejects both g < 0 and g >= MaxGroups.
+	a.movImm64(x64RDX, int64(p.MaxGroups))
+	a.cmpRR(x64RCX, x64RDX)
+	skipGrpR := a.jccRel32(x64CondAE)
+
+	if err := a.emitApplyGroupedMultiAgg(p); err != nil {
+		return nil, err
+	}
+	a.emitIncOutCount()
+
+	nextRow := len(a.b)
+	for _, j := range []int{skipFiltN, skipFiltF, skipGrpN, skipGrpR} {
+		if j >= 0 {
+			a.patchRel32(j, nextRow)
+		}
+	}
+
+	a.addImm1(x64RSI)
+	a.cmpRR(x64RSI, x64R8)
+	back := a.jccRel32(x64CondL)
+	a.patchRel32(back, loopHead)
+
+	a.patchRel32(earlyRet, len(a.b))
+	if vp.UsesF64 {
+		a.vzeroupper()
+	}
+	a.emit(0xC3)
+
+	return a.finalize(VerifyAMD64Code, "amd64-group-multiagg")
+}
+
 // VerifyAMD64HashCode statically validates an AMD64 SinkHashGroupSum stream.
 // Enforces caller-saved GPR allowlist, immutable RDI (argsPtr), instruction-
 // boundary targets, sound pointer-provenance taint proof, and strictly two

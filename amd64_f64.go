@@ -77,6 +77,10 @@ func (a *x64Asm) vextractf128(xd, ys, imm uint8) {
 	a.vex3(vexMap0F3A, 0, 0, 1, vexPP66, ys, 0, xd)
 	a.emit(0x19, modrm(3, ys, xd), imm&1)
 }
+func (a *x64Asm) vblendvpd(yd, yn, ym, mask uint8) {
+	a.vex3(vexMap0F3A, 0, yn, 1, vexPP66, yd, 0, ym)
+	a.emit(0x4B, modrm(3, yd, ym), (mask&0xF)<<4)
+}
 
 func x64F64CmpPred(op Op) uint8 {
 	switch op {
@@ -253,31 +257,294 @@ func (a *x64Asm) emitF64Group(p *Program) (skipVal, skipGrpN, skipGrpR int) {
 	return skipVal, skipGrpN, skipGrpR
 }
 
-func (vp *VerifiedProgram) amd64F64AVX2RejectReason() string {
-	if vp == nil {
-		return "AMD64 F64 AVX2: nil program"
+func avx2F64OpRejectReason(n Node) string {
+	switch n.Op {
+	case OpF64ColRef, OpF64Const, OpF64Add, OpF64Sub, OpF64Mul, OpF64Div,
+		OpF64Neg, OpF64Abs, OpF64Min2, OpF64Max2, OpF64Between, OpF64Select, OpF64Coalesce,
+		OpF64Eq, OpF64Ne, OpF64Lt, OpF64Le, OpF64Gt, OpF64Ge, OpAnd, OpOr, OpNot:
+		return ""
+	case OpParamF64:
+		if n.Imm < 0 || n.Imm >= MaxParams {
+			return fmt.Sprintf("param slot %d out of range", n.Imm)
+		}
+		return ""
+	default:
+		m, _ := LookupOpMeta(n.Op)
+		return fmt.Sprintf("unsupported op %s", m.Name)
 	}
-	p := &vp.Program
-	if p.Sink != SinkSumF64 && p.Sink != SinkCount {
-		sm, _ := LookupSinkMeta(p.Sink)
-		return fmt.Sprintf("AMD64 F64 AVX2: unsupported sink %s", sm.Name)
+}
+
+// allocAVX2F64Regs allocates YMM registers from [0..poolSize-1] for NOT-NULL
+// 4-wide float64 AVX2 evaluation using exact backward liveness.
+// For OpF64Between, n.B may be freed before allocating dst, while n.A and n.C
+// remain protected until dst is chosen so the two comparisons never clobber them.
+func allocAVX2F64Regs(p *Program, poolSize int, sinkRefs []int, pinConsts bool) (nodeReg []int, pinned []bool, lastUse []int, ok bool) {
+	nodes := p.Nodes
+	n := len(nodes)
+	nodeReg = make([]int, n)
+	pinned = make([]bool, n)
+	lastUse = make([]int, n)
+	for i := range n {
+		nodeReg[i] = -1
+		lastUse[i] = -1
 	}
-	if len(p.Nodes) > 5 {
-		return fmt.Sprintf("AMD64 F64 AVX2: %d nodes exceed 5-YMM register budget", len(p.Nodes))
-	}
-	for _, n := range p.Nodes {
-		switch n.Op {
-		case OpF64ColRef, OpF64Const, OpParamF64, OpF64Add, OpF64Sub, OpF64Mul, OpF64Div,
-			OpF64Eq, OpF64Ne, OpF64Lt, OpF64Le, OpF64Gt, OpF64Ge, OpAnd, OpOr:
-			if n.Op == OpParamF64 && (n.Imm < 0 || n.Imm >= MaxParams) {
-				return fmt.Sprintf("AMD64 F64 AVX2: param slot %d out of range", n.Imm)
-			}
-		default:
-			m, _ := LookupOpMeta(n.Op)
-			return fmt.Sprintf("AMD64 F64 AVX2: unsupported op %s", m.Name)
+	sinkUse := n
+	for _, r := range sinkRefs {
+		if r >= 0 && r < n {
+			lastUse[r] = sinkUse
 		}
 	}
-	return ""
+	for i := n - 1; i >= 0; i-- {
+		if lastUse[i] < 0 {
+			continue
+		}
+		nd := nodes[i]
+		mark := func(u int32) {
+			if u >= 0 && int(u) < i && lastUse[u] < i {
+				lastUse[u] = i
+			}
+		}
+		switch nd.Op {
+		case OpF64ColRef, OpF64Const, OpParamF64:
+		case OpF64Neg, OpF64Abs, OpNot, OpF64Coalesce:
+			mark(nd.A)
+		case OpF64Between, OpF64Select:
+			mark(nd.A)
+			mark(nd.B)
+			mark(nd.C)
+		default:
+			mark(nd.A)
+			mark(nd.B)
+		}
+	}
+	freeMask := uint8((1 << uint(poolSize)) - 1)
+	allocReg := func() int {
+		for r := range poolSize {
+			if (freeMask & (1 << uint(r))) != 0 {
+				freeMask &^= 1 << uint(r)
+				return r
+			}
+		}
+		return -1
+	}
+	if pinConsts {
+		for i, nd := range nodes {
+			if lastUse[i] >= 0 && (nd.Op == OpF64Const || nd.Op == OpParamF64) {
+				r := allocReg()
+				if r < 0 {
+					return nil, nil, nil, false
+				}
+				nodeReg[i] = r
+				pinned[i] = true
+				lastUse[i] = sinkUse + 1
+			}
+		}
+	}
+	tryFree := func(i int, u int32) {
+		if u >= 0 && int(u) < i && !pinned[u] && lastUse[u] == i && nodeReg[u] >= 0 {
+			freeMask |= 1 << uint(nodeReg[u])
+		}
+	}
+	for i := range n {
+		if lastUse[i] < 0 || pinned[i] {
+			continue
+		}
+		nd := nodes[i]
+		switch nd.Op {
+		case OpF64ColRef, OpF64Const, OpParamF64:
+		case OpF64Neg, OpF64Abs, OpNot, OpF64Coalesce:
+			tryFree(i, nd.A)
+		case OpF64Between:
+			// n.B is consumed by the first VCMPPD; keep n.A and n.C live until dst is chosen.
+			tryFree(i, nd.B)
+		case OpF64Select:
+			tryFree(i, nd.A)
+			tryFree(i, nd.B)
+			tryFree(i, nd.C)
+		default:
+			tryFree(i, nd.A)
+			tryFree(i, nd.B)
+		}
+		r := allocReg()
+		if r < 0 {
+			return nil, nil, nil, false
+		}
+		nodeReg[i] = r
+		if nd.Op == OpF64Between {
+			tryFree(i, nd.A)
+			tryFree(i, nd.C)
+		}
+	}
+	return nodeReg, pinned, lastUse, true
+}
+
+func (a *x64Asm) emitAVX2F64HoistConsts(nodes []Node, nodeReg []int, pinned []bool) {
+	for i, n := range nodes {
+		if !pinned[i] {
+			continue
+		}
+		yd := uint8(nodeReg[i])
+		if n.Op == OpF64Const {
+			a.movImm64(x64RCX, n.Imm)
+			a.vmovqFromGPR(yd, x64RCX)
+			a.vbroadcastsd(yd, yd)
+		} else if n.Op == OpParamF64 {
+			a.loadDisp32(x64RCX, x64RDI, uint32(offParams+int(n.Imm)*8))
+			a.vmovqFromGPR(yd, x64RCX)
+			a.vbroadcastsd(yd, yd)
+		}
+	}
+}
+
+func (a *x64Asm) emitAVX2F64LoopBody(nodes []Node, nodeReg []int, pinned []bool, lastUse []int, yScr uint8) {
+	for i, n := range nodes {
+		if lastUse[i] < 0 {
+			continue
+		}
+		yd := uint8(nodeReg[i])
+		switch n.Op {
+		case OpF64ColRef:
+			a.loadDisp32(x64R9, x64RDI, offF64Cols+uint32(n.Col)*8)
+			a.vmovupdLoadSIB(yd, x64R9, x64RSI)
+		case OpF64Const:
+			if !pinned[i] {
+				a.movImm64(x64RCX, n.Imm)
+				a.vmovqFromGPR(yd, x64RCX)
+				a.vbroadcastsd(yd, yd)
+			}
+		case OpParamF64:
+			if !pinned[i] {
+				a.loadDisp32(x64RCX, x64RDI, uint32(offParams+int(n.Imm)*8))
+				a.vmovqFromGPR(yd, x64RCX)
+				a.vbroadcastsd(yd, yd)
+			}
+		case OpF64Neg:
+			a.movImm64(x64RCX, -1<<63)
+			a.vmovqFromGPR(yScr, x64RCX)
+			a.vpbroadcastq(yScr, yScr)
+			a.vxorpd(yd, uint8(nodeReg[n.A]), yScr)
+		case OpF64Abs:
+			a.movImm64(x64RCX, 0x7FFFFFFFFFFFFFFF)
+			a.vmovqFromGPR(yScr, x64RCX)
+			a.vpbroadcastq(yScr, yScr)
+			a.vandpd(yd, uint8(nodeReg[n.A]), yScr)
+		case OpF64Coalesce:
+			ya := uint8(nodeReg[n.A])
+			if yd != ya {
+				a.vpor(yd, ya, ya)
+			}
+		case OpF64Add:
+			a.vaddpd(yd, uint8(nodeReg[n.A]), uint8(nodeReg[n.B]))
+		case OpF64Sub:
+			a.vsubpd(yd, uint8(nodeReg[n.A]), uint8(nodeReg[n.B]))
+		case OpF64Mul:
+			a.vmulpd(yd, uint8(nodeReg[n.A]), uint8(nodeReg[n.B]))
+		case OpF64Div:
+			a.vdivpd(yd, uint8(nodeReg[n.A]), uint8(nodeReg[n.B]))
+		case OpF64Eq, OpF64Ne, OpF64Lt, OpF64Le, OpF64Gt, OpF64Ge:
+			a.vcmppd(yd, uint8(nodeReg[n.A]), uint8(nodeReg[n.B]), x64F64CmpPred(n.Op))
+		case OpF64Min2:
+			ya, yb := uint8(nodeReg[n.A]), uint8(nodeReg[n.B])
+			a.vcmppd(yScr, ya, yb, 2) // a <= b (false on NaN -> picks b)
+			a.vblendvpd(yd, yb, ya, yScr)
+		case OpF64Max2:
+			ya, yb := uint8(nodeReg[n.A]), uint8(nodeReg[n.B])
+			a.vcmppd(yScr, ya, yb, 13) // a >= b (false on NaN -> picks b)
+			a.vblendvpd(yd, yb, ya, yScr)
+		case OpF64Between:
+			ya, yb, yc := uint8(nodeReg[n.A]), uint8(nodeReg[n.B]), uint8(nodeReg[n.C])
+			a.vcmppd(yScr, ya, yb, 13) // a >= b
+			a.vcmppd(yd, ya, yc, 2)    // a <= c
+			a.vpand(yd, yd, yScr)
+		case OpF64Select:
+			// VBLENDVPD yd, yn(C=false), ym(B=true), mask(A)
+			a.vblendvpd(yd, uint8(nodeReg[n.C]), uint8(nodeReg[n.B]), uint8(nodeReg[n.A]))
+		case OpAnd:
+			a.vpand(yd, uint8(nodeReg[n.A]), uint8(nodeReg[n.B]))
+		case OpOr:
+			a.vpor(yd, uint8(nodeReg[n.A]), uint8(nodeReg[n.B]))
+		case OpNot:
+			a.vpcmpeqq(yScr, yScr, yScr)
+			a.vpxor(yd, uint8(nodeReg[n.A]), yScr)
+		}
+	}
+}
+
+// emitExtractFirstLane extracts the float64 bits of the lowest set lane in RDX
+// (bits 0..3, assumed non-zero) from yv into RCX. Preserves RDX, R10, yv; clobbers RCX, R11, yScr.
+func (a *x64Asm) emitExtractFirstLane(yv, yScr uint8) {
+	a.movImm64(x64R11, 1)
+	a.andRR(x64R11, x64RDX)
+	notL0 := a.jccRel32(x64CondE)
+	a.vmovqToGPR(x64RCX, yv)
+	done0 := a.jmpRel32()
+
+	a.patchRel32(notL0, len(a.b))
+	a.movImm64(x64R11, 2)
+	a.andRR(x64R11, x64RDX)
+	notL1 := a.jccRel32(x64CondE)
+	a.vpunpckhqdq128(yScr, yv, yv)
+	a.vmovqToGPR(x64RCX, yScr)
+	done1 := a.jmpRel32()
+
+	a.patchRel32(notL1, len(a.b))
+	a.movImm64(x64R11, 4)
+	a.andRR(x64R11, x64RDX)
+	notL2 := a.jccRel32(x64CondE)
+	a.vextractf128(yScr, yv, 1)
+	a.vmovqToGPR(x64RCX, yScr)
+	done2 := a.jmpRel32()
+
+	a.patchRel32(notL2, len(a.b))
+	a.vextractf128(yScr, yv, 1)
+	a.vpunpckhqdq128(yScr, yScr, yScr)
+	a.vmovqToGPR(x64RCX, yScr)
+
+	a.patchRel32(done0, len(a.b))
+	a.patchRel32(done1, len(a.b))
+	a.patchRel32(done2, len(a.b))
+}
+
+func (vp *VerifiedProgram) amd64F64AVX2Plan() (nodeReg []int, pinned []bool, lastUse []int, poolSize int, reason string) {
+	if vp == nil {
+		return nil, nil, nil, 0, "AMD64 F64 AVX2: nil program"
+	}
+	p := &vp.Program
+	switch p.Sink {
+	case SinkCount, SinkFilterBitmask, SinkFilterIndices, SinkProjectF64:
+		poolSize = 7 // YMM7 = scratch
+	case SinkSumF64:
+		poolSize = 6 // YMM6 = vSum, YMM7 = scratch
+	case SinkMinMaxSumCountF64:
+		poolSize = 4 // YMM4 = vMin, YMM5 = vMax, YMM6 = vSum, YMM7 = scratch
+	default:
+		sm, _ := LookupSinkMeta(p.Sink)
+		return nil, nil, nil, 0, fmt.Sprintf("AMD64 F64 AVX2: unsupported sink %s", sm.Name)
+	}
+	for _, n := range p.Nodes {
+		if r := avx2F64OpRejectReason(n); r != "" {
+			return nil, nil, nil, 0, "AMD64 F64 AVX2: " + r
+		}
+	}
+	var sinkRefs []int
+	if p.FilterNode >= 0 {
+		sinkRefs = append(sinkRefs, p.FilterNode)
+	}
+	if p.Sink == SinkSumF64 || p.Sink == SinkMinMaxSumCountF64 || p.Sink == SinkProjectF64 {
+		sinkRefs = append(sinkRefs, p.ValueNode)
+	}
+	if nodeReg, pinned, lastUse, ok := allocAVX2F64Regs(p, poolSize, sinkRefs, true); ok {
+		return nodeReg, pinned, lastUse, poolSize, ""
+	}
+	if nodeReg, pinned, lastUse, ok := allocAVX2F64Regs(p, poolSize, sinkRefs, false); ok {
+		return nodeReg, pinned, lastUse, poolSize, ""
+	}
+	return nil, nil, nil, 0, fmt.Sprintf("AMD64 F64 AVX2: live values exceed %d-YMM register budget", poolSize)
+}
+
+func (vp *VerifiedProgram) amd64F64AVX2RejectReason() string {
+	_, _, _, _, reason := vp.amd64F64AVX2Plan()
+	return reason
 }
 
 // EligibleForAMD64F64AVX2 reports whether vp can execute on the 4-wide float64
@@ -287,10 +554,15 @@ func (vp *VerifiedProgram) EligibleForAMD64F64AVX2() bool {
 }
 
 // EmitAMD64F64AVX2 compiles an eligible NOT-NULL float64 program to 4-wide
-// AVX2 (YMM0..YMM4 = nodes, YMM5 = scratch, YMM6 = vSum, YMM7 = vCnt) with
-// a 1-row scalar tail and mandatory VZEROUPPER before RET.
+// AVX2 using a liveness-based YMM0..YMM7 register allocator, hoisted constants
+// and params, a 1-row scalar tail reusing emitF64Node, and mandatory VZEROUPPER
+// before RET.
+//
+// Supported sinks: SinkCount, SinkSumF64, SinkMinMaxSumCountF64,
+// SinkFilterIndices, SinkFilterBitmask, SinkProjectF64.
 func (vp *VerifiedProgram) EmitAMD64F64AVX2() ([]byte, error) {
-	if reason := vp.amd64F64AVX2RejectReason(); reason != "" {
+	nodeReg, pinned, lastUse, _, reason := vp.amd64F64AVX2Plan()
+	if reason != "" {
 		return nil, fmt.Errorf("%w: %s", ErrUnsupported, reason)
 	}
 	p := &vp.Program
@@ -298,81 +570,205 @@ func (vp *VerifiedProgram) EmitAMD64F64AVX2() ([]byte, error) {
 	var a x64Asm
 
 	const (
-		rCnt uint8 = x64RAX
-		rSum uint8 = x64R10
-		yScr uint8 = 5
-		ySum uint8 = 6
-		yCnt uint8 = 7
+		rCnt   uint8 = x64RAX
+		rHasMM uint8 = x64R10
+		yMin   uint8 = 4
+		yMax   uint8 = 5
+		ySum   uint8 = 6
+		yScr   uint8 = 7
 	)
+	isSum := p.Sink == SinkSumF64 || p.Sink == SinkMinMaxSumCountF64
+	isMinMax := p.Sink == SinkMinMaxSumCountF64
 
 	a.loadDisp32(x64R8, x64RDI, offRowCount)
 	a.testRR(x64R8, x64R8)
 	earlyRet := a.jccRel32(x64CondE)
 
-	a.loadDisp32(rCnt, x64RDI, offOutCount)
-	if p.Sink == SinkSumF64 {
-		a.loadDisp32(rSum, x64RDI, offOutSum)
-	}
 	a.xorRR(x64RSI, x64RSI)
-	a.vpxor(yCnt, yCnt, yCnt)
-	a.vxorpd(ySum, ySum, ySum)
+	if p.Sink == SinkFilterIndices {
+		a.loadDisp32(rCnt, x64RDI, offOutCount)
+	} else {
+		a.xorRR(rCnt, rCnt)
+	}
 
 	a.movImm64(x64R9, 4)
 	a.cmpRR(x64R8, x64R9)
 	skipVec := a.jccRel32(x64CondL)
 
-	for i, n := range nodes {
-		if n.Op == OpF64Const {
-			a.movImm64(x64RCX, n.Imm)
-			a.vmovqFromGPR(uint8(i), x64RCX)
-			a.vbroadcastsd(uint8(i), uint8(i))
-		} else if n.Op == OpParamF64 {
-			a.loadDisp32(x64RCX, x64RDI, uint32(offParams+int(n.Imm)*8))
-			a.vmovqFromGPR(uint8(i), x64RCX)
-			a.vbroadcastsd(uint8(i), uint8(i))
-		}
+	if isSum {
+		a.vxorpd(ySum, ySum, ySum)
 	}
+	if isMinMax {
+		a.loadDisp32(rHasMM, x64RDI, offHasMin)
+		a.testRR(rHasMM, rHasMM)
+		skipPreMM := a.jccRel32(x64CondE)
+		a.loadDisp32(x64RCX, x64RDI, offOutMin)
+		a.vmovqFromGPR(yMin, x64RCX)
+		a.vbroadcastsd(yMin, yMin)
+		a.loadDisp32(x64RCX, x64RDI, offOutMax)
+		a.vmovqFromGPR(yMax, x64RCX)
+		a.vbroadcastsd(yMax, yMax)
+		a.patchRel32(skipPreMM, len(a.b))
+	}
+
+	a.emitAVX2F64HoistConsts(nodes, nodeReg, pinned)
 
 	vecHead := len(a.b)
-	for i, n := range nodes {
-		yd := uint8(i)
-		switch n.Op {
-		case OpF64ColRef:
-			a.loadDisp32(x64R9, x64RDI, offF64Cols+uint32(n.Col)*8)
-			a.vmovupdLoadSIB(yd, x64R9, x64RSI)
-		case OpF64Const, OpParamF64:
-		case OpF64Add:
-			a.vaddpd(yd, uint8(n.A), uint8(n.B))
-		case OpF64Sub:
-			a.vsubpd(yd, uint8(n.A), uint8(n.B))
-		case OpF64Mul:
-			a.vmulpd(yd, uint8(n.A), uint8(n.B))
-		case OpF64Div:
-			a.vdivpd(yd, uint8(n.A), uint8(n.B))
-		case OpF64Eq, OpF64Ne, OpF64Lt, OpF64Le, OpF64Gt, OpF64Ge:
-			a.vcmppd(yd, uint8(n.A), uint8(n.B), x64F64CmpPred(n.Op))
-		case OpAnd:
-			a.vpand(yd, uint8(n.A), uint8(n.B))
-		case OpOr:
-			a.vpor(yd, uint8(n.A), uint8(n.B))
-		}
-	}
+	a.emitAVX2F64LoopBody(nodes, nodeReg, pinned, lastUse, yScr)
 
-	if p.FilterNode >= 0 {
-		yf := uint8(p.FilterNode)
-		a.vpsubq(yCnt, yCnt, yf)
-		if p.Sink == SinkSumF64 {
-			a.vandpd(yScr, yf, uint8(p.ValueNode))
+	switch p.Sink {
+	case SinkCount:
+		if p.FilterNode >= 0 {
+			a.vmovmskpd(x64RDX, uint8(nodeReg[p.FilterNode]))
+			a.emitAVX2Popcount4Add(rCnt, x64RDX)
+		} else {
+			a.addImm8(rCnt, 4)
+		}
+
+	case SinkSumF64:
+		yv := uint8(nodeReg[p.ValueNode])
+		if p.FilterNode >= 0 {
+			yf := uint8(nodeReg[p.FilterNode])
+			a.vmovmskpd(x64RDX, yf)
+			a.emitAVX2Popcount4Add(rCnt, x64RDX)
+			a.vandpd(yScr, yf, yv)
 			a.vaddpd(ySum, ySum, yScr)
+		} else {
+			a.addImm8(rCnt, 4)
+			a.vaddpd(ySum, ySum, yv)
 		}
-	} else {
-		a.movImm64(x64RCX, 4)
-		a.addRR(rCnt, x64RCX)
-		if p.Sink == SinkSumF64 {
-			a.vaddpd(ySum, ySum, uint8(p.ValueNode))
+
+	case SinkMinMaxSumCountF64:
+		yv := uint8(nodeReg[p.ValueNode])
+		skipMM := -1
+		if p.FilterNode >= 0 {
+			yf := uint8(nodeReg[p.FilterNode])
+			a.vmovmskpd(x64RDX, yf)
+			a.emitAVX2Popcount4Add(rCnt, x64RDX)
+			a.testRR(x64RDX, x64RDX)
+			skipMM = a.jccRel32(x64CondE)
+			a.vandpd(yScr, yf, yv)
+			a.vaddpd(ySum, ySum, yScr)
+		} else {
+			a.movImm64(x64RDX, 0xF)
+			a.addImm8(rCnt, 4)
+			a.vaddpd(ySum, ySum, yv)
 		}
+		a.testRR(rHasMM, rHasMM)
+		alreadyInit := a.jccRel32(x64CondNE)
+		a.emitExtractFirstLane(yv, yScr)
+		a.vmovqFromGPR(yMin, x64RCX)
+		a.vbroadcastsd(yMin, yMin)
+		a.vmovqFromGPR(yMax, x64RCX)
+		a.vbroadcastsd(yMax, yMax)
+		a.storeDisp32(x64RDI, x64RCX, offOutMin)
+		a.storeDisp32(x64RDI, x64RCX, offOutMax)
+		a.movImm64(rHasMM, 1)
+		a.storeDisp32(x64RDI, rHasMM, offHasMin)
+		a.patchRel32(alreadyInit, len(a.b))
+		if p.FilterNode >= 0 {
+			yf := uint8(nodeReg[p.FilterNode])
+			a.vcmppd(yScr, yv, yMin, 1) // yv < yMin (false on NaN)
+			a.vpand(yScr, yScr, yf)
+			a.vblendvpd(yMin, yMin, yv, yScr)
+			a.vcmppd(yScr, yv, yMax, 14) // yv > yMax (false on NaN)
+			a.vpand(yScr, yScr, yf)
+			a.vblendvpd(yMax, yMax, yv, yScr)
+		} else {
+			a.vcmppd(yScr, yv, yMin, 1)
+			a.vblendvpd(yMin, yMin, yv, yScr)
+			a.vcmppd(yScr, yv, yMax, 14)
+			a.vblendvpd(yMax, yMax, yv, yScr)
+		}
+		if skipMM >= 0 {
+			a.patchRel32(skipMM, len(a.b))
+		}
+
+	case SinkFilterBitmask:
+		if p.FilterNode >= 0 {
+			a.vmovmskpd(x64RDX, uint8(nodeReg[p.FilterNode]))
+			a.emitAVX2Popcount4Add(rCnt, x64RDX)
+		} else {
+			a.addImm8(rCnt, 4)
+			a.movImm64(x64RDX, 0xF)
+		}
+		a.movRR(x64RCX, x64RSI)
+		a.shlCL(x64RDX)
+		a.movRR(x64RCX, x64RSI)
+		a.shrImm(x64RCX, 6)
+		a.loadDisp32(x64R9, x64RDI, offOutBitmaskPtr)
+		a.loadIdx8(x64R11, x64R9, x64RCX)
+		a.orRR(x64R11, x64RDX)
+		a.storeIdx8(x64R9, x64RCX, x64R11)
+
+	case SinkFilterIndices:
+		a.loadDisp32(x64R9, x64RDI, offOutIndices)
+		a.loadDisp32(x64RCX, x64RDI, offRowBase)
+		a.addRR(x64RCX, x64RSI)
+		if p.FilterNode >= 0 {
+			a.vmovmskpd(x64RDX, uint8(nodeReg[p.FilterNode]))
+			// Branchless fast path when rCnt + 3 < rowCount (all 4 writes stay inside len(OutIndices) >= rowCount).
+			a.movRR(x64R11, rCnt)
+			a.addImm8(x64R11, 3)
+			a.cmpRR(x64R11, x64R8)
+			safePath := a.jccRel32(x64CondGE)
+			for lane := range 4 {
+				a.storeWIdx4(x64R9, rCnt, x64RCX)
+				a.movImm64(x64R11, 1)
+				a.andRR(x64R11, x64RDX)
+				a.addRR(rCnt, x64R11)
+				if lane < 3 {
+					a.shrImm(x64RDX, 1)
+					a.addImm1(x64RCX)
+				}
+			}
+			doneFI := a.jmpRel32()
+			a.patchRel32(safePath, len(a.b))
+			for lane := range 4 {
+				a.movImm64(x64R11, 1)
+				a.andRR(x64R11, x64RDX)
+				skipLane := a.jccRel32(x64CondE)
+				a.storeWIdx4(x64R9, rCnt, x64RCX)
+				a.addImm1(rCnt)
+				a.patchRel32(skipLane, len(a.b))
+				if lane < 3 {
+					a.shrImm(x64RDX, 1)
+					a.addImm1(x64RCX)
+				}
+			}
+			a.patchRel32(doneFI, len(a.b))
+		} else {
+			for lane := range 4 {
+				a.storeWIdx4(x64R9, rCnt, x64RCX)
+				a.addImm1(rCnt)
+				if lane < 3 {
+					a.addImm1(x64RCX)
+				}
+			}
+		}
+
+	case SinkProjectF64:
+		yv := uint8(nodeReg[p.ValueNode])
+		a.loadDisp32(x64R9, x64RDI, offOutF64Ptr)
+		a.movRR(x64RCX, x64RSI)
+		a.vmovqToGPR(x64RDX, yv)
+		a.storeIdx8(x64R9, x64RCX, x64RDX)
+		a.addImm1(x64RCX)
+		a.vpunpckhqdq128(yScr, yv, yv)
+		a.vmovqToGPR(x64RDX, yScr)
+		a.storeIdx8(x64R9, x64RCX, x64RDX)
+		a.addImm1(x64RCX)
+		a.vextractf128(yScr, yv, 1)
+		a.vmovqToGPR(x64RDX, yScr)
+		a.storeIdx8(x64R9, x64RCX, x64RDX)
+		a.addImm1(x64RCX)
+		a.vpunpckhqdq128(yScr, yScr, yScr)
+		a.vmovqToGPR(x64RDX, yScr)
+		a.storeIdx8(x64R9, x64RCX, x64RDX)
+		a.addImm8(rCnt, 4)
 	}
 
+	// Verified 4-row loop advance: ADD RSI, 4; MOV R9, RSI; ADD R9, 3; CMP R9, R8; JL vecHead
 	a.addImm8(x64RSI, 4)
 	a.movRR(x64R9, x64RSI)
 	a.addImm8(x64R9, 3)
@@ -380,117 +776,386 @@ func (vp *VerifiedProgram) EmitAMD64F64AVX2() ([]byte, error) {
 	backVec := a.jccRel32(x64CondL)
 	a.patchRel32(backVec, vecHead)
 
-	// Reduce count lanes.
-	a.vextracti128(yScr, yCnt, 1)
-	a.vpaddq(yCnt, yCnt, yScr)
-	a.vpunpckhqdq128(yScr, yCnt, yCnt)
-	a.vpaddq(yCnt, yCnt, yScr)
-	a.vmovqToGPR(x64RCX, yCnt)
-	a.addRR(rCnt, x64RCX)
-
-	if p.Sink == SinkSumF64 {
-		a.vextractf128(yScr, ySum, 1)
-		a.vaddpd(ySum, ySum, yScr)
-		a.vpunpckhqdq128(yScr, ySum, ySum)
-		a.vaddsd(ySum, ySum, yScr)
-		a.vmovqFromGPR(yScr, rSum)
-		a.vaddsd(yScr, yScr, ySum)
-		a.vmovqToGPR(rSum, yScr)
+	// Commit vector accumulators into args before the scalar tail.
+	if p.Sink == SinkFilterIndices {
+		a.storeDisp32(x64RDI, rCnt, offOutCount)
+	} else {
+		a.testRR(rCnt, rCnt)
+		noVecMatch := a.jccRel32(x64CondE)
+		a.loadDisp32(x64RCX, x64RDI, offOutCount)
+		a.addRR(x64RCX, rCnt)
+		a.storeDisp32(x64RDI, x64RCX, offOutCount)
+		if isSum {
+			a.vextractf128(yScr, ySum, 1)
+			a.vaddpd(ySum, ySum, yScr)
+			a.vpunpckhqdq128(yScr, ySum, ySum)
+			a.vaddsd(ySum, ySum, yScr)
+			a.loadDisp32(x64RCX, x64RDI, offOutSum)
+			a.vmovqFromGPR(yScr, x64RCX)
+			a.vaddsd(yScr, yScr, ySum)
+			a.vmovqToGPR(x64RCX, yScr)
+			a.storeDisp32(x64RDI, x64RCX, offOutSum)
+		}
+		if isMinMax {
+			a.emitReduceF64Extremes(yMin, yScr, x64RDI, offOutMin, 1)
+			a.emitReduceF64Extremes(yMax, yScr, x64RDI, offOutMax, 14)
+		}
+		a.patchRel32(noVecMatch, len(a.b))
 	}
 	a.patchRel32(skipVec, len(a.b))
 
-	// 1-row scalar tail loop.
+	// 1-row scalar tail reusing emitF64Node + emitF64Sink for exact parity.
 	a.cmpRR(x64RSI, x64R8)
 	skipTail := a.jccRel32(x64CondGE)
-	a.loadDisp32(x64R9, x64RDI, offSpill)
 	tailHead := len(a.b)
+	a.xorRR(x64R10, x64R10)
+	a.xorRR(x64R11, x64R11)
 	for i, n := range nodes {
-		off := uint32(i) * 8
-		switch n.Op {
-		case OpF64ColRef:
-			a.loadDisp32(x64RDX, x64RDI, offF64Cols+uint32(n.Col)*8)
-			a.movRR(x64R11, x64R9)
-			a.movRR(x64R9, x64RDX)
-			a.loadIdx8(x64RCX, x64R9, x64RSI)
-			a.movRR(x64R9, x64R11)
-			a.storeDisp32(x64R9, x64RCX, off)
-		case OpF64Const:
-			a.movImm64(x64RCX, n.Imm)
-			a.storeDisp32(x64R9, x64RCX, off)
-		case OpParamF64:
-			a.loadDisp32(x64RCX, x64RDI, uint32(offParams+int(n.Imm)*8))
-			a.storeDisp32(x64R9, x64RCX, off)
-		case OpF64Add, OpF64Sub, OpF64Mul, OpF64Div:
-			a.loadDisp32(x64RCX, x64R9, uint32(n.A)*8)
-			a.loadDisp32(x64RDX, x64R9, uint32(n.B)*8)
-			a.vmovqFromGPR(0, x64RCX)
-			a.vmovqFromGPR(1, x64RDX)
-			switch n.Op {
-			case OpF64Add:
-				a.vaddsd(0, 0, 1)
-			case OpF64Sub:
-				a.vsubsd(0, 0, 1)
-			case OpF64Mul:
-				a.vmulsd(0, 0, 1)
-			case OpF64Div:
-				a.vdivsd(0, 0, 1)
-			}
-			a.vmovqToGPR(x64RCX, 0)
-			a.storeDisp32(x64R9, x64RCX, off)
-		case OpF64Eq, OpF64Ne, OpF64Lt, OpF64Le, OpF64Gt, OpF64Ge:
-			a.loadDisp32(x64RCX, x64R9, uint32(n.A)*8)
-			a.loadDisp32(x64RDX, x64R9, uint32(n.B)*8)
-			a.vmovqFromGPR(0, x64RCX)
-			a.vmovqFromGPR(1, x64RDX)
-			a.vcmpsd(0, 0, 1, x64F64CmpPred(n.Op))
-			a.vmovqToGPR(x64RCX, 0)
-			a.storeDisp32(x64R9, x64RCX, off)
-		case OpAnd:
-			a.loadDisp32(x64RCX, x64R9, uint32(n.A)*8)
-			a.loadDisp32(x64RDX, x64R9, uint32(n.B)*8)
-			a.andRR(x64RCX, x64RDX)
-			a.storeDisp32(x64R9, x64RCX, off)
-		case OpOr:
-			a.loadDisp32(x64RCX, x64R9, uint32(n.A)*8)
-			a.loadDisp32(x64RDX, x64R9, uint32(n.B)*8)
-			a.orRR(x64RCX, x64RDX)
-			a.storeDisp32(x64R9, x64RCX, off)
+		if err := a.emitF64Node(i, n); err != nil {
+			return nil, err
 		}
 	}
-	if p.FilterNode >= 0 {
-		a.loadDisp32(x64RCX, x64R9, uint32(p.FilterNode)*8)
-		a.subRR(rCnt, x64RCX)
-		if p.Sink == SinkSumF64 {
-			a.loadDisp32(x64RDX, x64R9, uint32(p.ValueNode)*8)
-			a.andRR(x64RDX, x64RCX)
-			a.vmovqFromGPR(0, rSum)
-			a.vmovqFromGPR(1, x64RDX)
-			a.vaddsd(0, 0, 1)
-			a.vmovqToGPR(rSum, 0)
-		}
-	} else {
-		a.addImm8(rCnt, 1)
-		if p.Sink == SinkSumF64 {
-			a.loadDisp32(x64RDX, x64R9, uint32(p.ValueNode)*8)
-			a.vmovqFromGPR(0, rSum)
-			a.vmovqFromGPR(1, x64RDX)
-			a.vaddsd(0, 0, 1)
-			a.vmovqToGPR(rSum, 0)
-		}
+	if err := a.emitF64Sink(p); err != nil {
+		return nil, err
 	}
-	a.addImm8(x64RSI, 1)
+	a.addImm1(x64RSI)
 	a.cmpRR(x64RSI, x64R8)
 	backTail := a.jccRel32(x64CondL)
 	a.patchRel32(backTail, tailHead)
 	a.patchRel32(skipTail, len(a.b))
 
-	a.storeDisp32(x64RDI, rCnt, offOutCount)
-	if p.Sink == SinkSumF64 {
-		a.storeDisp32(x64RDI, rSum, offOutSum)
-	}
 	a.patchRel32(earlyRet, len(a.b))
 	a.vzeroupper()
 	a.emit(0xC3)
 
 	return a.finalize(VerifyAMD64Code, "amd64-f64-avx2")
+}
+
+// emitReduceF64Extremes folds all 4 lanes of srcY (must be in YMM1..YMM6) into
+// [rBase + outOff] using scalar VCMPSD pred (1 for min: lane < cur, 14 for max: lane > cur).
+// Preserves srcY and rBase; clobbers RCX, RDX, R11, XMM0, yScr.
+func (a *x64Asm) emitReduceF64Extremes(srcY, yScr, rBase uint8, outOff uint32, pred uint8) {
+	a.loadDisp32(x64RCX, rBase, outOff)
+	a.vmovqToGPR(x64R11, srcY)
+	a.emitScalarFoldF64(x64RCX, x64R11, yScr, pred)
+	a.vpunpckhqdq128(yScr, srcY, srcY)
+	a.vmovqToGPR(x64R11, yScr)
+	a.emitScalarFoldF64(x64RCX, x64R11, yScr, pred)
+	a.vextractf128(yScr, srcY, 1)
+	a.vmovqToGPR(x64R11, yScr)
+	a.emitScalarFoldF64(x64RCX, x64R11, yScr, pred)
+	a.vextractf128(yScr, srcY, 1)
+	a.vpunpckhqdq128(yScr, yScr, yScr)
+	a.vmovqToGPR(x64R11, yScr)
+	a.emitScalarFoldF64(x64RCX, x64R11, yScr, pred)
+	a.storeDisp32(rBase, x64RCX, outOff)
+}
+
+func (a *x64Asm) emitScalarFoldF64(rCur, rVal, yScr, pred uint8) {
+	a.vmovqFromGPR(0, rCur)
+	a.vmovqFromGPR(yScr, rVal)
+	a.vcmpsd(0, yScr, 0, pred)
+	a.vmovqToGPR(x64RDX, 0)
+	a.testRR(x64RDX, x64RDX)
+	a.cmovCC(x64CondNE, rCur, rVal)
+}
+
+// EmitAMD64F64MultiAggAVX2 emits a verified 4-wide AVX2 NOT-NULL float64
+// SinkMultiAgg kernel strictly using YMM0..YMM7 with a 1-row scalar tail and
+// mandatory VZEROUPPER before RET. Supports AggCount, AggSumF64, AggMinF64,
+// and AggMaxF64.
+func (vp *VerifiedProgram) EmitAMD64F64MultiAggAVX2() ([]byte, error) {
+	if vp == nil || vp.Program.Sink != SinkMultiAgg {
+		return nil, fmt.Errorf("%w: AMD64 F64 AVX2 multiagg: expected SinkMultiAgg", ErrUnsupported)
+	}
+	p := &vp.Program
+	if len(p.Aggs) == 0 || len(p.Aggs) > MaxAggs {
+		return nil, fmt.Errorf("%w: AMD64 F64 AVX2 multiagg: %d aggs outside 1..%d limit", ErrUnsupported, len(p.Aggs), MaxAggs)
+	}
+	for _, n := range p.Nodes {
+		if r := avx2F64OpRejectReason(n); r != "" {
+			return nil, fmt.Errorf("%w: AMD64 F64 AVX2 multiagg: %s", ErrUnsupported, r)
+		}
+	}
+	aggYMM := make([]int, len(p.Aggs))
+	nextAcc := 6 // YMM7 = scratch
+	for ai, agg := range p.Aggs {
+		switch agg.Op {
+		case AggCount:
+			aggYMM[ai] = -1
+		case AggSumF64, AggMinF64, AggMaxF64:
+			if nextAcc < 1 {
+				return nil, fmt.Errorf("%w: AMD64 F64 AVX2 multiagg: insufficient YMM accumulators", ErrUnsupported)
+			}
+			aggYMM[ai] = nextAcc
+			nextAcc--
+		default:
+			return nil, fmt.Errorf("%w: AMD64 F64 AVX2 multiagg: unsupported agg op %d", ErrUnsupported, agg.Op)
+		}
+	}
+	nodePool := nextAcc + 1
+	var sinkRefs []int
+	if p.FilterNode >= 0 {
+		sinkRefs = append(sinkRefs, p.FilterNode)
+	}
+	for _, agg := range p.Aggs {
+		if agg.ValueNode >= 0 {
+			sinkRefs = append(sinkRefs, int(agg.ValueNode))
+		}
+	}
+	nodeReg, pinned, lastUse, ok := allocAVX2F64Regs(p, nodePool, sinkRefs, true)
+	if !ok {
+		nodeReg, pinned, lastUse, ok = allocAVX2F64Regs(p, nodePool, sinkRefs, false)
+	}
+	if !ok {
+		return nil, fmt.Errorf("%w: AMD64 F64 AVX2 multiagg: live DAG values exceed %d-YMM budget with %d agg accumulators", ErrUnsupported, nodePool, 6-nextAcc)
+	}
+
+	const (
+		rCnt   uint8 = x64RAX
+		rHasMM uint8 = x64R10
+		yScr   uint8 = 7
+	)
+	nodes := p.Nodes
+	var a x64Asm
+
+	a.loadDisp32(x64R8, x64RDI, offRowCount)
+	a.testRR(x64R8, x64R8)
+	earlyRet := a.jccRel32(x64CondE)
+
+	a.xorRR(x64RSI, x64RSI)
+	a.xorRR(rCnt, rCnt)
+
+	a.movImm64(x64R9, 4)
+	a.cmpRR(x64R8, x64R9)
+	skipVec := a.jccRel32(x64CondL)
+
+	a.xorRR(rHasMM, rHasMM)
+	for ai, agg := range p.Aggs {
+		if aggYMM[ai] < 0 {
+			continue
+		}
+		ya := uint8(aggYMM[ai])
+		switch agg.Op {
+		case AggSumF64:
+			a.vxorpd(ya, ya, ya)
+		case AggMinF64, AggMaxF64:
+			a.loadDisp32(x64R9, x64RDI, offMultiAggOutPtr)
+			a.loadDisp32(x64RCX, x64R9, uint32(ai*16+8))
+			a.testRR(x64RCX, x64RCX)
+			notInit := a.jccRel32(x64CondE)
+			a.loadDisp32(x64RCX, x64R9, uint32(ai*16))
+			a.vmovqFromGPR(ya, x64RCX)
+			a.vbroadcastsd(ya, ya)
+			a.movImm64(x64RCX, int64(1)<<uint(ai))
+			a.orRR(rHasMM, x64RCX)
+			a.patchRel32(notInit, len(a.b))
+		}
+	}
+
+	a.emitAVX2F64HoistConsts(nodes, nodeReg, pinned)
+
+	vecHead := len(a.b)
+	a.emitAVX2F64LoopBody(nodes, nodeReg, pinned, lastUse, yScr)
+
+	if p.FilterNode >= 0 {
+		a.vmovmskpd(x64RDX, uint8(nodeReg[p.FilterNode]))
+		a.emitAVX2Popcount4Add(rCnt, x64RDX)
+	} else {
+		a.movImm64(x64RDX, 0xF)
+		a.addImm8(rCnt, 4)
+	}
+
+	skipAllMM := -1
+	hasAnyMM := false
+	for _, agg := range p.Aggs {
+		if agg.Op == AggMinF64 || agg.Op == AggMaxF64 {
+			hasAnyMM = true
+			break
+		}
+	}
+	if p.FilterNode >= 0 && hasAnyMM {
+		a.testRR(x64RDX, x64RDX)
+		skipAllMM = a.jccRel32(x64CondE)
+	}
+
+	for ai, agg := range p.Aggs {
+		if aggYMM[ai] < 0 {
+			continue
+		}
+		ya := uint8(aggYMM[ai])
+		yv := uint8(nodeReg[agg.ValueNode])
+		switch agg.Op {
+		case AggSumF64:
+			if p.FilterNode >= 0 {
+				yf := uint8(nodeReg[p.FilterNode])
+				a.vandpd(yScr, yf, yv)
+				a.vaddpd(ya, ya, yScr)
+			} else {
+				a.vaddpd(ya, ya, yv)
+			}
+		case AggMinF64, AggMaxF64:
+			a.movImm64(x64RCX, int64(1)<<uint(ai))
+			a.testRR(rHasMM, x64RCX)
+			alreadyInit := a.jccRel32(x64CondNE)
+			a.emitExtractFirstLane(yv, yScr)
+			a.vmovqFromGPR(ya, x64RCX)
+			a.vbroadcastsd(ya, ya)
+			a.loadDisp32(x64R9, x64RDI, offMultiAggOutPtr)
+			a.storeDisp32(x64R9, x64RCX, uint32(ai*16))
+			a.movImm64(x64RCX, int64(1)<<uint(ai))
+			a.orRR(rHasMM, x64RCX)
+			a.patchRel32(alreadyInit, len(a.b))
+			pred := uint8(1)
+			if agg.Op == AggMaxF64 {
+				pred = 14
+			}
+			a.vcmppd(yScr, yv, ya, pred)
+			if p.FilterNode >= 0 {
+				a.vpand(yScr, yScr, uint8(nodeReg[p.FilterNode]))
+			}
+			a.vblendvpd(ya, ya, yv, yScr)
+		}
+	}
+	if skipAllMM >= 0 {
+		// Still need to ensure filtered AggSumF64 runs? Mask is 0 so adding 0.0 is a no-op!
+		a.patchRel32(skipAllMM, len(a.b))
+	}
+
+	// Verified 4-row loop advance: ADD RSI, 4; MOV R9, RSI; ADD R9, 3; CMP R9, R8; JL vecHead
+	a.addImm8(x64RSI, 4)
+	a.movRR(x64R9, x64RSI)
+	a.addImm8(x64R9, 3)
+	a.cmpRR(x64R9, x64R8)
+	backVec := a.jccRel32(x64CondL)
+	a.patchRel32(backVec, vecHead)
+
+	// Merge vector accumulators if any row matched.
+	a.testRR(rCnt, rCnt)
+	noVecMatch := a.jccRel32(x64CondE)
+
+	a.loadDisp32(x64RCX, x64RDI, offOutCount)
+	a.addRR(x64RCX, rCnt)
+	a.storeDisp32(x64RDI, x64RCX, offOutCount)
+
+	for ai, agg := range p.Aggs {
+		valOff := uint32(ai * 16)
+		cntOff := uint32(ai*16 + 8)
+		switch agg.Op {
+		case AggCount:
+			a.loadDisp32(x64R9, x64RDI, offMultiAggOutPtr)
+			a.loadDisp32(x64RCX, x64R9, cntOff)
+			a.addRR(x64RCX, rCnt)
+			a.storeDisp32(x64R9, x64RCX, cntOff)
+		case AggSumF64:
+			ya := uint8(aggYMM[ai])
+			a.vextractf128(yScr, ya, 1)
+			a.vaddpd(ya, ya, yScr)
+			a.vpunpckhqdq128(yScr, ya, ya)
+			a.vaddsd(ya, ya, yScr)
+			a.loadDisp32(x64R9, x64RDI, offMultiAggOutPtr)
+			a.loadDisp32(x64RCX, x64R9, valOff)
+			a.vmovqFromGPR(yScr, x64RCX)
+			a.vaddsd(yScr, yScr, ya)
+			a.vmovqToGPR(x64RCX, yScr)
+			a.storeDisp32(x64R9, x64RCX, valOff)
+			a.loadDisp32(x64RCX, x64R9, cntOff)
+			a.addRR(x64RCX, rCnt)
+			a.storeDisp32(x64R9, x64RCX, cntOff)
+		case AggMinF64, AggMaxF64:
+			ya := uint8(aggYMM[ai])
+			pred := uint8(1)
+			if agg.Op == AggMaxF64 {
+				pred = 14
+			}
+			a.loadDisp32(x64R9, x64RDI, offMultiAggOutPtr)
+			a.emitReduceF64Extremes(ya, yScr, x64R9, valOff, pred)
+			a.loadDisp32(x64RCX, x64R9, cntOff)
+			a.addRR(x64RCX, rCnt)
+			a.storeDisp32(x64R9, x64RCX, cntOff)
+		}
+	}
+	a.patchRel32(noVecMatch, len(a.b))
+	a.patchRel32(skipVec, len(a.b))
+
+	// 1-row scalar tail loop reusing emitF64Node.
+	a.cmpRR(x64RSI, x64R8)
+	skipTail := a.jccRel32(x64CondGE)
+	tailHead := len(a.b)
+	a.xorRR(x64R10, x64R10)
+	a.xorRR(x64R11, x64R11)
+	for i, n := range nodes {
+		if err := a.emitF64Node(i, n); err != nil {
+			return nil, err
+		}
+	}
+	skipFilt := -1
+	if p.FilterNode >= 0 {
+		a.loadNode(x64RAX, p.FilterNode)
+		a.testRR(x64RAX, x64RAX)
+		skipFilt = a.jccRel32(x64CondE)
+	}
+	for ai, agg := range p.Aggs {
+		valOff := uint32(ai * 16)
+		cntOff := uint32(ai*16 + 8)
+		switch agg.Op {
+		case AggCount:
+			a.loadDisp32(x64R9, x64RDI, offMultiAggOutPtr)
+			a.loadDisp32(x64RAX, x64R9, cntOff)
+			a.addImm1(x64RAX)
+			a.storeDisp32(x64R9, x64RAX, cntOff)
+		case AggSumF64:
+			a.loadNode(x64RAX, int(agg.ValueNode))
+			a.loadDisp32(x64R9, x64RDI, offMultiAggOutPtr)
+			a.loadDisp32(x64RCX, x64R9, valOff)
+			a.vmovqFromGPR(0, x64RCX)
+			a.vmovqFromGPR(1, x64RAX)
+			a.vaddsd(0, 0, 1)
+			a.vmovqToGPR(x64RCX, 0)
+			a.storeDisp32(x64R9, x64RCX, valOff)
+			a.loadDisp32(x64RCX, x64R9, cntOff)
+			a.addImm1(x64RCX)
+			a.storeDisp32(x64R9, x64RCX, cntOff)
+		case AggMinF64, AggMaxF64:
+			a.loadNode(x64RAX, int(agg.ValueNode))
+			a.loadDisp32(x64R9, x64RDI, offMultiAggOutPtr)
+			a.loadDisp32(x64RCX, x64R9, cntOff)
+			a.testRR(x64RCX, x64RCX)
+			hasVal := a.jccRel32(x64CondNE)
+			a.storeDisp32(x64R9, x64RAX, valOff)
+			doneFirst := a.jmpRel32()
+			a.patchRel32(hasVal, len(a.b))
+			a.loadDisp32(x64RDX, x64R9, valOff)
+			a.vmovqFromGPR(0, x64RDX)
+			a.vmovqFromGPR(1, x64RAX)
+			pred := uint8(1)
+			if agg.Op == AggMaxF64 {
+				pred = 14
+			}
+			a.vcmpsd(0, 1, 0, pred)
+			a.vmovqToGPR(x64RCX, 0)
+			a.testRR(x64RCX, x64RCX)
+			a.cmovCC(x64CondNE, x64RDX, x64RAX)
+			a.storeDisp32(x64R9, x64RDX, valOff)
+			a.loadDisp32(x64RCX, x64R9, cntOff)
+			a.patchRel32(doneFirst, len(a.b))
+			a.addImm1(x64RCX)
+			a.storeDisp32(x64R9, x64RCX, cntOff)
+		}
+	}
+	a.emitIncOutCount()
+	if skipFilt >= 0 {
+		a.patchRel32(skipFilt, len(a.b))
+	}
+	a.addImm1(x64RSI)
+	a.cmpRR(x64RSI, x64R8)
+	backTail := a.jccRel32(x64CondL)
+	a.patchRel32(backTail, tailHead)
+	a.patchRel32(skipTail, len(a.b))
+
+	a.patchRel32(earlyRet, len(a.b))
+	a.vzeroupper()
+	a.emit(0xC3)
+
+	return a.finalize(VerifyAMD64Code, "amd64-f64-multiagg-avx2")
 }
