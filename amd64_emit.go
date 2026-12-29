@@ -202,6 +202,9 @@ func (vp *VerifiedProgram) EmitAMD64() ([]byte, error) {
 		return nil, ErrInvalidIR
 	}
 	p := &vp.Program
+	if p.Sink == SinkHashGroupSum || p.Sink == SinkHashGroupMinMaxSumCount || p.Sink == SinkMultiAgg {
+		return nil, ErrUnsupported
+	}
 	var a x64Asm
 
 	// Prologue: load rowCount into R8; exit if 0.

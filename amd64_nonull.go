@@ -16,12 +16,16 @@ func (vp *VerifiedProgram) EmitAMD64NoNull() ([]byte, error) {
 		return nil, ErrInvalidIR
 	}
 	p := &vp.Program
-	if p.Sink == SinkProjectI64 || p.Sink == SinkProjectF64 || p.Sink == SinkFilterBitmask || p.Sink == SinkHashGroupSum {
+	if p.Sink == SinkProjectI64 || p.Sink == SinkProjectF64 || p.Sink == SinkFilterBitmask ||
+		p.Sink == SinkHashGroupSum || p.Sink == SinkHashGroupMinMaxSumCount || p.Sink == SinkMultiAgg {
 		return nil, ErrUnsupported
 	}
 	for i := range p.Nodes {
 		if p.Nodes[i].Op == OpNullIf {
 			return nil, ErrUnsupported
+		}
+		if p.Nodes[i].Op == OpParamI64 && (p.Nodes[i].Imm < 0 || p.Nodes[i].Imm >= MaxParams) {
+			return nil, ErrInvalidIR
 		}
 	}
 	nodes := p.Nodes
@@ -61,6 +65,8 @@ func (vp *VerifiedProgram) EmitAMD64NoNull() ([]byte, error) {
 			a.loadDisp32(x64R9, x64RDI, offCols+uint32(n.Col)*8)
 			a.loadIdx8(x64RAX, x64R9, x64RSI)
 			storeNode(i, x64RAX)
+		case OpParamI64:
+			// Hoisted into args.Spill[i] once before loop entry.
 		case OpNeg:
 			loadNode(x64RAX, int(n.A))
 			a.negR(x64RAX)
@@ -452,6 +458,13 @@ func (vp *VerifiedProgram) EmitAMD64NoNull() ([]byte, error) {
 	earlyRet := a.jccRel32(x64CondE)
 	a.loadDisp32(x64R10, x64RDI, offOutCount)
 	a.loadDisp32(x64R11, x64RDI, offOutSum)
+	// Hoist runtime OpParamI64 slots into args.Spill once before the loop.
+	for i, n := range nodes {
+		if n.Op == OpParamI64 {
+			a.loadDisp32(x64RAX, x64RDI, uint32(offParams+int(n.Imm)*8))
+			storeNode(i, x64RAX)
+		}
+	}
 	a.xorRR(x64RSI, x64RSI)
 
 	// 4x-unrolled main loop when rowCount >= 4 (guarded via R8 = rowCount - 3).

@@ -19,7 +19,9 @@ func isArgsPtrOffset(off uint32) bool {
 		off == offBitsetPtr || (off >= offF64Cols && off < offHashKeysPtr && off%8 == 0) ||
 		off == offHashKeysPtr || off == offHashSumsPtr || off == offHashCountsPtr ||
 		off == offOutI64Ptr || off == offOutF64Ptr || off == offOutNullsPtr || off == offOutBitmaskPtr ||
-		(off >= offBitsetSlotsPtr && off < offBitsetSlotsBits && off%8 == 0)
+		(off >= offBitsetSlotsPtr && off < offBitsetSlotsBits && off%8 == 0) ||
+		off == offHashTouchedPtr || off == offHashMinsPtr || off == offHashMaxsPtr ||
+		off == offMultiAggOutPtr
 }
 
 type x64InstKind uint8
@@ -108,173 +110,11 @@ func VerifyAMD64Code(code []byte) error {
 
 		// VEX3 (0xC4): strictly whitelisted AVX2 YMM0..YMM7 ops.
 		if b0 == 0xC4 {
-			if pos+5 > len(code)-1 {
-				return fmt.Errorf("%w: pc=%d truncated VEX3 instruction", ErrVerifyRejected, start)
+			inst, end, err := decodeX64VEX3(code, pos)
+			if err != nil {
+				return err
 			}
-			b1 := code[pos+1]
-			b2 := code[pos+2]
-			op := code[pos+3]
-			m := code[pos+4]
-			rexR := ((^b1) >> 7) & 1
-			rexX := ((^b1) >> 6) & 1
-			rexB := ((^b1) >> 5) & 1
-			mmmmm := b1 & 0x1F
-			w := (b2 >> 7) & 1
-			vvvv := ((^b2) >> 3) & 0x0F
-			l := (b2 >> 2) & 1
-			pp := b2 & 3
-			mod := m >> 6
-			reg := (rexR << 3) | ((m >> 3) & 7)
-			rm := (rexB << 3) | (m & 7)
 			usesAVX2 = true
-
-			end := pos + 5
-			inst := x64Inst{pc: start, kind: x64KindOther, isAVX2: true}
-
-			switch {
-			// VMOVDQU ymm, [R9 + idx*8] or VMOVUPD ymm, [R9 + idx*8]
-			case (mmmmm == vexMap0F && w == 0 && vvvv == 0 && l == 1 && pp == vexPPF3 && op == 0x6F) ||
-				(mmmmm == vexMap0F && w == 0 && vvvv == 0 && l == 1 && pp == vexPP66 && op == 0x10):
-				if pos+6 > len(code)-1 {
-					return fmt.Errorf("%w: pc=%d truncated VMOVDQU/VMOVUPD", ErrVerifyRejected, start)
-				}
-				sib := code[pos+5]
-				end = pos + 6
-				scale := sib >> 6
-				idx := (rexX << 3) | ((sib >> 3) & 7)
-				base := (rexB << 3) | (sib & 7)
-				if mod != 0 || (m&7) != 4 || reg > 7 || base != x64R9 || !x64AllowedReg(idx) || scale != 3 {
-					return fmt.Errorf("%w: pc=%d invalid VMOVDQU/VMOVUPD ymm=%d base=R%d idx=R%d scale=%d", ErrVerifyRejected, start, reg, base, idx, scale)
-				}
-				inst.kind = x64KindDerefSIB
-				inst.src = base
-
-			// VBROADCASTSD ymm, xmm
-			case mmmmm == vexMap0F38 && w == 0 && vvvv == 0 && l == 1 && pp == vexPP66 && op == 0x19:
-				if mod != 3 || reg > 7 || rm > 7 {
-					return fmt.Errorf("%w: pc=%d invalid VBROADCASTSD dst=%d src=%d", ErrVerifyRejected, start, reg, rm)
-				}
-
-			// VADDPD, VSUBPD, VMULPD, VDIVPD, VXORPD, VANDPD
-			case mmmmm == vexMap0F && w == 0 && l == 1 && pp == vexPP66 &&
-				(op == 0x58 || op == 0x5C || op == 0x59 || op == 0x5E || op == 0x57 || op == 0x54):
-				if mod != 3 || reg > 7 || vvvv > 7 || rm > 7 {
-					return fmt.Errorf("%w: pc=%d AVX2 FP uses forbidden YMM (d=%d v=%d m=%d)", ErrVerifyRejected, start, reg, vvvv, rm)
-				}
-
-			// VADDSD, VSUBSD, VMULSD, VDIVSD, VSQRTSD
-			case mmmmm == vexMap0F && w == 0 && l == 0 && pp == vexPPF2 &&
-				(op == 0x58 || op == 0x5C || op == 0x59 || op == 0x5E || op == 0x51):
-				if mod != 3 || reg > 7 || vvvv > 7 || rm > 7 {
-					return fmt.Errorf("%w: pc=%d scalar FP uses forbidden XMM (d=%d v=%d m=%d)", ErrVerifyRejected, start, reg, vvvv, rm)
-				}
-
-			// VCVTTSD2SI r64, xmm
-			case mmmmm == vexMap0F && w == 1 && vvvv == 0 && l == 0 && pp == vexPPF2 && op == 0x2C:
-				if mod != 3 || !x64AllowedReg(reg) || reg == x64RDI || rm > 7 {
-					return fmt.Errorf("%w: pc=%d invalid VCVTTSD2SI (r=R%d xmm=%d)", ErrVerifyRejected, start, reg, rm)
-				}
-				inst.kind = x64KindClobberReg
-				inst.dst = reg
-				inst.clobMask = 1 << reg
-
-			// VCMPPD ymm, ymm, ymm, imm8 / VCMPSD xmm, xmm, xmm, imm8
-			case mmmmm == vexMap0F && w == 0 && op == 0xC2 && ((l == 1 && pp == vexPP66) || (l == 0 && pp == vexPPF2)):
-				if pos+6 > len(code)-1 {
-					return fmt.Errorf("%w: pc=%d truncated VCMPPD/VCMPSD", ErrVerifyRejected, start)
-				}
-				pred := code[pos+5]
-				end = pos + 6
-				okPred := pred == 0 || pred == 1 || pred == 2 || pred == 4 || pred == 13 || pred == 14
-				if mod != 3 || reg > 7 || vvvv > 7 || rm > 7 || !okPred {
-					return fmt.Errorf("%w: pc=%d invalid VCMPPD/VCMPSD (d=%d v=%d m=%d pred=%d)", ErrVerifyRejected, start, reg, vvvv, rm, pred)
-				}
-
-			// VCVTSI2SD xmm, xmm, r64
-			case mmmmm == vexMap0F && w == 1 && l == 0 && pp == vexPPF2 && op == 0x2A:
-				if mod != 3 || reg > 7 || vvvv > 7 || !x64AllowedReg(rm) {
-					return fmt.Errorf("%w: pc=%d invalid VCVTSI2SD (d=%d v=%d r=R%d)", ErrVerifyRejected, start, reg, vvvv, rm)
-				}
-
-			// VEXTRACTF128 xd, ys, imm8
-			case mmmmm == vexMap0F3A && w == 0 && vvvv == 0 && l == 1 && pp == vexPP66 && op == 0x19:
-				if pos+6 > len(code)-1 {
-					return fmt.Errorf("%w: pc=%d truncated VEXTRACTF128", ErrVerifyRejected, start)
-				}
-				imm := code[pos+5]
-				end = pos + 6
-				if mod != 3 || reg > 7 || rm > 7 || imm > 1 {
-					return fmt.Errorf("%w: pc=%d invalid VEXTRACTF128 (s=%d d=%d imm=%d)", ErrVerifyRejected, start, reg, rm, imm)
-				}
-
-			// VMOVQ xmm, r64
-			case mmmmm == vexMap0F && w == 1 && vvvv == 0 && l == 0 && pp == vexPP66 && op == 0x6E:
-				if mod != 3 || reg > 7 || !x64AllowedReg(rm) {
-					return fmt.Errorf("%w: pc=%d invalid VMOVQ xmm=%d r64=R%d", ErrVerifyRejected, start, reg, rm)
-				}
-
-			// VMOVQ r64, xmm
-			case mmmmm == vexMap0F && w == 1 && vvvv == 0 && l == 0 && pp == vexPP66 && op == 0x7E:
-				if mod != 3 || reg > 7 || !x64AllowedReg(rm) || rm == x64RDI {
-					return fmt.Errorf("%w: pc=%d invalid VMOVQ r64=R%d xmm=%d", ErrVerifyRejected, start, rm, reg)
-				}
-				inst.kind = x64KindClobberReg
-				inst.dst = rm
-				inst.clobMask = 1 << rm
-
-			// VPBROADCASTQ ymm, xmm
-			case mmmmm == vexMap0F38 && w == 0 && vvvv == 0 && l == 1 && pp == vexPP66 && op == 0x59:
-				if mod != 3 || reg > 7 || rm > 7 {
-					return fmt.Errorf("%w: pc=%d invalid VPBROADCASTQ dst=%d src=%d", ErrVerifyRejected, start, reg, rm)
-				}
-
-			// VPADDQ, VPSUBQ, VPAND, VPOR, VPXOR
-			case mmmmm == vexMap0F && w == 0 && l == 1 && pp == vexPP66 &&
-				(op == 0xD4 || op == 0xFB || op == 0xDB || op == 0xEB || op == 0xEF):
-				if mod != 3 || reg > 7 || vvvv > 7 || rm > 7 {
-					return fmt.Errorf("%w: pc=%d AVX2 ALU uses forbidden YMM (d=%d v=%d m=%d)", ErrVerifyRejected, start, reg, vvvv, rm)
-				}
-
-			// VPCMPEQQ, VPCMPGTQ
-			case mmmmm == vexMap0F38 && w == 0 && l == 1 && pp == vexPP66 && (op == 0x29 || op == 0x37):
-				if mod != 3 || reg > 7 || vvvv > 7 || rm > 7 {
-					return fmt.Errorf("%w: pc=%d AVX2 CMP uses forbidden YMM (d=%d v=%d m=%d)", ErrVerifyRejected, start, reg, vvvv, rm)
-				}
-
-			// VPBLENDVB yd, yn, ym, imm8[7:4]
-			case mmmmm == vexMap0F3A && w == 0 && l == 1 && pp == vexPP66 && op == 0x4C:
-				if pos+6 > len(code)-1 {
-					return fmt.Errorf("%w: pc=%d truncated VPBLENDVB", ErrVerifyRejected, start)
-				}
-				imm := code[pos+5]
-				end = pos + 6
-				mask := imm >> 4
-				if mod != 3 || reg > 7 || vvvv > 7 || rm > 7 || mask > 7 || (imm&0x0F) != 0 {
-					return fmt.Errorf("%w: pc=%d invalid VPBLENDVB (d=%d v=%d m=%d mask=%d)", ErrVerifyRejected, start, reg, vvvv, rm, mask)
-				}
-
-			// VEXTRACTI128 xd, ys, imm8
-			case mmmmm == vexMap0F3A && w == 0 && vvvv == 0 && l == 1 && pp == vexPP66 && op == 0x39:
-				if pos+6 > len(code)-1 {
-					return fmt.Errorf("%w: pc=%d truncated VEXTRACTI128", ErrVerifyRejected, start)
-				}
-				imm := code[pos+5]
-				end = pos + 6
-				if mod != 3 || reg > 7 || rm > 7 || imm > 1 {
-					return fmt.Errorf("%w: pc=%d invalid VEXTRACTI128 (s=%d d=%d imm=%d)", ErrVerifyRejected, start, reg, rm, imm)
-				}
-
-			// VPUNPCKHQDQ xd, xn, xm
-			case mmmmm == vexMap0F && w == 0 && l == 0 && pp == vexPP66 && op == 0x6D:
-				if mod != 3 || reg > 7 || vvvv > 7 || rm > 7 {
-					return fmt.Errorf("%w: pc=%d invalid VPUNPCKHQDQ (d=%d v=%d m=%d)", ErrVerifyRejected, start, reg, vvvv, rm)
-				}
-
-			default:
-				return fmt.Errorf("%w: pc=%d forbidden VEX3 opcode map=%d L=%d W=%d pp=%d op=%#02x", ErrVerifyRejected, start, mmmmm, l, w, pp, op)
-			}
-
-			inst.next = end
 			insts = append(insts, inst)
 			pos = end
 			continue
@@ -641,4 +481,186 @@ func VerifyAMD64Code(code []byte) error {
 		}
 	}
 	return nil
+}
+
+// decodeX64VEX3 validates a single whitelisted 3-byte VEX instruction
+// (YMM0..YMM7 / XMM0..XMM7 only) shared by VerifyAMD64Code and VerifyAMD64HashCode.
+func decodeX64VEX3(code []byte, pos int) (x64Inst, int, error) {
+	start := pos
+	if pos+5 > len(code)-1 {
+		return x64Inst{}, 0, fmt.Errorf("%w: pc=%d truncated VEX3 instruction", ErrVerifyRejected, start)
+	}
+	b1 := code[pos+1]
+	b2 := code[pos+2]
+	op := code[pos+3]
+	m := code[pos+4]
+	rexR := ((^b1) >> 7) & 1
+	rexX := ((^b1) >> 6) & 1
+	rexB := ((^b1) >> 5) & 1
+	mmmmm := b1 & 0x1F
+	w := (b2 >> 7) & 1
+	vvvv := ((^b2) >> 3) & 0x0F
+	l := (b2 >> 2) & 1
+	pp := b2 & 3
+	mod := m >> 6
+	reg := (rexR << 3) | ((m >> 3) & 7)
+	rm := (rexB << 3) | (m & 7)
+
+	end := pos + 5
+	inst := x64Inst{pc: start, kind: x64KindOther, isAVX2: true}
+
+	switch {
+	// VMOVDQU ymm, [R9 + idx*8] or VMOVUPD ymm, [R9 + idx*8]
+	case (mmmmm == vexMap0F && w == 0 && vvvv == 0 && l == 1 && pp == vexPPF3 && op == 0x6F) ||
+		(mmmmm == vexMap0F && w == 0 && vvvv == 0 && l == 1 && pp == vexPP66 && op == 0x10):
+		if pos+6 > len(code)-1 {
+			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d truncated VMOVDQU/VMOVUPD", ErrVerifyRejected, start)
+		}
+		sib := code[pos+5]
+		end = pos + 6
+		scale := sib >> 6
+		idx := (rexX << 3) | ((sib >> 3) & 7)
+		base := (rexB << 3) | (sib & 7)
+		if mod != 0 || (m&7) != 4 || reg > 7 || base != x64R9 || !x64AllowedReg(idx) || scale != 3 {
+			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d invalid VMOVDQU/VMOVUPD ymm=%d base=R%d idx=R%d scale=%d", ErrVerifyRejected, start, reg, base, idx, scale)
+		}
+		inst.kind = x64KindDerefSIB
+		inst.src = base
+
+	// VBROADCASTSD ymm, xmm
+	case mmmmm == vexMap0F38 && w == 0 && vvvv == 0 && l == 1 && pp == vexPP66 && op == 0x19:
+		if mod != 3 || reg > 7 || rm > 7 {
+			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d invalid VBROADCASTSD dst=%d src=%d", ErrVerifyRejected, start, reg, rm)
+		}
+
+	// VADDPD, VSUBPD, VMULPD, VDIVPD, VXORPD, VANDPD
+	case mmmmm == vexMap0F && w == 0 && l == 1 && pp == vexPP66 &&
+		(op == 0x58 || op == 0x5C || op == 0x59 || op == 0x5E || op == 0x57 || op == 0x54):
+		if mod != 3 || reg > 7 || vvvv > 7 || rm > 7 {
+			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d AVX2 FP uses forbidden YMM (d=%d v=%d m=%d)", ErrVerifyRejected, start, reg, vvvv, rm)
+		}
+
+	// VMOVMSKPD r64/r32, ymm
+	case mmmmm == vexMap0F && w == 0 && vvvv == 0 && l == 1 && pp == vexPP66 && op == 0x50:
+		if mod != 3 || !x64AllowedReg(reg) || reg == x64RDI || rm > 7 {
+			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d invalid VMOVMSKPD (r=R%d ymm=%d)", ErrVerifyRejected, start, reg, rm)
+		}
+		inst.kind = x64KindClobberReg
+		inst.dst = reg
+		inst.clobMask = 1 << reg
+
+	// VADDSD, VSUBSD, VMULSD, VDIVSD, VSQRTSD
+	case mmmmm == vexMap0F && w == 0 && l == 0 && pp == vexPPF2 &&
+		(op == 0x58 || op == 0x5C || op == 0x59 || op == 0x5E || op == 0x51):
+		if mod != 3 || reg > 7 || vvvv > 7 || rm > 7 {
+			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d scalar FP uses forbidden XMM (d=%d v=%d m=%d)", ErrVerifyRejected, start, reg, vvvv, rm)
+		}
+
+	// VCVTTSD2SI r64, xmm
+	case mmmmm == vexMap0F && w == 1 && vvvv == 0 && l == 0 && pp == vexPPF2 && op == 0x2C:
+		if mod != 3 || !x64AllowedReg(reg) || reg == x64RDI || rm > 7 {
+			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d invalid VCVTTSD2SI (r=R%d xmm=%d)", ErrVerifyRejected, start, reg, rm)
+		}
+		inst.kind = x64KindClobberReg
+		inst.dst = reg
+		inst.clobMask = 1 << reg
+
+	// VCMPPD ymm, ymm, ymm, imm8 / VCMPSD xmm, xmm, xmm, imm8
+	case mmmmm == vexMap0F && w == 0 && op == 0xC2 && ((l == 1 && pp == vexPP66) || (l == 0 && pp == vexPPF2)):
+		if pos+6 > len(code)-1 {
+			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d truncated VCMPPD/VCMPSD", ErrVerifyRejected, start)
+		}
+		pred := code[pos+5]
+		end = pos + 6
+		okPred := pred == 0 || pred == 1 || pred == 2 || pred == 4 || pred == 13 || pred == 14
+		if mod != 3 || reg > 7 || vvvv > 7 || rm > 7 || !okPred {
+			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d invalid VCMPPD/VCMPSD (d=%d v=%d m=%d pred=%d)", ErrVerifyRejected, start, reg, vvvv, rm, pred)
+		}
+
+	// VCVTSI2SD xmm, xmm, r64
+	case mmmmm == vexMap0F && w == 1 && l == 0 && pp == vexPPF2 && op == 0x2A:
+		if mod != 3 || reg > 7 || vvvv > 7 || !x64AllowedReg(rm) {
+			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d invalid VCVTSI2SD (d=%d v=%d r=R%d)", ErrVerifyRejected, start, reg, vvvv, rm)
+		}
+
+	// VEXTRACTF128 xd, ys, imm8
+	case mmmmm == vexMap0F3A && w == 0 && vvvv == 0 && l == 1 && pp == vexPP66 && op == 0x19:
+		if pos+6 > len(code)-1 {
+			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d truncated VEXTRACTF128", ErrVerifyRejected, start)
+		}
+		imm := code[pos+5]
+		end = pos + 6
+		if mod != 3 || reg > 7 || rm > 7 || imm > 1 {
+			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d invalid VEXTRACTF128 (s=%d d=%d imm=%d)", ErrVerifyRejected, start, reg, rm, imm)
+		}
+
+	// VMOVQ xmm, r64
+	case mmmmm == vexMap0F && w == 1 && vvvv == 0 && l == 0 && pp == vexPP66 && op == 0x6E:
+		if mod != 3 || reg > 7 || !x64AllowedReg(rm) {
+			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d invalid VMOVQ xmm=%d r64=R%d", ErrVerifyRejected, start, reg, rm)
+		}
+
+	// VMOVQ r64, xmm
+	case mmmmm == vexMap0F && w == 1 && vvvv == 0 && l == 0 && pp == vexPP66 && op == 0x7E:
+		if mod != 3 || reg > 7 || !x64AllowedReg(rm) || rm == x64RDI {
+			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d invalid VMOVQ r64=R%d xmm=%d", ErrVerifyRejected, start, rm, reg)
+		}
+		inst.kind = x64KindClobberReg
+		inst.dst = rm
+		inst.clobMask = 1 << rm
+
+	// VPBROADCASTQ ymm, xmm
+	case mmmmm == vexMap0F38 && w == 0 && vvvv == 0 && l == 1 && pp == vexPP66 && op == 0x59:
+		if mod != 3 || reg > 7 || rm > 7 {
+			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d invalid VPBROADCASTQ dst=%d src=%d", ErrVerifyRejected, start, reg, rm)
+		}
+
+	// VPADDQ, VPSUBQ, VPAND, VPOR, VPXOR
+	case mmmmm == vexMap0F && w == 0 && l == 1 && pp == vexPP66 &&
+		(op == 0xD4 || op == 0xFB || op == 0xDB || op == 0xEB || op == 0xEF):
+		if mod != 3 || reg > 7 || vvvv > 7 || rm > 7 {
+			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d AVX2 ALU uses forbidden YMM (d=%d v=%d m=%d)", ErrVerifyRejected, start, reg, vvvv, rm)
+		}
+
+	// VPCMPEQQ, VPCMPGTQ
+	case mmmmm == vexMap0F38 && w == 0 && l == 1 && pp == vexPP66 && (op == 0x29 || op == 0x37):
+		if mod != 3 || reg > 7 || vvvv > 7 || rm > 7 {
+			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d AVX2 CMP uses forbidden YMM (d=%d v=%d m=%d)", ErrVerifyRejected, start, reg, vvvv, rm)
+		}
+
+	// VPBLENDVB yd, yn, ym, imm8[7:4]
+	case mmmmm == vexMap0F3A && w == 0 && l == 1 && pp == vexPP66 && op == 0x4C:
+		if pos+6 > len(code)-1 {
+			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d truncated VPBLENDVB", ErrVerifyRejected, start)
+		}
+		imm := code[pos+5]
+		end = pos + 6
+		mask := imm >> 4
+		if mod != 3 || reg > 7 || vvvv > 7 || rm > 7 || mask > 7 || (imm&0x0F) != 0 {
+			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d invalid VPBLENDVB (d=%d v=%d m=%d mask=%d)", ErrVerifyRejected, start, reg, vvvv, rm, mask)
+		}
+
+	// VEXTRACTI128 xd, ys, imm8
+	case mmmmm == vexMap0F3A && w == 0 && vvvv == 0 && l == 1 && pp == vexPP66 && op == 0x39:
+		if pos+6 > len(code)-1 {
+			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d truncated VEXTRACTI128", ErrVerifyRejected, start)
+		}
+		imm := code[pos+5]
+		end = pos + 6
+		if mod != 3 || reg > 7 || rm > 7 || imm > 1 {
+			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d invalid VEXTRACTI128 (s=%d d=%d imm=%d)", ErrVerifyRejected, start, reg, rm, imm)
+		}
+
+	// VPUNPCKHQDQ xd, xn, xm
+	case mmmmm == vexMap0F && w == 0 && l == 0 && pp == vexPP66 && op == 0x6D:
+		if mod != 3 || reg > 7 || vvvv > 7 || rm > 7 {
+			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d invalid VPUNPCKHQDQ (d=%d v=%d m=%d)", ErrVerifyRejected, start, reg, vvvv, rm)
+		}
+
+	default:
+		return x64Inst{}, 0, fmt.Errorf("%w: pc=%d forbidden VEX3 opcode map=%d L=%d W=%d pp=%d op=%#02x", ErrVerifyRejected, start, mmmmm, l, w, pp, op)
+	}
+
+	inst.next = end
+	return inst, end, nil
 }

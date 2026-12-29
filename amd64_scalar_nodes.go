@@ -389,6 +389,12 @@ func (a *x64Asm) emitIntScalarNode(i int, n Node) (bool, error) {
 	case OpConstI64:
 		a.movImm64(x64RAX, n.Imm)
 		a.storeNode(i, x64RAX)
+	case OpParamI64:
+		if n.Imm < 0 || n.Imm >= MaxParams {
+			return false, ErrInvalidIR
+		}
+		a.loadDisp32(x64RAX, x64RDI, uint32(offParams+int(n.Imm)*8))
+		a.storeNode(i, x64RAX)
 	case OpNeg:
 		a.emitNeg(i, n)
 	case OpAbs:

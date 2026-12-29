@@ -1,5 +1,7 @@
 package exprjit
 
+import "fmt"
+
 const vexPPF2 uint8 = 3
 
 // VEX3 FP helpers (strictly XMM0..XMM7 / YMM0..YMM7).
@@ -251,36 +253,45 @@ func (a *x64Asm) emitF64Group(p *Program) (skipVal, skipGrpN, skipGrpR int) {
 	return skipVal, skipGrpN, skipGrpR
 }
 
-// EligibleForAMD64F64AVX2 reports whether vp can execute on the 4-wide float64
-// AVX2 fast path (YMM0..YMM7 only, zero spills).
-func (vp *VerifiedProgram) EligibleForAMD64F64AVX2() bool {
+func (vp *VerifiedProgram) amd64F64AVX2RejectReason() string {
 	if vp == nil {
-		return false
+		return "AMD64 F64 AVX2: nil program"
 	}
 	p := &vp.Program
 	if p.Sink != SinkSumF64 && p.Sink != SinkCount {
-		return false
+		sm, _ := LookupSinkMeta(p.Sink)
+		return fmt.Sprintf("AMD64 F64 AVX2: unsupported sink %s", sm.Name)
 	}
 	if len(p.Nodes) > 5 {
-		return false
+		return fmt.Sprintf("AMD64 F64 AVX2: %d nodes exceed 5-YMM register budget", len(p.Nodes))
 	}
 	for _, n := range p.Nodes {
 		switch n.Op {
-		case OpF64ColRef, OpF64Const, OpF64Add, OpF64Sub, OpF64Mul, OpF64Div,
+		case OpF64ColRef, OpF64Const, OpParamF64, OpF64Add, OpF64Sub, OpF64Mul, OpF64Div,
 			OpF64Eq, OpF64Ne, OpF64Lt, OpF64Le, OpF64Gt, OpF64Ge, OpAnd, OpOr:
+			if n.Op == OpParamF64 && (n.Imm < 0 || n.Imm >= MaxParams) {
+				return fmt.Sprintf("AMD64 F64 AVX2: param slot %d out of range", n.Imm)
+			}
 		default:
-			return false
+			m, _ := LookupOpMeta(n.Op)
+			return fmt.Sprintf("AMD64 F64 AVX2: unsupported op %s", m.Name)
 		}
 	}
-	return true
+	return ""
+}
+
+// EligibleForAMD64F64AVX2 reports whether vp can execute on the 4-wide float64
+// AVX2 fast path (YMM0..YMM7 only, zero spills).
+func (vp *VerifiedProgram) EligibleForAMD64F64AVX2() bool {
+	return vp.amd64F64AVX2RejectReason() == ""
 }
 
 // EmitAMD64F64AVX2 compiles an eligible NOT-NULL float64 program to 4-wide
 // AVX2 (YMM0..YMM4 = nodes, YMM5 = scratch, YMM6 = vSum, YMM7 = vCnt) with
 // a 1-row scalar tail and mandatory VZEROUPPER before RET.
 func (vp *VerifiedProgram) EmitAMD64F64AVX2() ([]byte, error) {
-	if !vp.EligibleForAMD64F64AVX2() {
-		return nil, ErrUnsupported
+	if reason := vp.amd64F64AVX2RejectReason(); reason != "" {
+		return nil, fmt.Errorf("%w: %s", ErrUnsupported, reason)
 	}
 	p := &vp.Program
 	nodes := p.Nodes
@@ -315,6 +326,10 @@ func (vp *VerifiedProgram) EmitAMD64F64AVX2() ([]byte, error) {
 			a.movImm64(x64RCX, n.Imm)
 			a.vmovqFromGPR(uint8(i), x64RCX)
 			a.vbroadcastsd(uint8(i), uint8(i))
+		} else if n.Op == OpParamF64 {
+			a.loadDisp32(x64RCX, x64RDI, uint32(offParams+int(n.Imm)*8))
+			a.vmovqFromGPR(uint8(i), x64RCX)
+			a.vbroadcastsd(uint8(i), uint8(i))
 		}
 	}
 
@@ -325,7 +340,7 @@ func (vp *VerifiedProgram) EmitAMD64F64AVX2() ([]byte, error) {
 		case OpF64ColRef:
 			a.loadDisp32(x64R9, x64RDI, offF64Cols+uint32(n.Col)*8)
 			a.vmovupdLoadSIB(yd, x64R9, x64RSI)
-		case OpF64Const:
+		case OpF64Const, OpParamF64:
 		case OpF64Add:
 			a.vaddpd(yd, uint8(n.A), uint8(n.B))
 		case OpF64Sub:
@@ -401,6 +416,9 @@ func (vp *VerifiedProgram) EmitAMD64F64AVX2() ([]byte, error) {
 			a.storeDisp32(x64R9, x64RCX, off)
 		case OpF64Const:
 			a.movImm64(x64RCX, n.Imm)
+			a.storeDisp32(x64R9, x64RCX, off)
+		case OpParamF64:
+			a.loadDisp32(x64RCX, x64RDI, uint32(offParams+int(n.Imm)*8))
 			a.storeDisp32(x64R9, x64RCX, off)
 		case OpF64Add, OpF64Sub, OpF64Mul, OpF64Div:
 			a.loadDisp32(x64RCX, x64R9, uint32(n.A)*8)

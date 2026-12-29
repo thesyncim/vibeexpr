@@ -12,6 +12,12 @@ func (a *x64Asm) emitF64Node(i int, n Node) error {
 	case OpF64Const:
 		a.movImm64(x64RAX, n.Imm)
 		a.storeNode(i, x64RAX)
+	case OpParamF64:
+		if n.Imm < 0 || n.Imm >= MaxParams {
+			return ErrInvalidIR
+		}
+		a.loadDisp32(x64RAX, x64RDI, uint32(offParams+int(n.Imm)*8))
+		a.storeNode(i, x64RAX)
 	case OpF64Neg:
 		a.loadNode(x64RAX, int(n.A))
 		a.movImm64(x64RCX, -1<<63)

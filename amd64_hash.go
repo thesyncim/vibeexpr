@@ -5,17 +5,15 @@ import (
 	"fmt"
 )
 
-// EmitAMD64Hash compiles a verified SinkHashGroupSum program into AMD64 machine
-// code with a bounded linear-probing loop (step < hashCap), verified by
-// VerifyAMD64HashCode. Uses caller-saved registers {RAX, RCX, RDX, RSI, RDI, R8..R11}.
+// EmitAMD64Hash compiles a verified SinkHashGroupSum or SinkHashGroupMinMaxSumCount
+// program into AMD64 machine code with a bounded linear-probing loop (step < hashCap),
+// verified by VerifyAMD64HashCode. Uses caller-saved registers {RAX, RCX, RDX, RSI, RDI, R8..R11}.
 func (vp *VerifiedProgram) EmitAMD64Hash() ([]byte, error) {
-	if vp == nil || vp.Program.Sink != SinkHashGroupSum {
+	if vp == nil || (vp.Program.Sink != SinkHashGroupSum && vp.Program.Sink != SinkHashGroupMinMaxSumCount) {
 		return nil, ErrInvalidIR
 	}
-	if vp.UsesF64 {
-		return nil, ErrUnsupported
-	}
 	p := &vp.Program
+	isMinMax := p.Sink == SinkHashGroupMinMaxSumCount
 	var a x64Asm
 
 	a.loadDisp32(x64R8, x64RDI, offRowCount)
@@ -28,12 +26,18 @@ func (vp *VerifiedProgram) EmitAMD64Hash() ([]byte, error) {
 	a.xorRR(x64R11, x64R11)
 
 	for i, n := range p.Nodes {
-		ok, err := a.emitIntScalarNode(i, n)
-		if err != nil {
-			return nil, err
-		}
-		if !ok {
-			return nil, ErrUnsupported
+		if vp.UsesF64 {
+			if err := a.emitF64Node(i, n); err != nil {
+				return nil, err
+			}
+		} else {
+			ok, err := a.emitIntScalarNode(i, n)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				return nil, ErrUnsupported
+			}
 		}
 	}
 
@@ -94,26 +98,62 @@ func (vp *VerifiedProgram) EmitAMD64Hash() ([]byte, error) {
 	a.storeDisp32(x64RDI, x64RAX, offHashOverflow)
 	jmpDone1 := a.jmpRel32()
 
-	// Empty slot: insert (key, val, count=1).
+	// Empty slot: insert (key, val, [min=val, max=val], count=1), increment HashGroups & record HashTouched.
 	a.patchRel32(emptyJmp, len(a.b))
 	a.loadDisp32(x64R9, x64RDI, offHashKeysPtr)
 	a.storeIdx8(x64R9, x64R11, x64RCX)
 	a.loadNode(x64RAX, p.ValueNode)
 	a.loadDisp32(x64R9, x64RDI, offHashSumsPtr)
 	a.storeIdx8(x64R9, x64R11, x64RAX)
+	if isMinMax {
+		a.loadDisp32(x64R9, x64RDI, offHashMinsPtr)
+		a.storeIdx8(x64R9, x64R11, x64RAX)
+		a.loadDisp32(x64R9, x64RDI, offHashMaxsPtr)
+		a.storeIdx8(x64R9, x64R11, x64RAX)
+	}
 	a.movImm64(x64RAX, 1)
 	a.loadDisp32(x64R9, x64RDI, offHashCountsPtr)
 	a.storeIdx8(x64R9, x64R11, x64RAX)
+	// HashGroups++
+	a.loadDisp32(x64RAX, x64RDI, offHashGroups)
+	a.addImm1(x64RAX)
+	a.storeDisp32(x64RDI, x64RAX, offHashGroups)
+	// If HashTouchedPtr != 0 && HashTouchedLen < HashTouchedCap, write uint32(slot) to HashTouched[HashTouchedLen].
+	// Always increment HashTouchedLen on new slot insertion (matches EvalInterpreted overflow detection).
+	a.loadDisp32(x64RDX, x64RDI, offHashTouchedLen)
+	a.loadDisp32(x64R9, x64RDI, offHashTouchedPtr)
+	a.testRR(x64R9, x64R9)
+	skipHT1 := a.jccRel32(x64CondE)
+	a.loadDisp32(x64RAX, x64RDI, offHashTouchedCap)
+	a.cmpRR(x64RDX, x64RAX)
+	skipHT2 := a.jccRel32(x64CondAE)
+	a.storeWIdx4(x64R9, x64RDX, x64R11)
+	a.patchRel32(skipHT1, len(a.b))
+	a.patchRel32(skipHT2, len(a.b))
+	a.addImm1(x64RDX)
+	a.storeDisp32(x64RDI, x64RDX, offHashTouchedLen)
 	a.emitIncOutCount()
 	jmpDone2 := a.jmpRel32()
 
-	// Match: HashSums[slot] += val; HashCounts[slot]++; OutCount++.
+	// Match: HashSums[slot] += val; [update Min/Max]; HashCounts[slot]++; OutCount++.
 	a.patchRel32(matchJmp, len(a.b))
 	a.loadNode(x64RAX, p.ValueNode)
 	a.loadDisp32(x64R9, x64RDI, offHashSumsPtr)
 	a.loadIdx8(x64RDX, x64R9, x64R11)
 	a.addRR(x64RDX, x64RAX)
 	a.storeIdx8(x64R9, x64R11, x64RDX)
+	if isMinMax {
+		a.loadDisp32(x64R9, x64RDI, offHashMinsPtr)
+		a.loadIdx8(x64RDX, x64R9, x64R11)
+		a.cmpRR(x64RAX, x64RDX)
+		a.cmovCC(x64CondL, x64RDX, x64RAX)
+		a.storeIdx8(x64R9, x64R11, x64RDX)
+		a.loadDisp32(x64R9, x64RDI, offHashMaxsPtr)
+		a.loadIdx8(x64RDX, x64R9, x64R11)
+		a.cmpRR(x64RAX, x64RDX)
+		a.cmovCC(x64CondG, x64RDX, x64RAX)
+		a.storeIdx8(x64R9, x64R11, x64RDX)
+	}
 	a.loadDisp32(x64R9, x64RDI, offHashCountsPtr)
 	a.loadIdx8(x64RAX, x64R9, x64R11)
 	a.addImm1(x64RAX)
@@ -133,6 +173,9 @@ func (vp *VerifiedProgram) EmitAMD64Hash() ([]byte, error) {
 	a.patchRel32(back, loopHead)
 
 	a.patchRel32(earlyRet, len(a.b))
+	if vp.UsesF64 {
+		a.vzeroupper()
+	}
 	a.emit(0xC3)
 
 	return a.finalize(VerifyAMD64HashCode, "amd64-hash")
@@ -156,6 +199,7 @@ func VerifyAMD64HashCode(code []byte) error {
 		offsetToIdx[i] = -1
 	}
 	var insts []x64Inst
+	usesAVX2 := false
 	prevIncRSI, prevCmpRSI := -1, -1
 	prevIncR10, prevCmpR10 := -1, -1
 	rdxIsCap := false
@@ -167,6 +211,27 @@ func VerifyAMD64HashCode(code []byte) error {
 		validTarget[start] = true
 		offsetToIdx[start] = len(insts)
 		b0 := code[pos]
+		if b0 == 0xC5 {
+			if pos+3 > len(code)-1 || code[pos+1] != x64VZeroUpperB1 || code[pos+2] != x64VZeroUpperB2 {
+				return fmt.Errorf("%w: pc=%d forbidden VEX2 instruction", ErrVerifyRejected, start)
+			}
+			insts = append(insts, x64Inst{pc: start, next: pos + 3, kind: x64KindVZeroUpper})
+			pos += 3
+			continue
+		}
+		if b0 == 0xC4 {
+			inst, end, err := decodeX64VEX3(code, pos)
+			if err != nil {
+				return err
+			}
+			usesAVX2 = true
+			if (inst.clobMask & (1 << x64RDX)) != 0 {
+				rdxIsCap = false
+			}
+			insts = append(insts, inst)
+			pos = end
+			continue
+		}
 		if b0 == 0xE9 {
 			if pos+5 > len(code) {
 				return fmt.Errorf("%w: pc=%d truncated JMP", ErrVerifyRejected, start)
@@ -397,7 +462,7 @@ func VerifyAMD64HashCode(code []byte) error {
 				sib := code[pos]
 				pos++
 				base, idx, scale := (rexB<<3)|(sib&7), (rexX<<3)|((sib>>3)&7), sib>>6
-				if base != x64R9 || !x64AllowedReg(idx) || scale != 3 {
+				if base != x64R9 || !x64AllowedReg(idx) || (scale != 2 && scale != 3) {
 					return fmt.Errorf("%w: pc=%d forbidden SIB", ErrVerifyRejected, start)
 				}
 				inst.kind, inst.src = x64KindDerefSIB, base
@@ -418,6 +483,15 @@ func VerifyAMD64HashCode(code []byte) error {
 		}
 		inst.next = pos
 		insts = append(insts, inst)
+	}
+
+	if usesAVX2 {
+		if len(code) < 4 ||
+			code[len(code)-4] != x64VZeroUpperB0 ||
+			code[len(code)-3] != x64VZeroUpperB1 ||
+			code[len(code)-2] != x64VZeroUpperB2 {
+			return fmt.Errorf("%w: AVX2 hash stream missing mandatory VZEROUPPER before RET", ErrVerifyRejected)
+		}
 	}
 
 	retPC := len(code) - 1

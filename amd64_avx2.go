@@ -1,6 +1,9 @@
 package exprjit
 
 import (
+	"fmt"
+	"math"
+
 	"golang.org/x/sys/cpu"
 )
 
@@ -58,6 +61,12 @@ func (a *x64Asm) vmovqToGPR(rd, xs uint8) {
 	a.emit(0x7E, modrm(3, xs, rd))
 }
 
+// vmovmskpd emits VMOVMSKPD r32/r64, ymm (extracts sign bit of each 64-bit lane into bits 0..3).
+func (a *x64Asm) vmovmskpd(rd, ym uint8) {
+	a.vex3(vexMap0F, 0, 0, 1, vexPP66, rd, 0, ym)
+	a.emit(0x50, modrm(3, rd, ym))
+}
+
 // vpbroadcastq emits VPBROADCASTQ ymm, xmm.
 func (a *x64Asm) vpbroadcastq(yd, xm uint8) {
 	a.vex3(vexMap0F38, 0, 0, 1, vexPP66, yd, 0, xm)
@@ -111,38 +120,58 @@ func (a *x64Asm) vpunpckhqdq128(xd, xn, xm uint8) {
 	a.emit(0x6D, modrm(3, xd, xm))
 }
 
-// EligibleForAMD64AVX2 reports whether vp can execute on the 4-wide AVX2
-// YMM0..YMM7 zero-spill fast path.
-func (vp *VerifiedProgram) EligibleForAMD64AVX2() bool {
+func (vp *VerifiedProgram) amd64AVX2RejectReason() string {
 	if vp == nil {
-		return false
+		return "AMD64 AVX2: nil program"
 	}
 	p := &vp.Program
-	if p.Sink != SinkCount && p.Sink != SinkSumI64 {
-		return false
+	maxNodes := 5
+	switch p.Sink {
+	case SinkCount, SinkSumI64, SinkFilterBitmask, SinkFilterIndices:
+	case SinkMinMaxSumCount:
+		maxNodes = 4 // reserves YMM4=vMin and YMM5=vMax
+	default:
+		sm, _ := LookupSinkMeta(p.Sink)
+		return fmt.Sprintf("AMD64 AVX2: unsupported sink %s", sm.Name)
 	}
-	if len(p.Nodes) > 5 {
-		return false
+	if len(p.Nodes) > maxNodes {
+		return fmt.Sprintf("AMD64 AVX2: %d nodes exceed %d-YMM register budget for sink", len(p.Nodes), maxNodes)
 	}
 	for _, n := range p.Nodes {
 		switch n.Op {
-		case OpColRef, OpConstI64, OpNeg, OpAdd, OpSub, OpBitAnd, OpBitOr, OpBitXor,
+		case OpColRef, OpConstI64, OpParamI64, OpNeg, OpAdd, OpSub, OpBitAnd, OpBitOr, OpBitXor,
 			OpEq, OpNe, OpLt, OpLe, OpGt, OpGe, OpAnd, OpOr, OpNot, OpSelect,
 			OpIsDistinctFrom, OpCoalesce:
+			if n.Op == OpParamI64 && (n.Imm < 0 || n.Imm >= MaxParams) {
+				return fmt.Sprintf("AMD64 AVX2: param slot %d out of range", n.Imm)
+			}
 		default:
-			return false
+			m, _ := LookupOpMeta(n.Op)
+			return fmt.Sprintf("AMD64 AVX2: unsupported op %s", m.Name)
 		}
 	}
-	return true
+	return ""
+}
+
+// EligibleForAMD64AVX2 reports whether vp can execute on the 4-wide AVX2
+// YMM0..YMM7 zero-spill fast path.
+func (vp *VerifiedProgram) EligibleForAMD64AVX2() bool {
+	return vp.amd64AVX2RejectReason() == ""
 }
 
 // EmitAMD64AVX2 compiles an eligible NOT-NULL VerifiedProgram into a verified
-// 4-wide 64-bit AVX2 loop using strictly YMM0..YMM7 (YMM0..YMM4 = nodes,
-// YMM5 = scratch, YMM6 = vSum, YMM7 = vCnt) with a 1-row scalar tail and
-// mandatory VZEROUPPER before RET.
+// 4-wide 64-bit AVX2 loop using strictly YMM0..YMM7 with a 1-row scalar tail
+// and mandatory VZEROUPPER before RET.
+//
+// Register map:
+//   - SinkCount / SinkSumI64 / SinkFilterBitmask / SinkFilterIndices:
+//     YMM0..YMM4 = nodes, YMM5 = scratch, YMM6 = vSum, YMM7 = vCnt
+//   - SinkMinMaxSumCount:
+//     YMM0..YMM3 = nodes, YMM4 = vMin, YMM5 = vMax, YMM6 = vSum, YMM7 = scratch
+//     (count uses VMOVMSKPD + 4-bit popcount lookup in GPR).
 func (vp *VerifiedProgram) EmitAMD64AVX2() ([]byte, error) {
-	if !vp.EligibleForAMD64AVX2() {
-		return nil, ErrUnsupported
+	if reason := vp.amd64AVX2RejectReason(); reason != "" {
+		return nil, fmt.Errorf("%w: %s", ErrUnsupported, reason)
 	}
 	p := &vp.Program
 	nodes := p.Nodes
@@ -151,22 +180,30 @@ func (vp *VerifiedProgram) EmitAMD64AVX2() ([]byte, error) {
 	const (
 		rCnt uint8 = x64RAX
 		rSum uint8 = x64R10
-		yScr uint8 = 5
+		yMin uint8 = 4
+		yMax uint8 = 5
 		ySum uint8 = 6
-		yCnt uint8 = 7
 	)
+	isMinMax := p.Sink == SinkMinMaxSumCount
+	yScr := uint8(5)
+	yCnt := uint8(7)
+	if isMinMax {
+		yScr = 7
+	}
 
 	a.loadDisp32(x64R8, x64RDI, offRowCount)
 	a.testRR(x64R8, x64R8)
 	earlyRet := a.jccRel32(x64CondE)
 
 	a.loadDisp32(rCnt, x64RDI, offOutCount)
-	if p.Sink == SinkSumI64 {
+	if p.Sink == SinkSumI64 || isMinMax {
 		a.loadDisp32(rSum, x64RDI, offOutSum)
 	}
 	a.xorRR(x64RSI, x64RSI) // rowIdx = 0
-	a.vpxor(yCnt, yCnt, yCnt)
-	if p.Sink == SinkSumI64 {
+	if !isMinMax {
+		a.vpxor(yCnt, yCnt, yCnt)
+	}
+	if p.Sink == SinkSumI64 || isMinMax {
 		a.vpxor(ySum, ySum, ySum)
 	}
 
@@ -175,10 +212,23 @@ func (vp *VerifiedProgram) EmitAMD64AVX2() ([]byte, error) {
 	a.cmpRR(x64R8, x64R9)
 	skipVec := a.jccRel32(x64CondL)
 
-	// Pre-broadcast OpConstI64 nodes into their permanent YMM0..YMM4 slots.
+	if isMinMax {
+		a.movImm64(x64RCX, math.MaxInt64)
+		a.vmovqFromGPR(yMin, x64RCX)
+		a.vpbroadcastq(yMin, yMin)
+		a.movImm64(x64RCX, math.MinInt64)
+		a.vmovqFromGPR(yMax, x64RCX)
+		a.vpbroadcastq(yMax, yMax)
+	}
+
+	// Pre-broadcast OpConstI64 and OpParamI64 nodes into their permanent YMM slots.
 	for i, n := range nodes {
 		if n.Op == OpConstI64 {
 			a.movImm64(x64RCX, n.Imm)
+			a.vmovqFromGPR(uint8(i), x64RCX)
+			a.vpbroadcastq(uint8(i), uint8(i))
+		} else if n.Op == OpParamI64 {
+			a.loadDisp32(x64RCX, x64RDI, uint32(offParams+int(n.Imm)*8))
 			a.vmovqFromGPR(uint8(i), x64RCX)
 			a.vpbroadcastq(uint8(i), uint8(i))
 		}
@@ -191,7 +241,7 @@ func (vp *VerifiedProgram) EmitAMD64AVX2() ([]byte, error) {
 		case OpColRef:
 			a.loadDisp32(x64R9, x64RDI, offCols+uint32(n.Col)*8)
 			a.vmovdquLoadSIB(yd, x64R9, x64RSI)
-		case OpConstI64:
+		case OpConstI64, OpParamI64:
 			// Already broadcast before loop entry.
 		case OpNeg:
 			a.vpxor(yScr, yScr, yScr)
@@ -237,19 +287,118 @@ func (vp *VerifiedProgram) EmitAMD64AVX2() ([]byte, error) {
 		}
 	}
 
-	if p.FilterNode >= 0 {
-		yf := uint8(p.FilterNode)
-		// True lanes hold -1, so subtracting adds +1 per matching row.
-		a.vpsubq(yCnt, yCnt, yf)
-		if p.Sink == SinkSumI64 {
-			a.vpand(yScr, yf, uint8(p.ValueNode))
-			a.vpaddq(ySum, ySum, yScr)
+	switch p.Sink {
+	case SinkCount, SinkSumI64:
+		if p.FilterNode >= 0 {
+			yf := uint8(p.FilterNode)
+			// True lanes hold -1, so subtracting adds +1 per matching row.
+			a.vpsubq(yCnt, yCnt, yf)
+			if p.Sink == SinkSumI64 {
+				a.vpand(yScr, yf, uint8(p.ValueNode))
+				a.vpaddq(ySum, ySum, yScr)
+			}
+		} else {
+			a.addImm8(rCnt, 4)
+			if p.Sink == SinkSumI64 {
+				a.vpaddq(ySum, ySum, uint8(p.ValueNode))
+			}
 		}
-	} else {
-		a.movImm64(x64RCX, 4)
-		a.addRR(rCnt, x64RCX)
-		if p.Sink == SinkSumI64 {
-			a.vpaddq(ySum, ySum, uint8(p.ValueNode))
+
+	case SinkMinMaxSumCount:
+		yv := uint8(p.ValueNode)
+		if p.FilterNode >= 0 {
+			yf := uint8(p.FilterNode)
+			// Signed min: if (match && val < vMin) vMin = val
+			a.vpcmpgtq(yScr, yMin, yv)
+			a.vpand(yScr, yScr, yf)
+			a.vpblendvb(yMin, yMin, yv, yScr)
+			// Signed max: if (match && val > vMax) vMax = val
+			a.vpcmpgtq(yScr, yv, yMax)
+			a.vpand(yScr, yScr, yf)
+			a.vpblendvb(yMax, yMax, yv, yScr)
+			// Masked sum
+			a.vpand(yScr, yf, yv)
+			a.vpaddq(ySum, ySum, yScr)
+			// Count via VMOVMSKPD + 4-bit popcount table (0x4332322132212110)
+			a.vmovmskpd(x64RDX, yf)
+			a.movRR(x64RCX, x64RDX)
+			a.shlImm(x64RCX, 2)
+			a.movImm64(x64R11, 0x4332322132212110)
+			a.shrCL(x64R11)
+			a.movImm64(x64RCX, 0xF)
+			a.andRR(x64R11, x64RCX)
+			a.addRR(rCnt, x64R11)
+		} else {
+			a.vpcmpgtq(yScr, yMin, yv)
+			a.vpblendvb(yMin, yMin, yv, yScr)
+			a.vpcmpgtq(yScr, yv, yMax)
+			a.vpblendvb(yMax, yMax, yv, yScr)
+			a.vpaddq(ySum, ySum, yv)
+			a.addImm8(rCnt, 4)
+		}
+
+	case SinkFilterBitmask:
+		if p.FilterNode >= 0 {
+			yf := uint8(p.FilterNode)
+			a.vpsubq(yCnt, yCnt, yf)
+			a.vmovmskpd(x64RDX, yf)
+			a.testRR(x64RDX, x64RDX)
+			skipBM := a.jccRel32(x64CondE)
+			a.movRR(x64RCX, x64RSI)
+			a.shlCL(x64RDX)
+			a.movRR(x64RCX, x64RSI)
+			a.shrImm(x64RCX, 6)
+			a.loadDisp32(x64R9, x64RDI, offOutBitmaskPtr)
+			a.loadIdx8(x64R11, x64R9, x64RCX)
+			a.orRR(x64R11, x64RDX)
+			a.storeIdx8(x64R9, x64RCX, x64R11)
+			a.patchRel32(skipBM, len(a.b))
+		} else {
+			a.addImm8(rCnt, 4)
+			a.movImm64(x64RDX, 0xF)
+			a.movRR(x64RCX, x64RSI)
+			a.shlCL(x64RDX)
+			a.movRR(x64RCX, x64RSI)
+			a.shrImm(x64RCX, 6)
+			a.loadDisp32(x64R9, x64RDI, offOutBitmaskPtr)
+			a.loadIdx8(x64R11, x64R9, x64RCX)
+			a.orRR(x64R11, x64RDX)
+			a.storeIdx8(x64R9, x64RCX, x64R11)
+		}
+
+	case SinkFilterIndices:
+		if p.FilterNode >= 0 {
+			yf := uint8(p.FilterNode)
+			a.vmovmskpd(x64RDX, yf)
+			a.testRR(x64RDX, x64RDX)
+			skipEmit := a.jccRel32(x64CondE)
+			a.loadDisp32(x64R9, x64RDI, offOutIndices)
+			a.loadDisp32(x64RCX, x64RDI, offRowBase)
+			a.addRR(x64RCX, x64RSI)
+			for lane := range 4 {
+				a.movImm64(x64R11, 1)
+				a.andRR(x64R11, x64RDX)
+				skipLane := a.jccRel32(x64CondE)
+				a.storeWIdx4(x64R9, rCnt, x64RCX)
+				a.addImm1(rCnt)
+				a.patchRel32(skipLane, len(a.b))
+				if lane < 3 {
+					a.shrImm(x64RDX, 1)
+					a.addImm1(x64RCX)
+				}
+			}
+			a.patchRel32(skipEmit, len(a.b))
+		} else {
+			a.loadDisp32(x64R9, x64RDI, offOutIndices)
+			a.loadDisp32(x64RCX, x64RDI, offRowBase)
+			a.addRR(x64RCX, x64RSI)
+			for lane := range 4 {
+				a.storeWIdx4(x64R9, rCnt, x64RCX)
+				a.addImm1(rCnt)
+				if lane < 3 {
+					a.addImm1(x64RCX)
+				}
+			}
 		}
 	}
 
@@ -261,18 +410,68 @@ func (vp *VerifiedProgram) EmitAMD64AVX2() ([]byte, error) {
 	backVec := a.jccRel32(x64CondL)
 	a.patchRel32(backVec, vecHead)
 
-	// Horizontal reduce 4x64-bit lanes of yCnt (and ySum) using yScr.
+	// Horizontal reduce 4x64-bit lanes of yCnt / ySum using yScr.
 	reduceYMM := func(srcY, dstGPR uint8) {
-		a.vextracti128(yScr, srcY, 1) // yScr.lo128 = srcY.hi128
-		a.vpaddq(srcY, srcY, yScr)    // low 2 lanes hold pair sums
+		a.vextracti128(yScr, srcY, 1)
+		a.vpaddq(srcY, srcY, yScr)
 		a.vpunpckhqdq128(yScr, srcY, srcY)
 		a.vpaddq(srcY, srcY, yScr)
 		a.vmovqToGPR(x64RCX, srcY)
 		a.addRR(dstGPR, x64RCX)
 	}
-	reduceYMM(yCnt, rCnt)
-	if p.Sink == SinkSumI64 {
+	if !isMinMax && (p.Sink == SinkCount || p.Sink == SinkSumI64 || p.Sink == SinkFilterBitmask) {
+		reduceYMM(yCnt, rCnt)
+	}
+	if p.Sink == SinkSumI64 || isMinMax {
 		reduceYMM(ySum, rSum)
+	}
+	if isMinMax {
+		// Merge vector min/max only if at least one row matched in the vector loop.
+		a.loadDisp32(x64RCX, x64RDI, offOutCount)
+		a.cmpRR(rCnt, x64RCX)
+		noVecMatch := a.jccRel32(x64CondE)
+
+		reduceMinMax4 := func(srcY, dst, tmp uint8, isMax bool) {
+			cond := x64CondL
+			if isMax {
+				cond = x64CondG
+			}
+			a.vmovqToGPR(dst, srcY)
+			a.vpunpckhqdq128(yScr, srcY, srcY)
+			a.vmovqToGPR(tmp, yScr)
+			a.cmpRR(tmp, dst)
+			a.cmovCC(cond, dst, tmp)
+			a.vextracti128(yScr, srcY, 1)
+			a.vmovqToGPR(tmp, yScr)
+			a.cmpRR(tmp, dst)
+			a.cmovCC(cond, dst, tmp)
+			a.vpunpckhqdq128(yScr, yScr, yScr)
+			a.vmovqToGPR(tmp, yScr)
+			a.cmpRR(tmp, dst)
+			a.cmovCC(cond, dst, tmp)
+		}
+		reduceMinMax4(yMin, x64R11, x64RCX, false)
+		reduceMinMax4(yMax, x64RDX, x64RCX, true)
+
+		a.loadDisp32(x64RCX, x64RDI, offHasMin)
+		a.testRR(x64RCX, x64RCX)
+		hasInit := a.jccRel32(x64CondNE)
+		a.storeDisp32(x64RDI, x64R11, offOutMin)
+		a.storeDisp32(x64RDI, x64RDX, offOutMax)
+		a.movImm64(x64RCX, 1)
+		a.storeDisp32(x64RDI, x64RCX, offHasMin)
+		doneMM := a.jmpRel32()
+		a.patchRel32(hasInit, len(a.b))
+		a.loadDisp32(x64RCX, x64RDI, offOutMin)
+		a.cmpRR(x64R11, x64RCX)
+		a.cmovCC(x64CondL, x64RCX, x64R11)
+		a.storeDisp32(x64RDI, x64RCX, offOutMin)
+		a.loadDisp32(x64RCX, x64RDI, offOutMax)
+		a.cmpRR(x64RDX, x64RCX)
+		a.cmovCC(x64CondG, x64RCX, x64RDX)
+		a.storeDisp32(x64RDI, x64RCX, offOutMax)
+		a.patchRel32(doneMM, len(a.b))
+		a.patchRel32(noVecMatch, len(a.b))
 	}
 	a.patchRel32(skipVec, len(a.b))
 
@@ -294,6 +493,9 @@ func (vp *VerifiedProgram) EmitAMD64AVX2() ([]byte, error) {
 			a.storeDisp32(x64R9, x64RCX, off)
 		case OpConstI64:
 			a.movImm64(x64RCX, n.Imm)
+			a.storeDisp32(x64R9, x64RCX, off)
+		case OpParamI64:
+			a.loadDisp32(x64RCX, x64RDI, uint32(offParams+int(n.Imm)*8))
 			a.storeDisp32(x64R9, x64RCX, off)
 		case OpNeg:
 			a.loadDisp32(x64RCX, x64R9, uint32(n.A)*8)
@@ -361,21 +563,101 @@ func (vp *VerifiedProgram) EmitAMD64AVX2() ([]byte, error) {
 			a.storeDisp32(x64R9, x64R11, off)
 		}
 	}
-	if p.FilterNode >= 0 {
-		a.loadDisp32(x64RCX, x64R9, uint32(p.FilterNode)*8)
-		a.subRR(rCnt, x64RCX)
-		if p.Sink == SinkSumI64 {
-			a.loadDisp32(x64RDX, x64R9, uint32(p.ValueNode)*8)
-			a.andRR(x64RDX, x64RCX)
-			a.addRR(rSum, x64RDX)
+
+	switch p.Sink {
+	case SinkCount, SinkSumI64:
+		if p.FilterNode >= 0 {
+			a.loadDisp32(x64RCX, x64R9, uint32(p.FilterNode)*8)
+			a.subRR(rCnt, x64RCX)
+			if p.Sink == SinkSumI64 {
+				a.loadDisp32(x64RDX, x64R9, uint32(p.ValueNode)*8)
+				a.andRR(x64RDX, x64RCX)
+				a.addRR(rSum, x64RDX)
+			}
+		} else {
+			a.addImm8(rCnt, 1)
+			if p.Sink == SinkSumI64 {
+				a.loadDisp32(x64RDX, x64R9, uint32(p.ValueNode)*8)
+				a.addRR(rSum, x64RDX)
+			}
 		}
-	} else {
+
+	case SinkMinMaxSumCount:
+		skipTailMM := -1
+		if p.FilterNode >= 0 {
+			a.loadDisp32(x64RCX, x64R9, uint32(p.FilterNode)*8)
+			a.testRR(x64RCX, x64RCX)
+			skipTailMM = a.jccRel32(x64CondE)
+		}
+		a.loadDisp32(x64RDX, x64R9, uint32(p.ValueNode)*8)
+		a.addRR(rSum, x64RDX)
+		a.loadDisp32(x64RCX, x64RDI, offHasMin)
+		a.testRR(x64RCX, x64RCX)
+		hasInit := a.jccRel32(x64CondNE)
+		a.storeDisp32(x64RDI, x64RDX, offOutMin)
+		a.storeDisp32(x64RDI, x64RDX, offOutMax)
+		a.movImm64(x64RCX, 1)
+		a.storeDisp32(x64RDI, x64RCX, offHasMin)
+		doneMM := a.jmpRel32()
+		a.patchRel32(hasInit, len(a.b))
+		a.loadDisp32(x64RCX, x64RDI, offOutMin)
+		a.cmpRR(x64RDX, x64RCX)
+		a.cmovCC(x64CondL, x64RCX, x64RDX)
+		a.storeDisp32(x64RDI, x64RCX, offOutMin)
+		a.loadDisp32(x64RCX, x64RDI, offOutMax)
+		a.cmpRR(x64RDX, x64RCX)
+		a.cmovCC(x64CondG, x64RCX, x64RDX)
+		a.storeDisp32(x64RDI, x64RCX, offOutMax)
+		a.patchRel32(doneMM, len(a.b))
 		a.addImm8(rCnt, 1)
-		if p.Sink == SinkSumI64 {
-			a.loadDisp32(x64RDX, x64R9, uint32(p.ValueNode)*8)
-			a.addRR(rSum, x64RDX)
+		if skipTailMM >= 0 {
+			a.patchRel32(skipTailMM, len(a.b))
+		}
+
+	case SinkFilterBitmask:
+		skipTailBM := -1
+		if p.FilterNode >= 0 {
+			a.loadDisp32(x64RCX, x64R9, uint32(p.FilterNode)*8)
+			a.testRR(x64RCX, x64RCX)
+			skipTailBM = a.jccRel32(x64CondE)
+		}
+		a.movRR(x64R11, x64R9)
+		a.loadDisp32(x64R9, x64RDI, offOutBitmaskPtr)
+		a.movRR(x64RCX, x64RSI)
+		a.shrImm(x64RCX, 6)
+		a.loadIdx8(x64RDX, x64R9, x64RCX)
+		a.movImm64(x64R10, 1)
+		a.movRR(x64RCX, x64RSI)
+		a.shlCL(x64R10)
+		a.orRR(x64RDX, x64R10)
+		a.movRR(x64RCX, x64RSI)
+		a.shrImm(x64RCX, 6)
+		a.storeIdx8(x64R9, x64RCX, x64RDX)
+		a.movRR(x64R9, x64R11)
+		a.addImm8(rCnt, 1)
+		if skipTailBM >= 0 {
+			a.patchRel32(skipTailBM, len(a.b))
+		}
+
+	case SinkFilterIndices:
+		skipTailFI := -1
+		if p.FilterNode >= 0 {
+			a.loadDisp32(x64RCX, x64R9, uint32(p.FilterNode)*8)
+			a.testRR(x64RCX, x64RCX)
+			skipTailFI = a.jccRel32(x64CondE)
+		}
+		a.movRR(x64R11, x64R9)
+		a.loadDisp32(x64R9, x64RDI, offOutIndices)
+		a.loadDisp32(x64RCX, x64RDI, offRowBase)
+		a.addRR(x64RCX, x64RSI)
+		a.storeWIdx4(x64R9, rCnt, x64RCX)
+		a.movRR(x64R9, x64R11)
+		a.addImm8(rCnt, 1)
+		if skipTailFI >= 0 {
+			a.patchRel32(skipTailFI, len(a.b))
 		}
 	}
+
 	a.addImm8(x64RSI, 1)
 	a.cmpRR(x64RSI, x64R8)
 	backTail := a.jccRel32(x64CondL)
@@ -384,7 +666,7 @@ func (vp *VerifiedProgram) EmitAMD64AVX2() ([]byte, error) {
 
 	// Epilogue: store accumulators, mandatory VZEROUPPER, RET.
 	a.storeDisp32(x64RDI, rCnt, offOutCount)
-	if p.Sink == SinkSumI64 {
+	if p.Sink == SinkSumI64 || isMinMax {
 		a.storeDisp32(x64RDI, rSum, offOutSum)
 	}
 	a.patchRel32(earlyRet, len(a.b))

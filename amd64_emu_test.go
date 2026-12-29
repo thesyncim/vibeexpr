@@ -14,32 +14,37 @@ import (
 // emitted by EmitAMD64 and EmitAMD64NoNull on any host architecture (including
 // darwin/arm64), enforcing register-sandbox and memory-bounds invariants.
 const (
-	emuArgsBase       uint64 = 0x1000_0000
-	emuSpillBase      uint64 = 0x2000_0000
-	emuOutBase        uint64 = 0x3000_0000
-	emuGSumBase       uint64 = 0x4000_0000
-	emuGCntBase       uint64 = 0x5000_0000
-	emuGMinBase       uint64 = 0x5100_0000
-	emuGMaxBase       uint64 = 0x5200_0000
-	emuColsBase       uint64 = 0x6000_0000
-	emuNullBase       uint64 = 0x7000_0000
-	emuBitsetBase     uint64 = 0x7800_0000
-	emuF64ColsBase    uint64 = 0x8000_0000
-	emuHashKeysBase   uint64 = 0x9000_0000
-	emuHashSumsBase   uint64 = 0x9100_0000
-	emuHashCntsBase   uint64 = 0x9200_0000
-	emuOutI64Base     uint64 = 0x9300_0000
-	emuOutF64Base     uint64 = 0x9400_0000
-	emuOutNullsBase   uint64 = 0x9500_0000
-	emuOutBitmaskBase uint64 = 0x9600_0000
-	emuStride         uint64 = 0x0010_0000 // 1 MiB per column slot
+	emuArgsBase        uint64 = 0x1000_0000
+	emuSpillBase       uint64 = 0x2000_0000
+	emuOutBase         uint64 = 0x3000_0000
+	emuGSumBase        uint64 = 0x4000_0000
+	emuGCntBase        uint64 = 0x5000_0000
+	emuGMinBase        uint64 = 0x5100_0000
+	emuGMaxBase        uint64 = 0x5200_0000
+	emuColsBase        uint64 = 0x6000_0000
+	emuNullBase        uint64 = 0x7000_0000
+	emuBitsetBase      uint64 = 0x7800_0000
+	emuF64ColsBase     uint64 = 0x8000_0000
+	emuHashKeysBase    uint64 = 0x9000_0000
+	emuHashSumsBase    uint64 = 0x9100_0000
+	emuHashCntsBase    uint64 = 0x9200_0000
+	emuOutI64Base      uint64 = 0x9300_0000
+	emuOutF64Base      uint64 = 0x9400_0000
+	emuOutNullsBase    uint64 = 0x9500_0000
+	emuOutBitmaskBase  uint64 = 0x9600_0000
+	emuHashMinsBase    uint64 = 0x9700_0000
+	emuHashMaxsBase    uint64 = 0x9800_0000
+	emuHashTouchedBase uint64 = 0x9900_0000
+	emuMultiAggBase    uint64 = 0x9A00_0000
+	emuStride          uint64 = 0x0010_0000 // 1 MiB per column slot
 )
 
 type emuMem struct {
-	args  [batchArgsSize]byte
-	spill [MaxOps]int64
-	in    *EvalInput
-	p     *Program
+	args     [batchArgsSize]byte
+	spill    [MaxOps]int64
+	aggSlots [MaxAggs]multiAggSlot
+	in       *EvalInput
+	p        *Program
 }
 
 func (m *emuMem) readU64(addr uint64) (uint64, error) {
@@ -89,6 +94,17 @@ func (m *emuMem) readU64(addr uint64) (uint64, error) {
 		return uint64(m.in.HashSums[(addr-emuHashSumsBase)/8]), nil
 	case addr >= emuHashCntsBase && addr < emuHashCntsBase+uint64(len(m.in.HashCounts))*8:
 		return m.in.HashCounts[(addr-emuHashCntsBase)/8], nil
+	case addr >= emuHashMinsBase && addr < emuHashMinsBase+uint64(len(m.in.HashMins))*8:
+		return uint64(m.in.HashMins[(addr-emuHashMinsBase)/8]), nil
+	case addr >= emuHashMaxsBase && addr < emuHashMaxsBase+uint64(len(m.in.HashMaxs))*8:
+		return uint64(m.in.HashMaxs[(addr-emuHashMaxsBase)/8]), nil
+	case addr >= emuMultiAggBase && addr+8 <= emuMultiAggBase+MaxAggs*16:
+		off := addr - emuMultiAggBase
+		sl := m.aggSlots[off/16]
+		if (off % 16) == 0 {
+			return sl.Val, nil
+		}
+		return sl.Count, nil
 	case addr >= emuOutI64Base && addr < emuOutI64Base+uint64(len(m.in.OutI64))*8:
 		return uint64(m.in.OutI64[(addr-emuOutI64Base)/8]), nil
 	case addr >= emuOutF64Base && addr < emuOutF64Base+uint64(len(m.in.OutF64))*8:
@@ -130,6 +146,20 @@ func (m *emuMem) writeU64(addr, val uint64) error {
 	case addr >= emuHashCntsBase && addr < emuHashCntsBase+uint64(len(m.in.HashCounts))*8:
 		m.in.HashCounts[(addr-emuHashCntsBase)/8] = val
 		return nil
+	case addr >= emuHashMinsBase && addr < emuHashMinsBase+uint64(len(m.in.HashMins))*8:
+		m.in.HashMins[(addr-emuHashMinsBase)/8] = int64(val)
+		return nil
+	case addr >= emuHashMaxsBase && addr < emuHashMaxsBase+uint64(len(m.in.HashMaxs))*8:
+		m.in.HashMaxs[(addr-emuHashMaxsBase)/8] = int64(val)
+		return nil
+	case addr >= emuMultiAggBase && addr+8 <= emuMultiAggBase+MaxAggs*16:
+		off := addr - emuMultiAggBase
+		if (off % 16) == 0 {
+			m.aggSlots[off/16].Val = val
+		} else {
+			m.aggSlots[off/16].Count = val
+		}
+		return nil
 	case addr >= emuOutI64Base && addr < emuOutI64Base+uint64(len(m.in.OutI64))*8:
 		m.in.OutI64[(addr-emuOutI64Base)/8] = int64(val)
 		return nil
@@ -149,6 +179,10 @@ func (m *emuMem) writeU64(addr, val uint64) error {
 func (m *emuMem) writeU32(addr uint64, val uint32) error {
 	if addr >= emuOutBase && addr+4 <= emuOutBase+uint64(len(m.in.OutIndices))*4 && (addr-emuOutBase)%4 == 0 {
 		m.in.OutIndices[(addr-emuOutBase)/4] = val
+		return nil
+	}
+	if addr >= emuHashTouchedBase && addr+4 <= emuHashTouchedBase+uint64(len(m.in.HashTouched))*4 && (addr-emuHashTouchedBase)%4 == 0 {
+		m.in.HashTouched[(addr-emuHashTouchedBase)/4] = val
 		return nil
 	}
 	return fmt.Errorf("OOB write32 addr=%#x", addr)
@@ -203,11 +237,67 @@ func newEmuMem(p *Program, in *EvalInput, res *EvalResult) *emuMem {
 			put(offGroupMaxs, emuGMaxBase)
 		}
 	}
-	if p.Sink == SinkHashGroupSum && len(in.HashKeys) > 0 {
+	var f64ParamMask uint8
+	for i := range p.Nodes {
+		if p.Nodes[i].Op == OpParamF64 {
+			f64ParamMask |= 1 << uint8(p.Nodes[i].Imm)
+		}
+	}
+	for s := range MaxParams {
+		if (f64ParamMask & (1 << uint8(s))) != 0 {
+			put(offParams+s*8, math.Float64bits(in.ParamsF64[s]))
+		} else {
+			put(offParams+s*8, uint64(in.ParamsI64[s]))
+		}
+	}
+	if (p.Sink == SinkHashGroupSum || p.Sink == SinkHashGroupMinMaxSumCount) && len(in.HashKeys) > 0 {
 		put(offHashKeysPtr, emuHashKeysBase)
 		put(offHashSumsPtr, emuHashSumsBase)
 		put(offHashCountsPtr, emuHashCntsBase)
 		put(offHashCap, uint64(len(in.HashKeys)))
+		put(offHashGroups, res.HashGroups)
+		put(offHashTouchedLen, res.HashTouchedLen)
+		if len(in.HashTouched) > 0 {
+			put(offHashTouchedPtr, emuHashTouchedBase)
+			put(offHashTouchedCap, uint64(len(in.HashTouched)))
+		}
+		if p.Sink == SinkHashGroupMinMaxSumCount {
+			put(offHashMinsPtr, emuHashMinsBase)
+			put(offHashMaxsPtr, emuHashMaxsBase)
+		}
+	}
+	if p.Sink == SinkMultiAgg {
+		for ai, a := range p.Aggs {
+			ar := &res.AggResults[ai]
+			m.aggSlots[ai].Count = ar.Count
+			switch a.Op {
+			case AggSumI64:
+				m.aggSlots[ai].Val = uint64(ar.SumI64)
+			case AggMinI64:
+				m.aggSlots[ai].Val = uint64(ar.MinI64)
+				if !ar.HasVal {
+					m.aggSlots[ai].Count = 0
+				}
+			case AggMaxI64:
+				m.aggSlots[ai].Val = uint64(ar.MaxI64)
+				if !ar.HasVal {
+					m.aggSlots[ai].Count = 0
+				}
+			case AggSumF64:
+				m.aggSlots[ai].Val = math.Float64bits(ar.SumF64)
+			case AggMinF64:
+				m.aggSlots[ai].Val = math.Float64bits(ar.MinF64)
+				if !ar.HasVal {
+					m.aggSlots[ai].Count = 0
+				}
+			case AggMaxF64:
+				m.aggSlots[ai].Val = math.Float64bits(ar.MaxF64)
+				if !ar.HasVal {
+					m.aggSlots[ai].Count = 0
+				}
+			}
+		}
+		put(offMultiAggOutPtr, emuMultiAggBase)
 	}
 	if res.HashOverflow {
 		put(offHashOverflow, 1)
@@ -244,6 +334,35 @@ func (m *emuMem) syncResult(res *EvalResult) {
 	}
 	res.HasMin = get(offHasMin) != 0
 	res.HashOverflow = get(offHashOverflow) != 0
+	res.HashGroups = get(offHashGroups)
+	res.HashTouchedLen = get(offHashTouchedLen)
+	if m.p.Sink == SinkMultiAgg {
+		for ai, a := range m.p.Aggs {
+			ar := &res.AggResults[ai]
+			sl := m.aggSlots[ai]
+			ar.Count = sl.Count
+			switch a.Op {
+			case AggSumI64:
+				ar.SumI64 = int64(sl.Val)
+				ar.HasVal = sl.Count > 0
+			case AggMinI64:
+				ar.MinI64 = int64(sl.Val)
+				ar.HasVal = sl.Count > 0
+			case AggMaxI64:
+				ar.MaxI64 = int64(sl.Val)
+				ar.HasVal = sl.Count > 0
+			case AggSumF64:
+				ar.SumF64 = math.Float64frombits(sl.Val)
+				ar.HasVal = sl.Count > 0
+			case AggMinF64:
+				ar.MinF64 = math.Float64frombits(sl.Val)
+				ar.HasVal = sl.Count > 0
+			case AggMaxF64:
+				ar.MaxF64 = math.Float64frombits(sl.Val)
+				ar.HasVal = sl.Count > 0
+			}
+		}
+	}
 }
 
 type x64Flags struct{ zf, sf, of, cf bool }
@@ -387,6 +506,23 @@ func runAMD64Emu(code []byte, m *emuMem) error {
 				val := ymms[rm][0]
 				ymms[reg] = [4]uint64{val, val, val, val}
 				ymmDirty = true
+			case mmmmm == vexMap0F && w == 0 && vvvv == 0 && l == 1 && pp == vexPP66 && op == 0x50: // VMOVMSKPD r64/r32, ymm
+				if err := checkAllowed(reg); err != nil {
+					return err
+				}
+				if reg == x64RDI {
+					return fmt.Errorf("sandbox trap: VMOVMSKPD writes RDI at pc=%d", pc)
+				}
+				if err := checkYMM(rm); err != nil {
+					return err
+				}
+				var mask uint64
+				for lane := range 4 {
+					if (ymms[rm][lane] >> 63) != 0 {
+						mask |= 1 << uint(lane)
+					}
+				}
+				regs[reg] = mask
 			case mmmmm == vexMap0F && w == 0 && l == 1 && pp == vexPP66 &&
 				(op == 0x58 || op == 0x5C || op == 0x59 || op == 0x5E || op == 0x57 || op == 0x54): // VADDPD/VSUBPD/VMULPD/VDIVPD/VXORPD/VANDPD
 				if err := checkYMM(reg); err != nil {
@@ -1051,6 +1187,645 @@ func TestAMD64AVX2ExpandedOps(t *testing.T) {
 			mem.syncResult(&got)
 			if got != want {
 				t.Fatalf("%s rows=%d mismatch: got=%+v want=%+v", tc.name, rows, got, want)
+			}
+		}
+	}
+}
+
+func TestAMD64ParamsParity(t *testing.T) {
+	const maxRows = 65
+	var cols [MaxCols][]int64
+	var f64Cols [MaxCols][]float64
+	var nulls [MaxCols][]uint64
+	iEdges := []int64{math.MinInt64, -100, -1, 0, 1, 10, 42, math.MaxInt64}
+	fEdges := []float64{0.0, math.Copysign(0, -1), -3.5, 1.25, 10.0, math.Inf(-1), math.Inf(1), math.NaN()}
+	for c := range 3 {
+		cols[c] = make([]int64, maxRows)
+		f64Cols[c] = make([]float64, maxRows)
+		nulls[c] = make([]uint64, (maxRows+63)>>6)
+		for r := range maxRows {
+			cols[c][r] = iEdges[(r+c*3)%len(iEdges)]
+			f64Cols[c][r] = fEdges[(r+c*2)%len(fEdges)]
+			if (r+c)%7 == 0 {
+				nulls[c][r>>6] |= 1 << uint(r&63)
+			}
+		}
+	}
+	paramSets := []struct {
+		i [MaxParams]int64
+		f [MaxParams]float64
+	}{
+		{i: [MaxParams]int64{10, -5, 42, math.MinInt64, math.MaxInt64}, f: [MaxParams]float64{0, 1.5, -2.5, math.Inf(1)}},
+		{i: [MaxParams]int64{-1, 100, 0, 7, -99}, f: [MaxParams]float64{0, -0.5, 10.0, math.NaN()}},
+	}
+	rowCounts := []int{0, 1, 2, 3, 4, 5, 17, 65}
+
+	intProg := &Program{
+		NumCols:    2,
+		FilterNode: 2,
+		ValueNode:  4,
+		Sink:       SinkSumI64,
+		Nodes: []Node{
+			ColRef(0),
+			ParamI64(0),
+			Binary(OpGt, 0, 1),
+			ParamI64(1),
+			Binary(OpAdd, 0, 3),
+		},
+	}
+	vpI, err := VerifyIR(intProg)
+	if err != nil {
+		t.Fatalf("VerifyIR intProg: %v", err)
+	}
+	codeIScalar, err := vpI.EmitAMD64()
+	if err != nil {
+		t.Fatalf("EmitAMD64: %v", err)
+	}
+	codeINoNull, err := vpI.EmitAMD64NoNull()
+	if err != nil {
+		t.Fatalf("EmitAMD64NoNull: %v", err)
+	}
+	codeIAVX2, err := vpI.EmitAMD64AVX2()
+	if err != nil {
+		t.Fatalf("EmitAMD64AVX2: %v", err)
+	}
+	for psIdx, ps := range paramSets {
+		for _, rows := range rowCounts {
+			for _, withNulls := range []bool{false, true} {
+				in := EvalInput{RowCount: rows, Cols: cols, ParamsI64: ps.i}
+				if withNulls {
+					in.ColNulls[0] = nulls[0]
+				}
+				var want EvalResult
+				if err := EvalInterpreted(intProg, &in, &want); err != nil {
+					t.Fatalf("interp: %v", err)
+				}
+				codes := []struct {
+					name string
+					code []byte
+				}{{"scalar", codeIScalar}}
+				if !withNulls {
+					codes = append(codes, struct {
+						name string
+						code []byte
+					}{"nonull", codeINoNull}, struct {
+						name string
+						code []byte
+					}{"avx2", codeIAVX2})
+				}
+				for _, cc := range codes {
+					var got EvalResult
+					mem := newEmuMem(intProg, &in, &got)
+					if err := runAMD64Emu(cc.code, mem); err != nil {
+						t.Fatalf("intProg %s ps=%d rows=%d nulls=%v emu: %v", cc.name, psIdx, rows, withNulls, err)
+					}
+					mem.syncResult(&got)
+					if got != want {
+						t.Fatalf("intProg %s ps=%d rows=%d nulls=%v got=%+v want=%+v", cc.name, psIdx, rows, withNulls, got, want)
+					}
+				}
+			}
+		}
+	}
+
+	f64Prog := &Program{
+		NumCols:    1,
+		FilterNode: 2,
+		ValueNode:  4,
+		Sink:       SinkSumF64,
+		Nodes: []Node{
+			F64ColRef(0),
+			ParamF64(1),
+			Binary(OpF64Gt, 0, 1),
+			ParamF64(2),
+			Binary(OpF64Add, 0, 3),
+		},
+	}
+	vpF, err := VerifyIR(f64Prog)
+	if err != nil {
+		t.Fatalf("VerifyIR f64Prog: %v", err)
+	}
+	codeFScalar, err := vpF.EmitAMD64F64()
+	if err != nil {
+		t.Fatalf("EmitAMD64F64: %v", err)
+	}
+	codeFAVX2, err := vpF.EmitAMD64F64AVX2()
+	if err != nil {
+		t.Fatalf("EmitAMD64F64AVX2: %v", err)
+	}
+	for psIdx, ps := range paramSets {
+		for _, rows := range rowCounts {
+			for _, withNulls := range []bool{false, true} {
+				in := EvalInput{RowCount: rows, F64Cols: f64Cols, ParamsF64: ps.f}
+				if withNulls {
+					in.ColNulls[0] = nulls[0]
+				}
+				var want EvalResult
+				if err := EvalInterpreted(f64Prog, &in, &want); err != nil {
+					t.Fatalf("f64 interp: %v", err)
+				}
+				codes := []struct {
+					name string
+					code []byte
+				}{{"f64-scalar", codeFScalar}}
+				if !withNulls {
+					codes = append(codes, struct {
+						name string
+						code []byte
+					}{"f64-avx2", codeFAVX2})
+				}
+				for _, cc := range codes {
+					var got EvalResult
+					mem := newEmuMem(f64Prog, &in, &got)
+					if err := runAMD64Emu(cc.code, mem); err != nil {
+						t.Fatalf("f64Prog %s ps=%d rows=%d nulls=%v emu: %v", cc.name, psIdx, rows, withNulls, err)
+					}
+					mem.syncResult(&got)
+					if got.Count != want.Count || !f64BitsOrNaNEq(got.SumF64, want.SumF64) {
+						t.Fatalf("f64Prog %s ps=%d rows=%d nulls=%v got=%+v want=%+v", cc.name, psIdx, rows, withNulls, got, want)
+					}
+				}
+			}
+		}
+	}
+}
+
+func f64BitsOrNaNEq(a, b float64) bool {
+	if math.IsNaN(a) && math.IsNaN(b) {
+		return true
+	}
+	return math.Float64bits(a) == math.Float64bits(b)
+}
+
+func TestAMD64HashMinMaxAndTouched(t *testing.T) {
+	const maxRows = 65
+	var cols [MaxCols][]int64
+	var f64Cols [MaxCols][]float64
+	var nulls [MaxCols][]uint64
+	keys := []int64{0, 1, 2, -1, 100, math.MinInt64, math.MaxInt64, 1, 2, 0, 100}
+	vals := []int64{math.MaxInt64, -50, 0, math.MinInt64, 17, 42, -99, 100, -100, 1, 2}
+	for c := range 3 {
+		cols[c] = make([]int64, maxRows)
+		f64Cols[c] = make([]float64, maxRows)
+		nulls[c] = make([]uint64, (maxRows+63)>>6)
+	}
+	for r := range maxRows {
+		cols[0][r] = keys[r%len(keys)]
+		cols[1][r] = vals[r%len(vals)]
+		f64Cols[2][r] = float64(r%10) - 3.0
+		if r%9 == 0 {
+			nulls[0][r>>6] |= 1 << uint(r&63)
+		}
+		if r%11 == 0 {
+			nulls[1][r>>6] |= 1 << uint(r&63)
+		}
+	}
+
+	progs := []struct {
+		name string
+		p    *Program
+	}{
+		{
+			name: "hash_minmax_param_i64",
+			p: &Program{
+				NumCols:    2,
+				GroupCol:   0,
+				FilterNode: 3,
+				ValueNode:  1,
+				Sink:       SinkHashGroupMinMaxSumCount,
+				Nodes:      []Node{ColRef(0), ColRef(1), ParamI64(0), Binary(OpGe, 1, 2)},
+			},
+		},
+		{
+			name: "hash_minmax_param_f64",
+			p: &Program{
+				NumCols:    3,
+				GroupCol:   0,
+				FilterNode: 4,
+				ValueNode:  1,
+				Sink:       SinkHashGroupMinMaxSumCount,
+				Nodes:      []Node{ColRef(0), ColRef(1), F64ColRef(2), ParamF64(1), Binary(OpF64Gt, 2, 3)},
+			},
+		},
+		{
+			name: "hash_sum_touched",
+			p: &Program{
+				NumCols:    2,
+				GroupCol:   0,
+				FilterNode: -1,
+				ValueNode:  1,
+				Sink:       SinkHashGroupSum,
+				Nodes:      []Node{ColRef(0), ColRef(1)},
+			},
+		},
+	}
+
+	for _, tc := range progs {
+		vp, err := VerifyIR(tc.p)
+		if err != nil {
+			t.Fatalf("%s VerifyIR: %v", tc.name, err)
+		}
+		code, err := vp.EmitAMD64Hash()
+		if err != nil {
+			t.Fatalf("%s EmitAMD64Hash: %v", tc.name, err)
+		}
+		for _, rows := range []int{0, 1, 4, 17, 65} {
+			for _, touchedCap := range []int{0, 2, 64} {
+				for _, hashCap := range []int{4, 32} {
+					inA := EvalInput{
+						RowCount:    rows,
+						Cols:        cols,
+						F64Cols:     f64Cols,
+						ColNulls:    nulls,
+						ParamsI64:   [MaxParams]int64{-1000},
+						ParamsF64:   [MaxParams]float64{0, -1.5},
+						HashKeys:    make([]int64, hashCap),
+						HashSums:    make([]int64, hashCap),
+						HashCounts:  make([]uint64, hashCap),
+						HashMins:    make([]int64, hashCap),
+						HashMaxs:    make([]int64, hashCap),
+						HashTouched: make([]uint32, touchedCap),
+					}
+					inB := inA
+					inB.HashKeys = make([]int64, hashCap)
+					inB.HashSums = make([]int64, hashCap)
+					inB.HashCounts = make([]uint64, hashCap)
+					inB.HashMins = make([]int64, hashCap)
+					inB.HashMaxs = make([]int64, hashCap)
+					inB.HashTouched = make([]uint32, touchedCap)
+
+					var want, got EvalResult
+					if err := EvalInterpreted(tc.p, &inA, &want); err != nil {
+						t.Fatalf("%s interp: %v", tc.name, err)
+					}
+					mem := newEmuMem(tc.p, &inB, &got)
+					if err := runAMD64Emu(code, mem); err != nil {
+						t.Fatalf("%s rows=%d tcap=%d hcap=%d emu: %v", tc.name, rows, touchedCap, hashCap, err)
+					}
+					mem.syncResult(&got)
+					if got != want {
+						t.Fatalf("%s rows=%d tcap=%d hcap=%d res mismatch:\n got=%+v\nwant=%+v", tc.name, rows, touchedCap, hashCap, got, want)
+					}
+					if !slices.Equal(inB.HashKeys, inA.HashKeys) ||
+						!slices.Equal(inB.HashSums, inA.HashSums) ||
+						!slices.Equal(inB.HashCounts, inA.HashCounts) ||
+						!slices.Equal(inB.HashTouched, inA.HashTouched) {
+						t.Fatalf("%s rows=%d tcap=%d hcap=%d hash table mismatch", tc.name, rows, touchedCap, hashCap)
+					}
+					if tc.p.Sink == SinkHashGroupMinMaxSumCount &&
+						(!slices.Equal(inB.HashMins, inA.HashMins) || !slices.Equal(inB.HashMaxs, inA.HashMaxs)) {
+						t.Fatalf("%s rows=%d tcap=%d hcap=%d hash min/max mismatch", tc.name, rows, touchedCap, hashCap)
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestAMD64MultiAggParity(t *testing.T) {
+	const maxRows = 65
+	var cols [MaxCols][]int64
+	var f64Cols [MaxCols][]float64
+	var nulls [MaxCols][]uint64
+	iEdges := []int64{math.MinInt64, -50, -1, 0, 1, 17, math.MaxInt64}
+	fEdges := []float64{math.Copysign(0, -1), 0.0, -3.25, 2.5, 1e6, math.Inf(-1), math.Inf(1), math.NaN()}
+	for c := range 2 {
+		cols[c] = make([]int64, maxRows)
+		f64Cols[c] = make([]float64, maxRows)
+		nulls[c] = make([]uint64, (maxRows+63)>>6)
+		for r := range maxRows {
+			cols[c][r] = iEdges[(r+c*2)%len(iEdges)]
+			f64Cols[c][r] = fEdges[(r+c*3)%len(fEdges)]
+			if (r+c)%4 == 0 {
+				nulls[c][r>>6] |= 1 << uint(r&63)
+			}
+		}
+	}
+
+	p := &Program{
+		NumCols:    2,
+		FilterNode: -1,
+		ValueNode:  -1,
+		Sink:       SinkMultiAgg,
+		Nodes: []Node{
+			ColRef(0),
+			F64ColRef(1),
+			ParamI64(0),
+			Binary(OpAdd, 0, 2),
+			Unary(OpI64ToF64, 0),
+			ParamF64(1),
+			Binary(OpF64Add, 1, 5),
+		},
+		Aggs: []AggSpec{
+			{Op: AggCount, ValueNode: -1},
+			{Op: AggCount, ValueNode: 0},
+			{Op: AggSumI64, ValueNode: 3},
+			{Op: AggMinI64, ValueNode: 0},
+			{Op: AggMaxI64, ValueNode: 0},
+			{Op: AggSumF64, ValueNode: 6},
+			{Op: AggMinF64, ValueNode: 1},
+			{Op: AggMaxF64, ValueNode: 4},
+		},
+	}
+	vp, err := VerifyIR(p)
+	if err != nil {
+		t.Fatalf("VerifyIR: %v", err)
+	}
+	code, err := vp.EmitAMD64MultiAgg()
+	if err != nil {
+		t.Fatalf("EmitAMD64MultiAgg: %v", err)
+	}
+	allNull := make([]uint64, (maxRows+63)>>6)
+	for i := range allNull {
+		allNull[i] = ^uint64(0)
+	}
+	for _, rows := range []int{0, 1, 2, 3, 4, 5, 17, 65} {
+		for mode := range 3 {
+			in := EvalInput{
+				RowCount:  rows,
+				Cols:      cols,
+				F64Cols:   f64Cols,
+				ParamsI64: [MaxParams]int64{3},
+				ParamsF64: [MaxParams]float64{0, 1.5},
+			}
+			if mode == 1 {
+				in.ColNulls = nulls
+			} else if mode == 2 {
+				in.ColNulls[0] = allNull
+				in.ColNulls[1] = allNull
+			}
+			var want, got EvalResult
+			if err := EvalInterpreted(p, &in, &want); err != nil {
+				t.Fatalf("interp: %v", err)
+			}
+			mem := newEmuMem(p, &in, &got)
+			if err := runAMD64Emu(code, mem); err != nil {
+				t.Fatalf("rows=%d mode=%d emu: %v", rows, mode, err)
+			}
+			mem.syncResult(&got)
+			if got.Count != want.Count {
+				t.Fatalf("rows=%d mode=%d count got=%d want=%d", rows, mode, got.Count, want.Count)
+			}
+			for ai, a := range p.Aggs {
+				ga, wa := got.AggResults[ai], want.AggResults[ai]
+				if ga.Count != wa.Count || ga.HasVal != wa.HasVal {
+					t.Fatalf("rows=%d mode=%d agg[%d] op=%d count/hasVal got=(%d,%t) want=(%d,%t)", rows, mode, ai, a.Op, ga.Count, ga.HasVal, wa.Count, wa.HasVal)
+				}
+				switch a.Op {
+				case AggSumI64:
+					if ga.SumI64 != wa.SumI64 {
+						t.Fatalf("rows=%d mode=%d agg[%d] SumI64 got=%d want=%d", rows, mode, ai, ga.SumI64, wa.SumI64)
+					}
+				case AggMinI64:
+					if wa.HasVal && ga.MinI64 != wa.MinI64 {
+						t.Fatalf("rows=%d mode=%d agg[%d] MinI64 got=%d want=%d", rows, mode, ai, ga.MinI64, wa.MinI64)
+					}
+				case AggMaxI64:
+					if wa.HasVal && ga.MaxI64 != wa.MaxI64 {
+						t.Fatalf("rows=%d mode=%d agg[%d] MaxI64 got=%d want=%d", rows, mode, ai, ga.MaxI64, wa.MaxI64)
+					}
+				case AggSumF64:
+					if !f64BitsOrNaNEq(ga.SumF64, wa.SumF64) {
+						t.Fatalf("rows=%d mode=%d agg[%d] SumF64 got=%g want=%g", rows, mode, ai, ga.SumF64, wa.SumF64)
+					}
+				case AggMinF64:
+					if wa.HasVal && !f64BitsOrNaNEq(ga.MinF64, wa.MinF64) {
+						t.Fatalf("rows=%d mode=%d agg[%d] MinF64 got=%g want=%g", rows, mode, ai, ga.MinF64, wa.MinF64)
+					}
+				case AggMaxF64:
+					if wa.HasVal && !f64BitsOrNaNEq(ga.MaxF64, wa.MaxF64) {
+						t.Fatalf("rows=%d mode=%d agg[%d] MaxF64 got=%g want=%g", rows, mode, ai, ga.MaxF64, wa.MaxF64)
+					}
+				}
+			}
+		}
+	}
+}
+
+func TestAMD64AVX2NewSinks(t *testing.T) {
+	const maxRows = 65
+	var cols [MaxCols][]int64
+	edges := []int64{math.MinInt64, math.MinInt64 + 1, -100, -1, 0, 1, 10, 42, math.MaxInt64 - 1, math.MaxInt64}
+	for c := range 2 {
+		cols[c] = make([]int64, maxRows)
+		for r := range maxRows {
+			if r < len(edges) {
+				cols[c][r] = edges[(r+c*3)%len(edges)]
+			} else {
+				cols[c][r] = int64((r*37+c*13)%200) - 100
+			}
+		}
+	}
+	rowCounts := []int{0, 1, 2, 3, 4, 5, 17, 65}
+
+	progs := []struct {
+		name string
+		p    *Program
+	}{
+		{"minmax_unfiltered", &Program{NumCols: 1, FilterNode: -1, ValueNode: 0, Sink: SinkMinMaxSumCount, Nodes: []Node{ColRef(0)}}},
+		{"minmax_filtered_param", &Program{NumCols: 2, FilterNode: 2, ValueNode: 3, Sink: SinkMinMaxSumCount, Nodes: []Node{ColRef(0), ParamI64(0), Binary(OpGt, 0, 1), ColRef(1)}}},
+		{"minmax_all_filtered_out", &Program{NumCols: 1, FilterNode: 2, ValueNode: 0, Sink: SinkMinMaxSumCount, Nodes: []Node{ColRef(0), ConstI64(math.MaxInt64), Binary(OpGt, 0, 1)}}},
+		{"minmax_only_maxint64", &Program{NumCols: 1, FilterNode: 2, ValueNode: 0, Sink: SinkMinMaxSumCount, Nodes: []Node{ColRef(0), ConstI64(math.MaxInt64), Binary(OpEq, 0, 1)}}},
+		{"bitmask_filtered", &Program{NumCols: 2, FilterNode: 2, ValueNode: -1, Sink: SinkFilterBitmask, Nodes: []Node{ColRef(0), ParamI64(0), Binary(OpGe, 0, 1)}}},
+		{"bitmask_unfiltered", &Program{NumCols: 1, FilterNode: -1, ValueNode: -1, Sink: SinkFilterBitmask, Nodes: []Node{ColRef(0)}}},
+		{"indices_filtered", &Program{NumCols: 2, FilterNode: 2, ValueNode: -1, Sink: SinkFilterIndices, Nodes: []Node{ColRef(0), ParamI64(0), Binary(OpLt, 0, 1)}}},
+		{"indices_unfiltered", &Program{NumCols: 1, FilterNode: -1, ValueNode: -1, Sink: SinkFilterIndices, Nodes: []Node{ColRef(0)}}},
+	}
+
+	for _, tc := range progs {
+		vp, err := VerifyIR(tc.p)
+		if err != nil {
+			t.Fatalf("%s VerifyIR: %v", tc.name, err)
+		}
+		if !vp.EligibleForAMD64AVX2() {
+			t.Fatalf("%s expected EligibleForAMD64AVX2", tc.name)
+		}
+		code, err := vp.EmitAMD64AVX2()
+		if err != nil {
+			t.Fatalf("%s EmitAMD64AVX2: %v", tc.name, err)
+		}
+		for _, rows := range rowCounts {
+			nw := (rows + 63) >> 6
+			inA := EvalInput{RowCount: rows, RowBase: 17, Cols: cols, ParamsI64: [MaxParams]int64{5}}
+			inB := inA
+			if tc.p.Sink == SinkFilterBitmask && nw > 0 {
+				inA.OutBitmask = make([]uint64, nw)
+				inB.OutBitmask = make([]uint64, nw)
+			}
+			if tc.p.Sink == SinkFilterIndices && rows > 0 {
+				inA.OutIndices = make([]uint32, rows)
+				inB.OutIndices = make([]uint32, rows)
+			}
+			var want, got EvalResult
+			if err := EvalInterpreted(tc.p, &inA, &want); err != nil {
+				t.Fatalf("%s rows=%d interp: %v", tc.name, rows, err)
+			}
+			mem := newEmuMem(tc.p, &inB, &got)
+			if err := runAMD64Emu(code, mem); err != nil {
+				t.Fatalf("%s rows=%d emu: %v", tc.name, rows, err)
+			}
+			mem.syncResult(&got)
+			if got != want {
+				t.Fatalf("%s rows=%d mismatch: got=%+v want=%+v", tc.name, rows, got, want)
+			}
+			if tc.p.Sink == SinkFilterBitmask && !slices.Equal(inB.OutBitmask, inA.OutBitmask) {
+				t.Fatalf("%s rows=%d bitmask got=%#x want=%#x", tc.name, rows, inB.OutBitmask, inA.OutBitmask)
+			}
+			if tc.p.Sink == SinkFilterIndices && !slices.Equal(inB.OutIndices[:got.Count], inA.OutIndices[:want.Count]) {
+				t.Fatalf("%s rows=%d indices got=%v want=%v", tc.name, rows, inB.OutIndices[:got.Count], inA.OutIndices[:want.Count])
+			}
+		}
+	}
+
+	// Verify multi-morsel HasMin continuity for SinkMinMaxSumCount.
+	mmP := &Program{NumCols: 1, FilterNode: -1, ValueNode: 0, Sink: SinkMinMaxSumCount, Nodes: []Node{ColRef(0)}}
+	mmVP, _ := VerifyIR(mmP)
+	mmCode, err := mmVP.EmitAMD64AVX2()
+	if err != nil {
+		t.Fatalf("EmitAMD64AVX2 minmax: %v", err)
+	}
+	var wantM, gotM EvalResult
+	for _, slice := range [][]int64{{5, 2, 8, 1, 9}, {math.MinInt64, 3, 4, 5}, {100, math.MaxInt64, 0, -1, 7}} {
+		var c [MaxCols][]int64
+		c[0] = slice
+		in := EvalInput{RowCount: len(slice), Cols: c}
+		_ = EvalInterpreted(mmP, &in, &wantM)
+		mem := newEmuMem(mmP, &in, &gotM)
+		if err := runAMD64Emu(mmCode, mem); err != nil {
+			t.Fatalf("multi-morsel emu: %v", err)
+		}
+		mem.syncResult(&gotM)
+	}
+	if gotM != wantM {
+		t.Fatalf("multi-morsel mismatch: got=%+v want=%+v", gotM, wantM)
+	}
+
+	// Verify descriptive SIMDRejectReason errors.
+	hashP := &Program{NumCols: 2, GroupCol: 0, FilterNode: -1, ValueNode: 1, Sink: SinkHashGroupSum, Nodes: []Node{ColRef(0), ColRef(1)}}
+	hashVP, _ := VerifyIR(hashP)
+	if _, err := hashVP.EmitAMD64AVX2(); err == nil || err.Error() == ErrUnsupported.Error() {
+		t.Fatalf("expected descriptive EmitAMD64AVX2 rejection, got %v", err)
+	}
+	if _, err := hashVP.EmitAMD64F64AVX2(); err == nil || err.Error() == ErrUnsupported.Error() {
+		t.Fatalf("expected descriptive EmitAMD64F64AVX2 rejection, got %v", err)
+	}
+}
+
+func TestAMD64VerifierNewOffsetsAndVMovMskPD(t *testing.T) {
+	// Pointer offsets MUST be whitelisted.
+	for _, off := range []uint32{offHashTouchedPtr, offHashMinsPtr, offHashMaxsPtr, offMultiAggOutPtr} {
+		if !isArgsPtrOffset(off) {
+			t.Errorf("offset %d should be whitelisted as pointer", off)
+		}
+	}
+	// Scalar offsets MUST NOT be whitelisted as pointers.
+	for _, off := range []uint32{offParams, offParams + 56, offHashGroups, offHashTouchedLen, offHashTouchedCap} {
+		if isArgsPtrOffset(off) {
+			t.Errorf("scalar offset %d must NOT be whitelisted as pointer", off)
+		}
+	}
+	// Verify VMOVMSKPD into RDI or from YMM8 is rejected.
+	var badRDI x64Asm
+	badRDI.vmovmskpd(x64RDI, 0)
+	badRDI.vzeroupper()
+	badRDI.emit(0xC3)
+	if err := VerifyAMD64Code(badRDI.b); err == nil {
+		t.Errorf("VerifyAMD64Code accepted VMOVMSKPD writing RDI")
+	}
+	var badYMM x64Asm
+	badYMM.vmovmskpd(x64RDX, 8)
+	badYMM.vzeroupper()
+	badYMM.emit(0xC3)
+	if err := VerifyAMD64Code(badYMM.b); err == nil {
+		t.Errorf("VerifyAMD64Code accepted VMOVMSKPD reading YMM8")
+	}
+}
+
+func TestAMD64CoversAllOpsAndSinks(t *testing.T) {
+	for op := OpInvalid + 1; op < opMax; op++ {
+		m, ok := LookupOpMeta(op)
+		if !ok || m.Name == "" {
+			t.Fatalf("op %d missing opMeta entry", op)
+		}
+		p := buildCanonicalOpProgram(op)
+		vp, err := VerifyIR(p)
+		if err != nil {
+			t.Fatalf("op %s VerifyIR failed: %v", m.Name, err)
+		}
+		if vp.UsesF64 {
+			if _, err := vp.EmitAMD64F64(); err != nil {
+				t.Fatalf("op %s EmitAMD64F64 failed: %v", m.Name, err)
+			}
+		} else {
+			if _, err := vp.EmitAMD64(); err != nil {
+				t.Fatalf("op %s EmitAMD64 failed: %v", m.Name, err)
+			}
+		}
+	}
+	for s := SinkInvalid + 1; s < sinkMax; s++ {
+		sm, ok := LookupSinkMeta(s)
+		if !ok || sm.Name == "" {
+			t.Fatalf("sink %d missing sinkMeta entry", s)
+		}
+		p := buildCanonicalSinkProgram(s)
+		if s == SinkMultiAgg && len(p.Aggs) == 0 {
+			p = &Program{
+				NumCols:    2,
+				FilterNode: -1,
+				ValueNode:  -1,
+				Sink:       SinkMultiAgg,
+				Nodes:      []Node{ColRef(0), F64ColRef(1)},
+				Aggs: []AggSpec{
+					{Op: AggCount, ValueNode: -1},
+					{Op: AggSumI64, ValueNode: 0},
+					{Op: AggMinI64, ValueNode: 0},
+					{Op: AggMaxI64, ValueNode: 0},
+					{Op: AggSumF64, ValueNode: 1},
+					{Op: AggMinF64, ValueNode: 1},
+					{Op: AggMaxF64, ValueNode: 1},
+				},
+			}
+		}
+		if s == SinkHashGroupMinMaxSumCount && p.GroupCol < 0 {
+			p = &Program{
+				NumCols:    2,
+				GroupCol:   0,
+				FilterNode: -1,
+				ValueNode:  1,
+				Sink:       SinkHashGroupMinMaxSumCount,
+				Nodes:      []Node{ColRef(0), ColRef(1)},
+			}
+		}
+		vp, err := VerifyIR(p)
+		if err != nil {
+			t.Fatalf("sink %s VerifyIR failed: %v", sm.Name, err)
+		}
+		switch {
+		case s == SinkHashGroupSum || s == SinkHashGroupMinMaxSumCount:
+			if _, err := vp.EmitAMD64Hash(); err != nil {
+				t.Fatalf("sink %s EmitAMD64Hash failed: %v", sm.Name, err)
+			}
+			if _, err := vp.EmitAMD64(); err == nil {
+				t.Fatalf("sink %s EmitAMD64 unexpectedly succeeded", sm.Name)
+			}
+		case s == SinkMultiAgg:
+			if _, err := vp.EmitAMD64MultiAgg(); err != nil {
+				t.Fatalf("sink %s EmitAMD64MultiAgg failed: %v", sm.Name, err)
+			}
+			if _, err := vp.EmitAMD64(); err == nil {
+				t.Fatalf("sink %s EmitAMD64 unexpectedly succeeded", sm.Name)
+			}
+		case s == SinkTopKF64:
+			if _, err := vp.EmitAMD64F64(); err == nil {
+				t.Fatalf("sink %s EmitAMD64F64 unexpectedly succeeded", sm.Name)
+			}
+		case vp.UsesF64:
+			if _, err := vp.EmitAMD64F64(); err != nil {
+				t.Fatalf("sink %s EmitAMD64F64 failed: %v", sm.Name, err)
+			}
+		default:
+			if _, err := vp.EmitAMD64(); err != nil {
+				t.Fatalf("sink %s EmitAMD64 failed: %v", sm.Name, err)
 			}
 		}
 	}
