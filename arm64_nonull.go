@@ -125,7 +125,7 @@ func (vp *VerifiedProgram) EmitARM64NoNull() ([]uint32, []byte, error) {
 		return nil, nil, ErrInvalidIR
 	}
 	p := &vp.Program
-	if p.Sink == SinkProjectF64 || p.Sink == SinkHashGroupSum {
+	if p.Sink == SinkProjectF64 || p.Sink == SinkHashGroupSum || p.Sink == SinkHashGroupMinMaxSumCount || p.Sink == SinkMultiAgg {
 		return nil, nil, ErrUnsupported
 	}
 	for i := range p.Nodes {
@@ -159,6 +159,12 @@ func (a *a64NoNull) prologue() int {
 	for c := range p.NumCols {
 		if pl.colReg[c] >= 0 {
 			a.ldrOff(uint32(pl.colReg[c]), a64Args, offCols+uint32(c)*8)
+		}
+	}
+	// Load hoisted OpParamI64 values once outside the loop.
+	for s := range MaxParams {
+		if pl.paramReg[s] >= 0 {
+			a.ldrOff(uint32(pl.paramReg[s]), a64Args, uint32(offParams+s*8))
 		}
 	}
 	// Load hoisted bitset (ptr, bits) pairs for short-circuit probing.

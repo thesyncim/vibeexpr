@@ -42,6 +42,14 @@ func (a *a64NoNull) emitNode(i int, rowOff uint32, inUnroll bool) {
 	switch n.Op {
 	case OpColRef:
 		a.loadColRow(uint32(n.Col), rowOff, dst, inUnroll)
+	case OpParamI64:
+		if pl.paramReg[n.Imm] >= 0 {
+			if dst != uint32(pl.paramReg[n.Imm]) {
+				a.orr(dst, a64XZR, uint32(pl.paramReg[n.Imm]))
+			}
+		} else {
+			a.ldrOff(dst, a64Args, uint32(offParams+n.Imm*8))
+		}
 	case OpNeg:
 		ra := a.loadVal(int(n.A), a64TmpA)
 		a.sub(dst, a64XZR, ra)

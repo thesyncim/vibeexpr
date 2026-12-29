@@ -12,6 +12,9 @@ func (a *a64Scalar) emitNode(i int, n Node) error {
 	case OpConstI64:
 		a.loadImm64(dst, n.Imm)
 		a.spill(a.loc[i], dst)
+	case OpParamI64:
+		a.ldrOff(dst, a64Args, uint32(offParams+n.Imm*8))
+		a.spill(a.loc[i], dst)
 
 	case OpNeg, OpAbs, OpNot, OpDivConst, OpModConst, OpInBitset64, OpHashMix64:
 		a.emitUnary(i, n, dst)

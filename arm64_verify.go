@@ -2,6 +2,21 @@ package exprjit
 
 import "fmt"
 
+// isAllowedARM64VReg reports whether r is a caller-saved NEON/FP register
+// allowed under AAPCS64: V0..V7 or V16..V31 (24 registers total).
+// V8..V15 are callee-saved and remain strictly forbidden.
+func isAllowedARM64VReg(r uint32) bool {
+	return r <= 7 || (r >= 16 && r <= 31)
+}
+
+func isARM64ArgsPtrOffset(off uint32) bool {
+	return isArgsPtrOffset(off) ||
+		off == offHashTouchedPtr ||
+		off == offHashMinsPtr ||
+		off == offHashMaxsPtr ||
+		off == offMultiAggOutPtr
+}
+
 // VerifyARM64Code statically decodes and validates every 32-bit ARM64 instruction
 // word BEFORE mapping executable pages. Enforces:
 //   - Only whitelisted pure ALU, branchless select, validated-base load/store,
@@ -11,7 +26,7 @@ import "fmt"
 //     immediately before the branch.
 //   - Zero writes to Rd >= 16 (protects X16..X28, X29/FP, X30/LR, SP), and X0
 //     (argsPtr) is never written.
-//   - Strict V0..V7 NEON vector register allowlist (protects V8..V31).
+//   - Strict V0..V7 / V16..V31 NEON vector register allowlist (protects callee-saved V8..V15).
 //   - Sound abstract pointer-provenance taint proof ensuring every memory
 //     dereference base register derives strictly from a batchArgs pointer field.
 //   - Zero SVC/HVC/SMC/BRK/HLT/BL/BLR/BR/MSR/MRS or unknown opcodes.
@@ -234,7 +249,7 @@ func VerifyARM64Code(words []uint32) error {
 				if off >= batchArgsSize {
 					return fmt.Errorf("%w: pc=%d LDR args offset %d out of bounds", ErrVerifyRejected, pc, off)
 				}
-				if isArgsPtrOffset(off) {
+				if isARM64ArgsPtrOffset(off) {
 					ef.isPtrLoad = true
 					ef.dst = rd
 				} else {
@@ -305,10 +320,10 @@ func VerifyARM64Code(words []uint32) error {
 			ef.hasDeref = true
 			ef.derefBase = rn
 
-		// LDR Qd, [Xn, #uimm*16] / STR Qd, [Xn, #uimm*16] (strictly V0..V7)
+		// LDR Qd, [Xn, #uimm*16] / STR Qd, [Xn, #uimm*16] (strictly V0..V7, V16..V31)
 		case (w&0xFFC00000) == 0x3DC00000 || (w&0xFFC00000) == 0x3D800000:
-			if rd > 7 {
-				return fmt.Errorf("%w: pc=%d NEON LDR/STR Q touches forbidden V%d (only V0..V7 allowed)", ErrVerifyRejected, pc, rd)
+			if !isAllowedARM64VReg(rd) {
+				return fmt.Errorf("%w: pc=%d NEON LDR/STR Q touches forbidden V%d (only V0..V7, V16..V31 allowed)", ErrVerifyRejected, pc, rd)
 			}
 			if rn < a64TmpA || rn >= 16 {
 				return fmt.Errorf("%w: pc=%d NEON LDR/STR Q base X%d forbidden", ErrVerifyRejected, pc, rn)
@@ -316,7 +331,7 @@ func VerifyARM64Code(words []uint32) error {
 			ef.hasDeref = true
 			ef.derefBase = rn
 
-		// Scalar FP (strictly D0..D7): FMOV Xd,Dn / FMOV Dd,Xn / SCVTF Dd,Xn / FCVTZS Xd,Dn
+		// Scalar FP (strictly D0..D7, D16..D31): FMOV Xd,Dn / FMOV Dd,Xn / SCVTF Dd,Xn / FCVTZS Xd,Dn
 		case (w&0xFFFFFC00) == 0x9E660000 || (w&0xFFFFFC00) == 0x9E670000 || (w&0xFFFFFC00) == 0x9E620000 || (w&0xFFFFFC00) == 0x9E780000:
 			if (w&0xFFFFFC00) == 0x9E660000 || (w&0xFFFFFC00) == 0x9E780000 {
 				if err := checkDst(pc, rd, false); err != nil {
@@ -325,17 +340,17 @@ func VerifyARM64Code(words []uint32) error {
 				if err := checkRowWrite(pc, rd, false); err != nil {
 					return err
 				}
-				if rn > 7 {
+				if !isAllowedARM64VReg(rn) {
 					return fmt.Errorf("%w: pc=%d FMOV/FCVTZS reads forbidden D%d", ErrVerifyRejected, pc, rn)
 				}
 				ef.clobMask = 1 << rd
 			} else {
-				if rd > 7 || rn >= 16 {
+				if !isAllowedARM64VReg(rd) || rn >= 16 {
 					return fmt.Errorf("%w: pc=%d FP convert invalid D%d, X%d", ErrVerifyRejected, pc, rd, rn)
 				}
 			}
 
-		// Scalar FP ALU & FCMP (strictly D0..D7): FADD/FSUB/FMUL/FDIV/FNEG/FABS/FSQRT/FCMP
+		// Scalar FP ALU & FCMP (strictly D0..D7, D16..D31): FADD/FSUB/FMUL/FDIV/FNEG/FABS/FSQRT/FCMP
 		case (w&0xFFE0FC00) == 0x1E602800 ||
 			(w&0xFFE0FC00) == 0x1E603800 ||
 			(w&0xFFE0FC00) == 0x1E600800 ||
@@ -344,17 +359,17 @@ func VerifyARM64Code(words []uint32) error {
 			(w&0xFFFFFC00) == 0x1E60C000 ||
 			(w&0xFFFFFC00) == 0x1E61C000 ||
 			(w&0xFFE0FC1F) == 0x1E602000:
-			if rd > 7 && (w&0xFFE0FC1F) != 0x1E602000 {
+			if !isAllowedARM64VReg(rd) && (w&0xFFE0FC1F) != 0x1E602000 {
 				return fmt.Errorf("%w: pc=%d scalar FP writes forbidden D%d", ErrVerifyRejected, pc, rd)
 			}
-			if rn > 7 {
+			if !isAllowedARM64VReg(rn) {
 				return fmt.Errorf("%w: pc=%d scalar FP reads forbidden D%d", ErrVerifyRejected, pc, rn)
 			}
-			if (w&0xFFFFFC00) != 0x1E614000 && (w&0xFFFFFC00) != 0x1E60C000 && rm > 7 {
+			if (w&0xFFFFFC00) != 0x1E614000 && (w&0xFFFFFC00) != 0x1E60C000 && (w&0xFFFFFC00) != 0x1E61C000 && !isAllowedARM64VReg(rm) {
 				return fmt.Errorf("%w: pc=%d scalar FP reads forbidden D%d", ErrVerifyRejected, pc, rm)
 			}
 
-		// NEON 2D FP ALU/CMP (strictly V0..V7): FADD/FSUB/FMUL/FDIV/FNEG/FABS/FSQRT/FCMEQ/FCMGT/FCMGE
+		// NEON 2D FP ALU/CMP (strictly V0..V7, V16..V31): FADD/FSUB/FMUL/FDIV/FNEG/FABS/FSQRT/SCVTF/FCMEQ/FCMGT/FCMGE
 		case (w&0xFFE0FC00) == 0x4E60D400 ||
 			(w&0xFFE0FC00) == 0x4EE0D400 ||
 			(w&0xFFE0FC00) == 0x6E60DC00 ||
@@ -362,17 +377,18 @@ func VerifyARM64Code(words []uint32) error {
 			(w&0xFFFFFC00) == 0x6EE0F800 ||
 			(w&0xFFFFFC00) == 0x4EE0F800 ||
 			(w&0xFFFFFC00) == 0x6EE1F800 ||
+			(w&0xFFFFFC00) == 0x4E61D800 || // SCVTF.2D
 			(w&0xFFE0FC00) == 0x4E60E400 ||
 			(w&0xFFE0FC00) == 0x6EE0E400 ||
 			(w&0xFFE0FC00) == 0x6E60E400:
-			if rd > 7 || rn > 7 {
+			if !isAllowedARM64VReg(rd) || !isAllowedARM64VReg(rn) {
 				return fmt.Errorf("%w: pc=%d NEON FP touches forbidden V%d/V%d", ErrVerifyRejected, pc, rd, rn)
 			}
-			if (w&0xFFFFFC00) != 0x6EE0F800 && (w&0xFFFFFC00) != 0x4EE0F800 && (w&0xFFFFFC00) != 0x6EE1F800 && rm > 7 {
+			if (w&0xFFFFFC00) != 0x6EE0F800 && (w&0xFFFFFC00) != 0x4EE0F800 && (w&0xFFFFFC00) != 0x6EE1F800 && (w&0xFFFFFC00) != 0x4E61D800 && !isAllowedARM64VReg(rm) {
 				return fmt.Errorf("%w: pc=%d NEON FP touches forbidden V%d", ErrVerifyRejected, pc, rm)
 			}
 
-		// NEON 2D/16B vector ALU strictly on caller-saved V0..V7
+		// NEON 2D/16B vector ALU strictly on caller-saved V0..V7, V16..V31
 		case (w&0xFFE0FC00) == 0x4EE08400 ||
 			(w&0xFFE0FC00) == 0x6EE08400 ||
 			(w&0xFFE0FC00) == 0x6EE08C00 ||
@@ -383,21 +399,21 @@ func VerifyARM64Code(words []uint32) error {
 			(w&0xFFE0FC00) == 0x4EA01C00 ||
 			(w&0xFFE0FC00) == 0x6E201C00 ||
 			(w&0xFFE0FC00) == 0x6E601C00:
-			if rd > 7 || rn > 7 || rm > 7 {
-				return fmt.Errorf("%w: pc=%d NEON op touches forbidden reg V%d/V%d/V%d (only V0..V7 allowed)", ErrVerifyRejected, pc, rd, rn, rm)
+			if !isAllowedARM64VReg(rd) || !isAllowedARM64VReg(rn) || !isAllowedARM64VReg(rm) {
+				return fmt.Errorf("%w: pc=%d NEON op touches forbidden reg V%d/V%d/V%d (only V0..V7, V16..V31 allowed)", ErrVerifyRejected, pc, rd, rn, rm)
 			}
 
-		// NEON 2D/16B unary vector ops strictly on caller-saved V0..V7: NOT.16B, NEG.2D, ABS.2D
+		// NEON 2D/16B unary vector ops strictly on caller-saved V0..V7, V16..V31: NOT.16B, NEG.2D, ABS.2D
 		case (w&0xFFFFFC00) == 0x6E205800 ||
 			(w&0xFFFFFC00) == 0x6EE0B800 ||
 			(w&0xFFFFFC00) == 0x4EE0B800:
-			if rd > 7 || rn > 7 {
-				return fmt.Errorf("%w: pc=%d NEON unary op touches forbidden reg V%d/V%d (only V0..V7 allowed)", ErrVerifyRejected, pc, rd, rn)
+			if !isAllowedARM64VReg(rd) || !isAllowedARM64VReg(rn) {
+				return fmt.Errorf("%w: pc=%d NEON unary op touches forbidden reg V%d/V%d (only V0..V7, V16..V31 allowed)", ErrVerifyRejected, pc, rd, rn)
 			}
 
 		// NEON DUP Vd.2D, Xn (note Rn=31 is SP in DUP!)
 		case (w & 0xFFFFFC00) == 0x4E080C00:
-			if rd > 7 || rn >= 16 {
+			if !isAllowedARM64VReg(rd) || rn >= 16 {
 				return fmt.Errorf("%w: pc=%d NEON DUP invalid V%d, X%d", ErrVerifyRejected, pc, rd, rn)
 			}
 
@@ -409,8 +425,8 @@ func VerifyARM64Code(words []uint32) error {
 			if err := checkRowWrite(pc, rd, false); err != nil {
 				return err
 			}
-			if rn > 7 {
-				return fmt.Errorf("%w: pc=%d NEON UMOV reads forbidden V%d (only V0..V7 allowed)", ErrVerifyRejected, pc, rn)
+			if !isAllowedARM64VReg(rn) {
+				return fmt.Errorf("%w: pc=%d NEON UMOV reads forbidden V%d (only V0..V7, V16..V31 allowed)", ErrVerifyRejected, pc, rn)
 			}
 			ef.clobMask = 1 << rd
 

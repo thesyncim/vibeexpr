@@ -36,6 +36,7 @@ type noNullPlan struct {
 	groupMinsReg  int8          // hoisted args.GroupMins for SinkGroupMinMaxSumCount
 	groupMaxsReg  int8          // hoisted args.GroupMaxs for SinkGroupMinMaxSumCount
 	rowPtrReg     [MaxCols]int8 // optional per-unroll-iter colBase + row*8 pointer
+	paramReg      [MaxParams]int8
 	valBase       uint32
 	loc           []int8 // >= 0: valBase+loc; -1..-128: spill slot -(loc+1)
 	isConst       []bool
@@ -247,6 +248,9 @@ func (p *Program) buildNoNullPlan() (noNullPlan, int) {
 		pl.colReg[c] = -1
 		pl.rowPtrReg[c] = -1
 	}
+	for s := range MaxParams {
+		pl.paramReg[s] = -1
+	}
 	for i := range nodes {
 		if nodes[i].Op == OpConstI64 {
 			pl.isConst[i] = true
@@ -379,6 +383,16 @@ func (pl *noNullPlan) hoistBitsetRegs(order []int) {
 	if pl.p.Sink == SinkFilterBitmask && pl.cp == nil && nextFree < 16 {
 		pl.regBitAcc = nextFree
 		nextFree++
+	}
+	// Hoist OpParamI64 runtime parameter values into unused caller-saved regs.
+	for i, n := range pl.p.Nodes {
+		if !pl.live[i] {
+			continue
+		}
+		if n.Op == OpParamI64 && pl.paramReg[n.Imm] < 0 && nextFree < 16 {
+			pl.paramReg[n.Imm] = int8(nextFree)
+			nextFree++
+		}
 	}
 	// Reserve any remaining caller-saved registers for per-unroll-iteration
 	// row pointers (colBase + row*8), eliminating ADD X5, X1, #k on rows 1..3.

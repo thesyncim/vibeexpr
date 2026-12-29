@@ -365,6 +365,14 @@ func (vp *VerifiedProgram) EmitARM64() ([]uint32, []byte, error) {
 		return nil, nil, ErrInvalidIR
 	}
 	p := &vp.Program
+	if p.Sink == SinkHashGroupSum || p.Sink == SinkHashGroupMinMaxSumCount {
+		words, raw, _, err := vp.EmitARM64Hash()
+		return words, raw, err
+	}
+	if p.Sink == SinkMultiAgg {
+		words, raw, _, err := vp.EmitARM64MultiAgg()
+		return words, raw, err
+	}
 	var a a64Scalar
 	a.allocate(p)
 	// Prologue: load rowCount; if rowCount == 0 return immediately.

@@ -7,17 +7,15 @@ const (
 	splitMix64C2 int64 = -7723592293110705685 // 0x94d049bb133111eb
 )
 
-// EmitARM64Hash compiles a verified SinkHashGroupSum program into ARM64
-// machine code with a dedicated bounded linear-probing loop (step < hashCap),
-// verified by VerifyARM64HashCode. Returns (words, bytes, fastNoNullBytes, err).
+// EmitARM64Hash compiles a verified SinkHashGroupSum or
+// SinkHashGroupMinMaxSumCount program into ARM64 machine code with a dedicated
+// bounded linear-probing loop (step < hashCap), verified by
+// VerifyARM64HashCode. Returns (words, bytes, fastNoNullBytes, err).
 // Uses HashCounts[slot] == 0 as the empty sentinel so every int64 key (including
 // 0, -1, MinInt64, MaxInt64) is supported with zero reserved key values.
 func (vp *VerifiedProgram) EmitARM64Hash() ([]uint32, []byte, []byte, error) {
-	if vp == nil || vp.Program.Sink != SinkHashGroupSum {
+	if vp == nil || (vp.Program.Sink != SinkHashGroupSum && vp.Program.Sink != SinkHashGroupMinMaxSumCount) {
 		return nil, nil, nil, ErrInvalidIR
-	}
-	if vp.UsesF64 {
-		return nil, nil, nil, ErrUnsupported
 	}
 	words, raw, err := vp.emitARM64HashGeneral()
 	if err != nil {
@@ -33,21 +31,18 @@ func (vp *VerifiedProgram) EmitARM64Hash() ([]uint32, []byte, []byte, error) {
 }
 
 // eligibleARM64HashFast reports whether vp is a direct un-filtered
-// SinkHashGroupSum over a single value column (no nulls fast path).
+// SinkHashGroupSum / SinkHashGroupMinMaxSumCount over a single value column
+// (no nulls fast path).
 func (vp *VerifiedProgram) eligibleARM64HashFast() bool {
 	p := &vp.Program
-	return p.FilterNode < 0 && p.ValueNode >= 0 && p.Nodes[p.ValueNode].Op == OpColRef && !vp.UsesBitset && vp.BitsetSlotMask == 0
+	return p.FilterNode < 0 && p.ValueNode >= 0 && p.Nodes[p.ValueNode].Op == OpColRef && !vp.UsesBitset && vp.BitsetSlotMask == 0 && !vp.UsesF64
 }
 
 func (a *a64Asm) emitSplitMix64(dst, src, tmpA, tmpB uint32) {
 	a.emitSplitMix64Regs(dst, src, tmpA, tmpB, -1, -1)
 }
 
-func (a *a64Asm) emitHashProbe(rKey, rVal, rCap, rMask, rKeys, rSums, rCnts, rSlot, rStep, rOutCnt uint32) int {
-	a.emitSplitMix64(rSlot, rKey, a64TmpA, a64TmpB)
-	a.and(rSlot, rSlot, rMask)
-	a.movZ(rStep, 0, 0)
-
+func (a *a64Asm) emitHashProbeBody(rKey, rVal, rCap, rMask, rKeys, rSums, rCnts, rSlot, rStep, rOutCnt uint32, isMinMax bool) int {
 	probeHead := a.pos()
 	a.ldrIdx8(a64TmpA, rCnts, rSlot)
 	emptyBranch := a.pos()
@@ -68,29 +63,72 @@ func (a *a64Asm) emitHashProbe(rKey, rVal, rCap, rMask, rKeys, rSums, rCnts, rSl
 	jmpDone1 := a.pos()
 	a.b(0)
 
-	// Empty slot: insert (key, val, count=1).
+	// Empty slot: insert (key, val, count=1[, min=val, max=val]), bump HashGroups
+	// and record touched slot index when HashTouchedPtr != 0 && HashTouchedLen < HashTouchedCap.
 	a.patchCBZ(emptyBranch, a64TmpA, a.pos())
 	a.strIdx8(rKey, rKeys, rSlot)
 	a.strIdx8(rVal, rSums, rSlot)
 	a.movZ(a64TmpA, 1, 0)
 	a.strIdx8(a64TmpA, rCnts, rSlot)
+	if isMinMax {
+		a.ldrOff(a64TmpB, a64Args, offHashMinsPtr)
+		a.strIdx8(rVal, a64TmpB, rSlot)
+		a.ldrOff(a64TmpB, a64Args, offHashMaxsPtr)
+		a.strIdx8(rVal, a64TmpB, rSlot)
+	}
+	a.ldrOff(a64TmpA, a64Args, offHashGroups)
+	a.addImm(a64TmpA, a64TmpA, 1)
+	a.strOff(a64TmpA, a64Args, offHashGroups)
+	a.ldrOff(a64TmpA, a64Args, offHashTouchedLen)
+	a.ldrOff(a64TmpB, a64Args, offHashTouchedPtr)
+	skipTouchPtr := a.pos()
+	a.cbz(a64TmpB, 0)
+	a.ldrOff(a64TmpC, a64Args, offHashTouchedCap)
+	a.cmp(a64TmpA, a64TmpC)
+	skipTouchCap := a.pos()
+	a.bCond(a64CondHS, 0)
+	a.strWIdx4(rSlot, a64TmpB, a64TmpA)
+	skipTouchWrite := a.pos()
+	a.patchCBZ(skipTouchPtr, a64TmpB, skipTouchWrite)
+	a.patchBCond(skipTouchCap, a64CondHS, skipTouchWrite)
+	a.addImm(a64TmpA, a64TmpA, 1)
+	a.strOff(a64TmpA, a64Args, offHashTouchedLen)
 	a.addImm(rOutCnt, rOutCnt, 1)
 	jmpDone2 := a.pos()
 	a.b(0)
 
-	// Matching key: accumulate sum and count.
+	// Matching key: accumulate sum, count[, min, max].
 	a.patchBCond(matchBranch, a64CondEQ, a.pos())
 	a.ldrIdx8(a64TmpB, rSums, rSlot)
 	a.add(a64TmpB, a64TmpB, rVal)
 	a.strIdx8(a64TmpB, rSums, rSlot)
 	a.addImm(a64TmpA, a64TmpA, 1)
 	a.strIdx8(a64TmpA, rCnts, rSlot)
+	if isMinMax {
+		a.ldrOff(a64TmpB, a64Args, offHashMinsPtr)
+		a.ldrIdx8(a64TmpA, a64TmpB, rSlot)
+		a.cmp(rVal, a64TmpA)
+		a.csel(a64TmpA, rVal, a64TmpA, a64CondLT)
+		a.strIdx8(a64TmpA, a64TmpB, rSlot)
+		a.ldrOff(a64TmpB, a64Args, offHashMaxsPtr)
+		a.ldrIdx8(a64TmpA, a64TmpB, rSlot)
+		a.cmp(rVal, a64TmpA)
+		a.csel(a64TmpA, rVal, a64TmpA, a64CondGT)
+		a.strIdx8(a64TmpA, a64TmpB, rSlot)
+	}
 	a.addImm(rOutCnt, rOutCnt, 1)
 
 	done := a.pos()
 	a.patchB(jmpDone1, done)
 	a.patchB(jmpDone2, done)
 	return done
+}
+
+func (a *a64Asm) emitHashProbe(rKey, rVal, rCap, rMask, rKeys, rSums, rCnts, rSlot, rStep, rOutCnt uint32, isMinMax bool) int {
+	a.emitSplitMix64(rSlot, rKey, a64TmpA, a64TmpB)
+	a.and(rSlot, rSlot, rMask)
+	a.movZ(rStep, 0, 0)
+	return a.emitHashProbeBody(rKey, rVal, rCap, rMask, rKeys, rSums, rCnts, rSlot, rStep, rOutCnt, isMinMax)
 }
 
 // emitARM64HashFast hoists all column and hash-table pointers into X8..X13 for
@@ -140,45 +178,7 @@ func (vp *VerifiedProgram) emitARM64HashFast() ([]uint32, []byte, error) {
 	a.and(rSlot, rSlot, a64TmpC)
 	a.movZ(rStep, 0, 0)
 
-	probeHead := a.pos()
-	a.ldrIdx8(a64TmpA, rCnts, rSlot)
-	emptyBranch := a.pos()
-	a.cbz(a64TmpA, 0)
-	a.ldrIdx8(a64TmpB, rKeys, rSlot)
-	a.cmp(a64TmpB, rKey)
-	matchBranch := a.pos()
-	a.bCond(a64CondEQ, 0)
-	a.addImm(rSlot, rSlot, 1)
-	a.and(rSlot, rSlot, a64TmpC)
-	a.addImm(rStep, rStep, 1)
-	a.cmp(rStep, rCap)
-	a.bCond(a64CondCC, probeHead-a.pos())
-
-	a.movZ(a64TmpA, 1, 0)
-	a.strOff(a64TmpA, a64Args, offHashOverflow)
-	jmpDone1 := a.pos()
-	a.b(0)
-
-	a.patchCBZ(emptyBranch, a64TmpA, a.pos())
-	a.strIdx8(rKey, rKeys, rSlot)
-	a.strIdx8(rVal, rSums, rSlot)
-	a.movZ(a64TmpA, 1, 0)
-	a.strIdx8(a64TmpA, rCnts, rSlot)
-	a.addImm(rOutCnt, rOutCnt, 1)
-	jmpDone2 := a.pos()
-	a.b(0)
-
-	a.patchBCond(matchBranch, a64CondEQ, a.pos())
-	a.ldrIdx8(a64TmpB, rSums, rSlot)
-	a.add(a64TmpB, a64TmpB, rVal)
-	a.strIdx8(a64TmpB, rSums, rSlot)
-	a.addImm(a64TmpA, a64TmpA, 1)
-	a.strIdx8(a64TmpA, rCnts, rSlot)
-	a.addImm(rOutCnt, rOutCnt, 1)
-
-	done := a.pos()
-	a.patchB(jmpDone1, done)
-	a.patchB(jmpDone2, done)
+	a.emitHashProbeBody(rKey, rVal, rCap, a64TmpC, rKeys, rSums, rCnts, rSlot, rStep, rOutCnt, p.Sink == SinkHashGroupMinMaxSumCount)
 
 	a.addImm(a64Row, a64Row, 1)
 	a.cmp(a64Row, a64Count)
@@ -222,12 +222,8 @@ func (vp *VerifiedProgram) emitARM64HashGeneral() ([]uint32, []byte, error) {
 	a.movZ(a64NullHi, 0, 0)
 
 	for i, n := range p.Nodes {
-		ok, err := a.spillEmitIntNode(i, n)
-		if err != nil {
+		if err := a.spillEmitNode(i, n, true); err != nil {
 			return nil, nil, err
-		}
-		if !ok {
-			return nil, nil, ErrUnsupported
 		}
 	}
 
@@ -251,7 +247,7 @@ func (vp *VerifiedProgram) emitARM64HashGeneral() ([]uint32, []byte, error) {
 	a.ldrOff(a64TmpB, a64Args, offCols+gc*8)
 	a.ldrIdx8(a64NullLo, a64TmpB, a64Row)
 	a.spillLoadNode(a64NullHi, p.ValueNode)
-	a.emitHashProbe(a64NullLo, a64NullHi, rCap, rMask, rKeys, rSums, rCnts, rSlot, rStep, rOutCnt)
+	a.emitHashProbe(a64NullLo, a64NullHi, rCap, rMask, rKeys, rSums, rCnts, rSlot, rStep, rOutCnt, p.Sink == SinkHashGroupMinMaxSumCount)
 
 	nextRow := a.pos()
 	if skipFiltNull >= 0 {
@@ -404,7 +400,7 @@ func VerifyARM64HashCode(words []uint32) error {
 				if byteOff >= batchArgsSize || (!isLoad && byteOff < offOutCount) {
 					return fmt.Errorf("%w: pc=%d bad args offset %d", ErrVerifyRejected, pc, byteOff)
 				}
-				if isLoad && isArgsPtrOffset(byteOff) {
+				if isLoad && isARM64ArgsPtrOffset(byteOff) {
 					e.isPtrLoad = true
 					e.dst = rd
 				}
@@ -416,7 +412,7 @@ func VerifyARM64HashCode(words []uint32) error {
 				e.hasDeref = true
 				e.derefBase = rn
 			}
-		case (w&0xFFE0FC00) == 0xF8607800 || (w&0xFFE0FC00) == 0xF8207800:
+		case (w&0xFFE0FC00) == 0xF8607800 || (w&0xFFE0FC00) == 0xF8207800 || (w&0xFFE0FC00) == 0xB8207800:
 			isLoad := (w & 0xFFE0FC00) == 0xF8607800
 			if isLoad {
 				if err := checkDst(pc, rd, false); err != nil {
@@ -426,6 +422,39 @@ func VerifyARM64HashCode(words []uint32) error {
 			}
 			e.hasDeref = true
 			e.derefBase = rn
+		// Scalar FP (strictly D0..D7, D16..D31): FMOV Xd,Dn / FMOV Dd,Xn / SCVTF Dd,Xn / FCVTZS Xd,Dn
+		case (w&0xFFFFFC00) == 0x9E660000 || (w&0xFFFFFC00) == 0x9E670000 || (w&0xFFFFFC00) == 0x9E620000 || (w&0xFFFFFC00) == 0x9E780000:
+			if (w&0xFFFFFC00) == 0x9E660000 || (w&0xFFFFFC00) == 0x9E780000 {
+				if err := checkDst(pc, rd, false); err != nil {
+					return err
+				}
+				if !isAllowedARM64VReg(rn) {
+					return fmt.Errorf("%w: pc=%d hash FMOV/FCVTZS reads forbidden D%d", ErrVerifyRejected, pc, rn)
+				}
+				e.clobMask = 1 << rd
+			} else {
+				if !isAllowedARM64VReg(rd) || rn >= 16 {
+					return fmt.Errorf("%w: pc=%d hash FP convert invalid D%d, X%d", ErrVerifyRejected, pc, rd, rn)
+				}
+			}
+		// Scalar FP ALU & FCMP (strictly D0..D7, D16..D31)
+		case (w&0xFFE0FC00) == 0x1E602800 ||
+			(w&0xFFE0FC00) == 0x1E603800 ||
+			(w&0xFFE0FC00) == 0x1E600800 ||
+			(w&0xFFE0FC00) == 0x1E601800 ||
+			(w&0xFFFFFC00) == 0x1E614000 ||
+			(w&0xFFFFFC00) == 0x1E60C000 ||
+			(w&0xFFFFFC00) == 0x1E61C000 ||
+			(w&0xFFE0FC1F) == 0x1E602000:
+			if !isAllowedARM64VReg(rd) && (w&0xFFE0FC1F) != 0x1E602000 {
+				return fmt.Errorf("%w: pc=%d hash scalar FP writes forbidden D%d", ErrVerifyRejected, pc, rd)
+			}
+			if !isAllowedARM64VReg(rn) {
+				return fmt.Errorf("%w: pc=%d hash scalar FP reads forbidden D%d", ErrVerifyRejected, pc, rn)
+			}
+			if (w&0xFFFFFC00) != 0x1E614000 && (w&0xFFFFFC00) != 0x1E60C000 && (w&0xFFFFFC00) != 0x1E61C000 && !isAllowedARM64VReg(rm) {
+				return fmt.Errorf("%w: pc=%d hash scalar FP reads forbidden D%d", ErrVerifyRejected, pc, rm)
+			}
 		case (w & 0xFC000000) == 0x14000000:
 			off := int(int32(w<<6) >> 6)
 			target := pc + off

@@ -1,11 +1,207 @@
 package exprjit
 
 import (
+	"encoding/binary"
 	"fmt"
 	"math"
 	"math/bits"
 	"testing"
 )
+
+const (
+	a64EmuHashTouchedBase uint64 = 0x9700_0000
+	a64EmuHashMinsBase    uint64 = 0x9800_0000
+	a64EmuHashMaxsBase    uint64 = 0x9900_0000
+	a64EmuMultiAggBase    uint64 = 0x9A00_0000
+	a64EmuBitsetSlotBase  uint64 = 0x9B00_0000
+)
+
+type a64EmuMemIF interface {
+	readU64(addr uint64) (uint64, error)
+	writeU64(addr, val uint64) error
+	writeU32(addr uint64, val uint32) error
+}
+
+// a64EmuMem wraps *emuMem to handle v0.3.0 batchArgs fields (Params, HashGroups,
+// HashTouched, HashMins, HashMaxs, MultiAggOut, BitsetSlots) without touching
+// amd64_emu_test.go.
+type a64EmuMem struct {
+	*emuMem
+	aggSlots [MaxAggs]multiAggSlot
+}
+
+func newARM64EmuMem(p *Program, in *EvalInput, res *EvalResult) *a64EmuMem {
+	base := newEmuMem(p, in, res)
+	m := &a64EmuMem{emuMem: base}
+	put := func(off int, v uint64) { binary.LittleEndian.PutUint64(m.args[off:], v) }
+	for s := range MaxParams {
+		isF64 := false
+		for i := range p.Nodes {
+			if p.Nodes[i].Op == OpParamF64 && int(p.Nodes[i].Imm) == s {
+				isF64 = true
+				break
+			}
+		}
+		if isF64 {
+			put(offParams+s*8, math.Float64bits(in.ParamsF64[s]))
+		} else {
+			put(offParams+s*8, uint64(in.ParamsI64[s]))
+		}
+	}
+	for s := range MaxBitsets {
+		if len(in.Bitsets[s]) > 0 {
+			put(offBitsetSlotsPtr+s*8, a64EmuBitsetSlotBase+uint64(s)*emuStride)
+			if in.BitsetSlotsBits[s] > 0 {
+				put(offBitsetSlotsBits+s*8, in.BitsetSlotsBits[s])
+			} else {
+				put(offBitsetSlotsBits+s*8, uint64(len(in.Bitsets[s]))*64)
+			}
+		}
+	}
+	if (p.Sink == SinkHashGroupSum || p.Sink == SinkHashGroupMinMaxSumCount) && len(in.HashKeys) > 0 {
+		put(offHashKeysPtr, emuHashKeysBase)
+		put(offHashSumsPtr, emuHashSumsBase)
+		put(offHashCountsPtr, emuHashCntsBase)
+		put(offHashCap, uint64(len(in.HashKeys)))
+		put(offHashGroups, res.HashGroups)
+		put(offHashTouchedLen, res.HashTouchedLen)
+		if len(in.HashTouched) > 0 {
+			put(offHashTouchedPtr, a64EmuHashTouchedBase)
+			put(offHashTouchedCap, uint64(len(in.HashTouched)))
+		}
+		if p.Sink == SinkHashGroupMinMaxSumCount {
+			put(offHashMinsPtr, a64EmuHashMinsBase)
+			put(offHashMaxsPtr, a64EmuHashMaxsBase)
+		}
+	}
+	if p.Sink == SinkMultiAgg {
+		for ai, a := range p.Aggs {
+			ar := &res.AggResults[ai]
+			m.aggSlots[ai].Count = ar.Count
+			switch a.Op {
+			case AggSumI64:
+				m.aggSlots[ai].Val = uint64(ar.SumI64)
+			case AggMinI64:
+				m.aggSlots[ai].Val = uint64(ar.MinI64)
+				if !ar.HasVal {
+					m.aggSlots[ai].Count = 0
+				}
+			case AggMaxI64:
+				m.aggSlots[ai].Val = uint64(ar.MaxI64)
+				if !ar.HasVal {
+					m.aggSlots[ai].Count = 0
+				}
+			case AggSumF64:
+				m.aggSlots[ai].Val = math.Float64bits(ar.SumF64)
+			case AggMinF64:
+				m.aggSlots[ai].Val = math.Float64bits(ar.MinF64)
+				if !ar.HasVal {
+					m.aggSlots[ai].Count = 0
+				}
+			case AggMaxF64:
+				m.aggSlots[ai].Val = math.Float64bits(ar.MaxF64)
+				if !ar.HasVal {
+					m.aggSlots[ai].Count = 0
+				}
+			}
+		}
+		put(offMultiAggOutPtr, a64EmuMultiAggBase)
+	}
+	return m
+}
+
+func (m *a64EmuMem) readU64(addr uint64) (uint64, error) {
+	switch {
+	case addr >= a64EmuHashMinsBase && addr < a64EmuHashMinsBase+uint64(len(m.in.HashMins))*8:
+		return uint64(m.in.HashMins[(addr-a64EmuHashMinsBase)/8]), nil
+	case addr >= a64EmuHashMaxsBase && addr < a64EmuHashMaxsBase+uint64(len(m.in.HashMaxs))*8:
+		return uint64(m.in.HashMaxs[(addr-a64EmuHashMaxsBase)/8]), nil
+	case addr >= a64EmuMultiAggBase && addr+8 <= a64EmuMultiAggBase+MaxAggs*16:
+		off := addr - a64EmuMultiAggBase
+		idx := off / 16
+		if off%16 == 0 {
+			return m.aggSlots[idx].Val, nil
+		}
+		if off%16 == 8 {
+			return m.aggSlots[idx].Count, nil
+		}
+		return 0, fmt.Errorf("unaligned multiagg read off=%d", off)
+	case addr >= a64EmuBitsetSlotBase && addr < a64EmuBitsetSlotBase+MaxBitsets*emuStride:
+		s := (addr - a64EmuBitsetSlotBase) / emuStride
+		off := (addr - a64EmuBitsetSlotBase) % emuStride
+		if off%8 != 0 || int(off/8) >= len(m.in.Bitsets[s]) {
+			return 0, fmt.Errorf("OOB bitset slot read s=%d off=%d", s, off)
+		}
+		return m.in.Bitsets[s][off/8], nil
+	}
+	return m.emuMem.readU64(addr)
+}
+
+func (m *a64EmuMem) writeU64(addr, val uint64) error {
+	switch {
+	case addr >= a64EmuHashMinsBase && addr < a64EmuHashMinsBase+uint64(len(m.in.HashMins))*8:
+		m.in.HashMins[(addr-a64EmuHashMinsBase)/8] = int64(val)
+		return nil
+	case addr >= a64EmuHashMaxsBase && addr < a64EmuHashMaxsBase+uint64(len(m.in.HashMaxs))*8:
+		m.in.HashMaxs[(addr-a64EmuHashMaxsBase)/8] = int64(val)
+		return nil
+	case addr >= a64EmuMultiAggBase && addr+8 <= a64EmuMultiAggBase+MaxAggs*16:
+		off := addr - a64EmuMultiAggBase
+		idx := off / 16
+		if off%16 == 0 {
+			m.aggSlots[idx].Val = val
+			return nil
+		}
+		if off%16 == 8 {
+			m.aggSlots[idx].Count = val
+			return nil
+		}
+		return fmt.Errorf("unaligned multiagg write off=%d", off)
+	}
+	return m.emuMem.writeU64(addr, val)
+}
+
+func (m *a64EmuMem) writeU32(addr uint64, val uint32) error {
+	if addr >= a64EmuHashTouchedBase && addr+4 <= a64EmuHashTouchedBase+uint64(len(m.in.HashTouched))*4 && (addr-a64EmuHashTouchedBase)%4 == 0 {
+		m.in.HashTouched[(addr-a64EmuHashTouchedBase)/4] = val
+		return nil
+	}
+	return m.emuMem.writeU32(addr, val)
+}
+
+func (m *a64EmuMem) syncResult(res *EvalResult) {
+	m.emuMem.syncResult(res)
+	get := func(off int) uint64 { return binary.LittleEndian.Uint64(m.args[off:]) }
+	res.HashGroups = get(offHashGroups)
+	res.HashTouchedLen = get(offHashTouchedLen)
+	if m.p.Sink == SinkMultiAgg {
+		for ai, a := range m.p.Aggs {
+			ar := &res.AggResults[ai]
+			sl := m.aggSlots[ai]
+			ar.Count = sl.Count
+			switch a.Op {
+			case AggSumI64:
+				ar.SumI64 = int64(sl.Val)
+				ar.HasVal = sl.Count > 0
+			case AggMinI64:
+				ar.MinI64 = int64(sl.Val)
+				ar.HasVal = sl.Count > 0
+			case AggMaxI64:
+				ar.MaxI64 = int64(sl.Val)
+				ar.HasVal = sl.Count > 0
+			case AggSumF64:
+				ar.SumF64 = math.Float64frombits(sl.Val)
+				ar.HasVal = sl.Count > 0
+			case AggMinF64:
+				ar.MinF64 = math.Float64frombits(sl.Val)
+				ar.HasVal = sl.Count > 0
+			case AggMaxF64:
+				ar.MaxF64 = math.Float64frombits(sl.Val)
+				ar.HasVal = sl.Count > 0
+			}
+		}
+	}
+}
 
 type a64Flags struct{ n, z, c, v bool }
 
@@ -54,6 +250,10 @@ func (fl a64Flags) eval(cond uint32) bool {
 }
 
 func runARM64Emu(words []uint32, m *emuMem) error {
+	return runARM64EmuMem(words, m)
+}
+
+func runARM64EmuMem(words []uint32, m a64EmuMemIF) error {
 	var x [32]uint64
 	var v [32][2]uint64 // 128-bit NEON regs (two 64-bit lanes)
 	x[a64Args] = emuArgsBase
@@ -79,7 +279,7 @@ func runARM64Emu(words []uint32, m *emuMem) error {
 		return nil
 	}
 	checkV := func(r uint32) error {
-		if r > 7 {
+		if !isAllowedARM64VReg(r) {
 			return fmt.Errorf("sandbox trap: ARM64 touched forbidden V%d at pc=%d", r, pc)
 		}
 		return nil
@@ -363,37 +563,70 @@ func runARM64Emu(words []uint32, m *emuMem) error {
 			}
 			v[rd][0] = math.Float64bits(float64(int64(getX(rn))))
 		case (w & 0xFFE0FC00) == 0x1E602800: // FADD D
-			if err := checkV(rd | rn | rm); err != nil {
+			if err := checkV(rd); err != nil {
+				return err
+			}
+			if err := checkV(rn); err != nil {
+				return err
+			}
+			if err := checkV(rm); err != nil {
 				return err
 			}
 			v[rd][0] = math.Float64bits(math.Float64frombits(v[rn][0]) + math.Float64frombits(v[rm][0]))
 		case (w & 0xFFE0FC00) == 0x1E603800: // FSUB D
-			if err := checkV(rd | rn | rm); err != nil {
+			if err := checkV(rd); err != nil {
+				return err
+			}
+			if err := checkV(rn); err != nil {
+				return err
+			}
+			if err := checkV(rm); err != nil {
 				return err
 			}
 			v[rd][0] = math.Float64bits(math.Float64frombits(v[rn][0]) - math.Float64frombits(v[rm][0]))
 		case (w & 0xFFE0FC00) == 0x1E600800: // FMUL D
-			if err := checkV(rd | rn | rm); err != nil {
+			if err := checkV(rd); err != nil {
+				return err
+			}
+			if err := checkV(rn); err != nil {
+				return err
+			}
+			if err := checkV(rm); err != nil {
 				return err
 			}
 			v[rd][0] = math.Float64bits(math.Float64frombits(v[rn][0]) * math.Float64frombits(v[rm][0]))
 		case (w & 0xFFE0FC00) == 0x1E601800: // FDIV D
-			if err := checkV(rd | rn | rm); err != nil {
+			if err := checkV(rd); err != nil {
+				return err
+			}
+			if err := checkV(rn); err != nil {
+				return err
+			}
+			if err := checkV(rm); err != nil {
 				return err
 			}
 			v[rd][0] = math.Float64bits(math.Float64frombits(v[rn][0]) / math.Float64frombits(v[rm][0]))
 		case (w & 0xFFFFFC00) == 0x1E614000: // FNEG D
-			if err := checkV(rd | rn); err != nil {
+			if err := checkV(rd); err != nil {
+				return err
+			}
+			if err := checkV(rn); err != nil {
 				return err
 			}
 			v[rd][0] = v[rn][0] ^ (uint64(1) << 63)
 		case (w & 0xFFFFFC00) == 0x1E60C000: // FABS D
-			if err := checkV(rd | rn); err != nil {
+			if err := checkV(rd); err != nil {
+				return err
+			}
+			if err := checkV(rn); err != nil {
 				return err
 			}
 			v[rd][0] = v[rn][0] &^ (uint64(1) << 63)
 		case (w & 0xFFFFFC00) == 0x1E61C000: // FSQRT D
-			if err := checkV(rd | rn); err != nil {
+			if err := checkV(rd); err != nil {
+				return err
+			}
+			if err := checkV(rn); err != nil {
 				return err
 			}
 			v[rd][0] = math.Float64bits(math.Sqrt(math.Float64frombits(v[rn][0])))
@@ -403,7 +636,10 @@ func runARM64Emu(words []uint32, m *emuMem) error {
 			}
 			x[rd] = uint64(F64ToI64Trunc(math.Float64frombits(v[rn][0])))
 		case (w & 0xFFE0FC1F) == 0x1E602000: // FCMP Dn, Dm
-			if err := checkV(rn | rm); err != nil {
+			if err := checkV(rn); err != nil {
+				return err
+			}
+			if err := checkV(rm); err != nil {
 				return err
 			}
 			a, b := math.Float64frombits(v[rn][0]), math.Float64frombits(v[rm][0])
@@ -418,28 +654,52 @@ func runARM64Emu(words []uint32, m *emuMem) error {
 				fl = a64Flags{n: false, z: false, c: true, v: false}
 			}
 		case (w & 0xFFE0FC00) == 0x4E60D400: // FADD.2D
-			if err := checkV(rd | rn | rm); err != nil {
+			if err := checkV(rd); err != nil {
+				return err
+			}
+			if err := checkV(rn); err != nil {
+				return err
+			}
+			if err := checkV(rm); err != nil {
 				return err
 			}
 			for l := range 2 {
 				v[rd][l] = math.Float64bits(math.Float64frombits(v[rn][l]) + math.Float64frombits(v[rm][l]))
 			}
 		case (w & 0xFFE0FC00) == 0x4EE0D400: // FSUB.2D
-			if err := checkV(rd | rn | rm); err != nil {
+			if err := checkV(rd); err != nil {
+				return err
+			}
+			if err := checkV(rn); err != nil {
+				return err
+			}
+			if err := checkV(rm); err != nil {
 				return err
 			}
 			for l := range 2 {
 				v[rd][l] = math.Float64bits(math.Float64frombits(v[rn][l]) - math.Float64frombits(v[rm][l]))
 			}
 		case (w & 0xFFE0FC00) == 0x6E60DC00: // FMUL.2D
-			if err := checkV(rd | rn | rm); err != nil {
+			if err := checkV(rd); err != nil {
+				return err
+			}
+			if err := checkV(rn); err != nil {
+				return err
+			}
+			if err := checkV(rm); err != nil {
 				return err
 			}
 			for l := range 2 {
 				v[rd][l] = math.Float64bits(math.Float64frombits(v[rn][l]) * math.Float64frombits(v[rm][l]))
 			}
 		case (w & 0xFFE0FC00) == 0x6E60FC00: // FDIV.2D
-			if err := checkV(rd | rn | rm); err != nil {
+			if err := checkV(rd); err != nil {
+				return err
+			}
+			if err := checkV(rn); err != nil {
+				return err
+			}
+			if err := checkV(rm); err != nil {
 				return err
 			}
 			for l := range 2 {
@@ -458,28 +718,53 @@ func runARM64Emu(words []uint32, m *emuMem) error {
 				return err
 			}
 		case (w & 0xFFFFFC00) == 0x6EE1F800: // FSQRT.2D
-			if err := checkV(rd | rn); err != nil {
+			if err := checkV(rd | 0); err != nil {
+				return err
+			}
+			if err := checkV(rn); err != nil {
 				return err
 			}
 			for l := range 2 {
 				v[rd][l] = math.Float64bits(math.Sqrt(math.Float64frombits(v[rn][l])))
 			}
+		case (w & 0xFFFFFC00) == 0x4E61D800: // SCVTF.2D
+			if err := checkV(rd); err != nil {
+				return err
+			}
+			if err := checkV(rn); err != nil {
+				return err
+			}
+			for l := range 2 {
+				v[rd][l] = math.Float64bits(float64(int64(v[rn][l])))
+			}
 		case (w & 0xFFFFFC00) == 0x6EE0F800: // FNEG.2D
-			if err := checkV(rd | rn); err != nil {
+			if err := checkV(rd); err != nil {
+				return err
+			}
+			if err := checkV(rn); err != nil {
 				return err
 			}
 			for l := range 2 {
 				v[rd][l] = v[rn][l] ^ (uint64(1) << 63)
 			}
 		case (w & 0xFFFFFC00) == 0x4EE0F800: // FABS.2D
-			if err := checkV(rd | rn); err != nil {
+			if err := checkV(rd); err != nil {
+				return err
+			}
+			if err := checkV(rn); err != nil {
 				return err
 			}
 			for l := range 2 {
 				v[rd][l] = v[rn][l] &^ (uint64(1) << 63)
 			}
 		case (w & 0xFFE0FC00) == 0x4E60E400: // FCMEQ.2D
-			if err := checkV(rd | rn | rm); err != nil {
+			if err := checkV(rd); err != nil {
+				return err
+			}
+			if err := checkV(rn); err != nil {
+				return err
+			}
+			if err := checkV(rm); err != nil {
 				return err
 			}
 			for l := range 2 {
@@ -490,7 +775,13 @@ func runARM64Emu(words []uint32, m *emuMem) error {
 				}
 			}
 		case (w & 0xFFE0FC00) == 0x6EE0E400: // FCMGT.2D
-			if err := checkV(rd | rn | rm); err != nil {
+			if err := checkV(rd); err != nil {
+				return err
+			}
+			if err := checkV(rn); err != nil {
+				return err
+			}
+			if err := checkV(rm); err != nil {
 				return err
 			}
 			for l := range 2 {
@@ -501,7 +792,13 @@ func runARM64Emu(words []uint32, m *emuMem) error {
 				}
 			}
 		case (w & 0xFFE0FC00) == 0x6E60E400: // FCMGE.2D
-			if err := checkV(rd | rn | rm); err != nil {
+			if err := checkV(rd); err != nil {
+				return err
+			}
+			if err := checkV(rn); err != nil {
+				return err
+			}
+			if err := checkV(rm); err != nil {
 				return err
 			}
 			for l := range 2 {
@@ -512,19 +809,37 @@ func runARM64Emu(words []uint32, m *emuMem) error {
 				}
 			}
 		case (w & 0xFFE0FC00) == 0x4EE08400: // ADD.2D
-			if err := checkV(rd | rn | rm); err != nil {
+			if err := checkV(rd); err != nil {
+				return err
+			}
+			if err := checkV(rn); err != nil {
+				return err
+			}
+			if err := checkV(rm); err != nil {
 				return err
 			}
 			v[rd][0] = v[rn][0] + v[rm][0]
 			v[rd][1] = v[rn][1] + v[rm][1]
 		case (w & 0xFFE0FC00) == 0x6EE08400: // SUB.2D
-			if err := checkV(rd | rn | rm); err != nil {
+			if err := checkV(rd); err != nil {
+				return err
+			}
+			if err := checkV(rn); err != nil {
+				return err
+			}
+			if err := checkV(rm); err != nil {
 				return err
 			}
 			v[rd][0] = v[rn][0] - v[rm][0]
 			v[rd][1] = v[rn][1] - v[rm][1]
 		case (w & 0xFFE0FC00) == 0x6EE08C00: // CMEQ.2D
-			if err := checkV(rd | rn | rm); err != nil {
+			if err := checkV(rd); err != nil {
+				return err
+			}
+			if err := checkV(rn); err != nil {
+				return err
+			}
+			if err := checkV(rm); err != nil {
 				return err
 			}
 			for l := range 2 {
@@ -535,7 +850,13 @@ func runARM64Emu(words []uint32, m *emuMem) error {
 				}
 			}
 		case (w & 0xFFE0FC00) == 0x4EE03400: // CMGT.2D
-			if err := checkV(rd | rn | rm); err != nil {
+			if err := checkV(rd); err != nil {
+				return err
+			}
+			if err := checkV(rn); err != nil {
+				return err
+			}
+			if err := checkV(rm); err != nil {
 				return err
 			}
 			for l := range 2 {
@@ -546,7 +867,13 @@ func runARM64Emu(words []uint32, m *emuMem) error {
 				}
 			}
 		case (w & 0xFFE0FC00) == 0x4EE03C00: // CMGE.2D
-			if err := checkV(rd | rn | rm); err != nil {
+			if err := checkV(rd); err != nil {
+				return err
+			}
+			if err := checkV(rn); err != nil {
+				return err
+			}
+			if err := checkV(rm); err != nil {
 				return err
 			}
 			for l := range 2 {
@@ -557,7 +884,13 @@ func runARM64Emu(words []uint32, m *emuMem) error {
 				}
 			}
 		case (w & 0xFFE0FC00) == 0x6EE03C00: // CMHS.2D
-			if err := checkV(rd | rn | rm); err != nil {
+			if err := checkV(rd); err != nil {
+				return err
+			}
+			if err := checkV(rn); err != nil {
+				return err
+			}
+			if err := checkV(rm); err != nil {
 				return err
 			}
 			for l := range 2 {
@@ -568,19 +901,28 @@ func runARM64Emu(words []uint32, m *emuMem) error {
 				}
 			}
 		case (w & 0xFFFFFC00) == 0x6E205800: // NOT.16B
-			if err := checkV(rd | rn); err != nil {
+			if err := checkV(rd); err != nil {
+				return err
+			}
+			if err := checkV(rn); err != nil {
 				return err
 			}
 			v[rd][0] = ^v[rn][0]
 			v[rd][1] = ^v[rn][1]
 		case (w & 0xFFFFFC00) == 0x6EE0B800: // NEG.2D
-			if err := checkV(rd | rn); err != nil {
+			if err := checkV(rd); err != nil {
+				return err
+			}
+			if err := checkV(rn); err != nil {
 				return err
 			}
 			v[rd][0] = uint64(-int64(v[rn][0]))
 			v[rd][1] = uint64(-int64(v[rn][1]))
 		case (w & 0xFFFFFC00) == 0x4EE0B800: // ABS.2D
-			if err := checkV(rd | rn); err != nil {
+			if err := checkV(rd); err != nil {
+				return err
+			}
+			if err := checkV(rn); err != nil {
 				return err
 			}
 			for l := range 2 {
@@ -591,25 +933,49 @@ func runARM64Emu(words []uint32, m *emuMem) error {
 				v[rd][l] = uint64(sv)
 			}
 		case (w & 0xFFE0FC00) == 0x4E201C00: // AND.16B
-			if err := checkV(rd | rn | rm); err != nil {
+			if err := checkV(rd); err != nil {
+				return err
+			}
+			if err := checkV(rn); err != nil {
+				return err
+			}
+			if err := checkV(rm); err != nil {
 				return err
 			}
 			v[rd][0] = v[rn][0] & v[rm][0]
 			v[rd][1] = v[rn][1] & v[rm][1]
 		case (w & 0xFFE0FC00) == 0x4EA01C00: // ORR.16B
-			if err := checkV(rd | rn | rm); err != nil {
+			if err := checkV(rd); err != nil {
+				return err
+			}
+			if err := checkV(rn); err != nil {
+				return err
+			}
+			if err := checkV(rm); err != nil {
 				return err
 			}
 			v[rd][0] = v[rn][0] | v[rm][0]
 			v[rd][1] = v[rn][1] | v[rm][1]
 		case (w & 0xFFE0FC00) == 0x6E201C00: // EOR.16B
-			if err := checkV(rd | rn | rm); err != nil {
+			if err := checkV(rd); err != nil {
+				return err
+			}
+			if err := checkV(rn); err != nil {
+				return err
+			}
+			if err := checkV(rm); err != nil {
 				return err
 			}
 			v[rd][0] = v[rn][0] ^ v[rm][0]
 			v[rd][1] = v[rn][1] ^ v[rm][1]
 		case (w & 0xFFE0FC00) == 0x6E601C00: // BSL.16B
-			if err := checkV(rd | rn | rm); err != nil {
+			if err := checkV(rd); err != nil {
+				return err
+			}
+			if err := checkV(rn); err != nil {
+				return err
+			}
+			if err := checkV(rm); err != nil {
 				return err
 			}
 			v[rd][0] = (v[rd][0] & v[rn][0]) | (^v[rd][0] & v[rm][0])
