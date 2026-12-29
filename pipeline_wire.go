@@ -8,6 +8,11 @@ import (
 	"github.com/thesyncim/vibekit/fastconv"
 )
 
+// WireColStrView16 selects a German-style 16-byte StringView16 column for
+// zero-copy PGv3 DataRow ('D') binary encoding (inline bytes <= 12 straight
+// from the descriptor, out-of-line bytes from the shared arena).
+const WireColStrView16 PipelineWireColKind = WireColBytes + 1
+
 func beginDataRow(dst []byte, numCols uint16) (out []byte, start int) {
 	start = len(dst)
 	out = append(dst, 'D', 0, 0, 0, 0, byte(numCols>>8), byte(numCols))
@@ -85,6 +90,54 @@ func appendPGBytes(dst []byte, b []byte) []byte {
 	return append(dst, b...)
 }
 
+// appendPGStrView16 appends a PGv3 binary length-prefixed StringView16 value
+// directly into dst with zero heap allocations. Inline strings (<= 12 bytes)
+// are decoded straight from v.Prefix and v.Tail; out-of-line strings (> 12
+// bytes) are copied zero-intermediate from arena after overflow-safe bounds
+// validation (returning ErrBounds on violation).
+func appendPGStrView16(dst []byte, v StringView16, arena []byte) ([]byte, error) {
+	sLen := uint64(v.Len)
+	if sLen <= StringView16MaxInline {
+		var inline [StringView16MaxInline]byte
+		binary.BigEndian.PutUint32(inline[0:4], v.Prefix)
+		binary.BigEndian.PutUint64(inline[4:12], v.Tail)
+		dst = append(dst, byte(v.Len>>24), byte(v.Len>>16), byte(v.Len>>8), byte(v.Len))
+		return append(dst, inline[:v.Len]...), nil
+	}
+	arenaLen := uint64(len(arena))
+	if v.Tail > arenaLen || sLen > arenaLen-v.Tail {
+		return dst, ErrBounds
+	}
+	dst = append(dst, byte(v.Len>>24), byte(v.Len>>16), byte(v.Len>>8), byte(v.Len))
+	return append(dst, arena[v.Tail:v.Tail+sLen]...), nil
+}
+
+// appendPGStrView16Into writes a PGv3 binary length-prefixed StringView16
+// value into fixed-capacity dst starting at pos with zero heap allocations and
+// strict overflow-safe destination and arena bounds checks.
+func appendPGStrView16Into(dst []byte, pos int, v StringView16, arena []byte) (int, error) {
+	sLen := uint64(v.Len)
+	need := 4 + sLen
+	if uint64(pos) > uint64(len(dst)) || need > uint64(len(dst))-uint64(pos) {
+		return pos, ErrBounds
+	}
+	if sLen <= StringView16MaxInline {
+		var inline [StringView16MaxInline]byte
+		binary.BigEndian.PutUint32(inline[0:4], v.Prefix)
+		binary.BigEndian.PutUint64(inline[4:12], v.Tail)
+		binary.BigEndian.PutUint32(dst[pos:pos+4], v.Len)
+		copy(dst[pos+4:pos+4+int(v.Len)], inline[:v.Len])
+		return pos + int(need), nil
+	}
+	arenaLen := uint64(len(arena))
+	if v.Tail > arenaLen || sLen > arenaLen-v.Tail {
+		return pos, ErrBounds
+	}
+	binary.BigEndian.PutUint32(dst[pos:pos+4], v.Len)
+	copy(dst[pos+4:pos+int(need)], arena[v.Tail:v.Tail+sLen])
+	return pos + int(need), nil
+}
+
 // validateWireCols checks upfront that every projected wire column and
 // optional NULL bitmap covers cols.RowCount, so inner emission loops skip
 // per-row bounds errors.
@@ -112,6 +165,8 @@ func (cols *PipelineCols) validateWireCols(wireCols []PipelineWireCol) error {
 			if len(cols.BytesCols[c]) < rowCount {
 				return ErrBounds
 			}
+		case WireColStrView16:
+			return ErrUnsupported
 		default:
 			return ErrInvalidIR
 		}

@@ -1,0 +1,1303 @@
+package exprjit
+
+import (
+	"bytes"
+	"encoding/binary"
+	"errors"
+	"fmt"
+	"math"
+	"math/bits"
+	"testing"
+)
+
+// Pure-Go byte-addressable virtual memory for ARM64/AMD64 wire emulators.
+// Zero unsafe; enforces strict bounds on every read/write.
+type wireEmuMem struct {
+	args       [wireArgsSize]byte
+	out        []byte
+	cols       [MaxCols][]byte
+	nulls      [MaxCols][]byte
+	sel        []byte
+	outBase    uint64
+	colsBase   uint64
+	nullsBase  uint64
+	selBase    uint64
+	stride     uint64
+	argsBase   uint64
+	maxSteps   int
+	writeCount int
+}
+
+func newWireEmuMem(specs []WireColSpec, in *WireBinaryInput) *wireEmuMem {
+	m := &wireEmuMem{
+		argsBase:  0x1000_0000,
+		outBase:   0x2000_0000,
+		colsBase:  0x3000_0000,
+		nullsBase: 0x5000_0000,
+		selBase:   0x7000_0000,
+		stride:    0x0010_0000,
+		maxSteps:  4_000_000,
+	}
+	m.out = make([]byte, len(in.Out))
+	copy(m.out, in.Out)
+
+	put := func(off uint32, v uint64) {
+		binary.LittleEndian.PutUint64(m.args[off:off+8], v)
+	}
+	put(offWireRowCount, uint64(in.RowCount))
+	put(offWireOutPtr, m.outBase)
+	put(offWireOutCap, uint64(len(in.Out)))
+	put(offWireOutPos, 0)
+	put(offWireColCount, uint64(len(specs)))
+	put(offWireOOBFlag, 0)
+
+	if len(in.SelIndices) > 0 {
+		m.sel = make([]byte, len(in.SelIndices)*4)
+		for i, idx := range in.SelIndices {
+			binary.LittleEndian.PutUint32(m.sel[i*4:], idx)
+		}
+		put(offWireSelIndicesPtr, m.selBase)
+		put(offWireSelCount, uint64(len(in.SelIndices)))
+	}
+
+	for i, s := range specs {
+		put(offWireColKinds+uint32(i)*8, uint64(s.Kind))
+		c := s.ColIdx
+		switch s.Kind {
+		case WireColInt64, WireColBool:
+			buf := make([]byte, len(in.Cols[c])*8)
+			for r, v := range in.Cols[c] {
+				binary.LittleEndian.PutUint64(buf[r*8:], uint64(v))
+			}
+			m.cols[i] = buf
+		case WireColFloat64:
+			buf := make([]byte, len(in.F64Cols[c])*8)
+			for r, v := range in.F64Cols[c] {
+				binary.LittleEndian.PutUint64(buf[r*8:], math.Float64bits(v))
+			}
+			m.cols[i] = buf
+		}
+		if len(m.cols[i]) > 0 {
+			put(offWireColPtrs+uint32(i)*8, m.colsBase+uint64(i)*m.stride)
+		} else {
+			put(offWireColPtrs+uint32(i)*8, m.colsBase+uint64(i)*m.stride)
+		}
+		if len(in.ColNulls[c]) > 0 {
+			nbuf := make([]byte, len(in.ColNulls[c])*8)
+			for w, v := range in.ColNulls[c] {
+				binary.LittleEndian.PutUint64(nbuf[w*8:], v)
+			}
+			m.nulls[i] = nbuf
+			put(offWireColNullsPtrs+uint32(i)*8, m.nullsBase+uint64(i)*m.stride)
+		}
+	}
+	return m
+}
+
+func (m *wireEmuMem) outPos() uint64 {
+	return binary.LittleEndian.Uint64(m.args[offWireOutPos:])
+}
+
+func (m *wireEmuMem) oobFlag() uint64 {
+	return binary.LittleEndian.Uint64(m.args[offWireOOBFlag:])
+}
+
+func (m *wireEmuMem) resolve(addr, size uint64, write bool) ([]byte, uint64, error) {
+	switch {
+	case addr >= m.argsBase && addr+size <= m.argsBase+uint64(len(m.args)):
+		off := addr - m.argsBase
+		if write && off < offWireOutPos {
+			return nil, 0, fmt.Errorf("illegal write to args offset %d", off)
+		}
+		return m.args[:], off, nil
+	case addr >= m.outBase && addr+size <= m.outBase+uint64(len(m.out)):
+		return m.out, addr - m.outBase, nil
+	case !write && addr >= m.selBase && addr+size <= m.selBase+uint64(len(m.sel)):
+		return m.sel, addr - m.selBase, nil
+	case !write && addr >= m.colsBase && addr < m.colsBase+MaxCols*m.stride:
+		i := (addr - m.colsBase) / m.stride
+		off := (addr - m.colsBase) % m.stride
+		if int(i) >= MaxCols || off+size > uint64(len(m.cols[i])) {
+			return nil, 0, fmt.Errorf("OOB col read i=%d off=%d size=%d len=%d", i, off, size, len(m.cols[i]))
+		}
+		return m.cols[i], off, nil
+	case !write && addr >= m.nullsBase && addr < m.nullsBase+MaxCols*m.stride:
+		i := (addr - m.nullsBase) / m.stride
+		off := (addr - m.nullsBase) % m.stride
+		if int(i) >= MaxCols || off+size > uint64(len(m.nulls[i])) {
+			return nil, 0, fmt.Errorf("OOB null read i=%d off=%d size=%d len=%d", i, off, size, len(m.nulls[i]))
+		}
+		return m.nulls[i], off, nil
+	default:
+		op := "read"
+		if write {
+			op = "write"
+		}
+		return nil, 0, fmt.Errorf("OOB %s addr=%#x size=%d", op, addr, size)
+	}
+}
+
+func (m *wireEmuMem) readU8(addr uint64) (byte, error) {
+	b, off, err := m.resolve(addr, 1, false)
+	if err != nil {
+		return 0, err
+	}
+	return b[off], nil
+}
+
+func (m *wireEmuMem) readU32(addr uint64) (uint32, error) {
+	b, off, err := m.resolve(addr, 4, false)
+	if err != nil {
+		return 0, err
+	}
+	return binary.LittleEndian.Uint32(b[off : off+4]), nil
+}
+
+func (m *wireEmuMem) readU64(addr uint64) (uint64, error) {
+	b, off, err := m.resolve(addr, 8, false)
+	if err != nil {
+		return 0, err
+	}
+	return binary.LittleEndian.Uint64(b[off : off+8]), nil
+}
+
+func (m *wireEmuMem) writeU8(addr uint64, v byte) error {
+	b, off, err := m.resolve(addr, 1, true)
+	if err != nil {
+		return err
+	}
+	b[off] = v
+	m.writeCount++
+	return nil
+}
+
+func (m *wireEmuMem) writeU16(addr uint64, v uint16) error {
+	b, off, err := m.resolve(addr, 2, true)
+	if err != nil {
+		return err
+	}
+	binary.LittleEndian.PutUint16(b[off:off+2], v)
+	m.writeCount++
+	return nil
+}
+
+func (m *wireEmuMem) writeU32(addr uint64, v uint32) error {
+	b, off, err := m.resolve(addr, 4, true)
+	if err != nil {
+		return err
+	}
+	binary.LittleEndian.PutUint32(b[off:off+4], v)
+	m.writeCount++
+	return nil
+}
+
+func (m *wireEmuMem) writeU64(addr, v uint64) error {
+	b, off, err := m.resolve(addr, 8, true)
+	if err != nil {
+		return err
+	}
+	binary.LittleEndian.PutUint64(b[off:off+8], v)
+	m.writeCount++
+	return nil
+}
+
+// runARM64WireEmu executes verified ARM64 wire machine code in a strict subset emulator.
+func runARM64WireEmu(words []uint32, m *wireEmuMem) error {
+	if err := VerifyARM64WireCode(words); err != nil {
+		return err
+	}
+	var regs [16]uint64
+	regs[0] = m.argsBase
+	var flagN, flagZ, flagC, flagV bool
+
+	getReg := func(r uint32) uint64 {
+		if r == 31 {
+			return 0
+		}
+		return regs[r]
+	}
+	setReg := func(r uint32, v uint64) error {
+		if r == 31 {
+			return nil
+		}
+		if r >= 16 {
+			return fmt.Errorf("ARM64 emu forbidden write X%d", r)
+		}
+		regs[r] = v
+		return nil
+	}
+	setFlagsSub := func(a, b uint64) {
+		res := a - b
+		flagZ = res == 0
+		flagN = (res >> 63) != 0
+		flagC = a >= b
+		flagV = ((a ^ b) & (a ^ res) >> 63) != 0
+	}
+	evalCond := func(cond uint32) bool {
+		switch cond {
+		case a64CondEQ:
+			return flagZ
+		case a64CondNE:
+			return !flagZ
+		case a64CondHS:
+			return flagC
+		case a64CondCC:
+			return !flagC
+		case a64CondHI:
+			return flagC && !flagZ
+		case a64CondLS:
+			return !flagC || flagZ
+		case a64CondGE:
+			return flagN == flagV
+		case a64CondLT:
+			return flagN != flagV
+		case a64CondGT:
+			return !flagZ && flagN == flagV
+		case a64CondLE:
+			return flagZ || flagN != flagV
+		default:
+			panic(fmt.Sprintf("unsupported ARM64 cond %d", cond))
+		}
+	}
+
+	pc := 0
+	for step := 0; step < m.maxSteps; step++ {
+		if pc < 0 || pc >= len(words) {
+			return fmt.Errorf("ARM64 emu pc=%d out of range", pc)
+		}
+		w := words[pc]
+		if w == a64RET {
+			return nil
+		}
+		rd := w & 31
+		rn := (w >> 5) & 31
+		rm := (w >> 16) & 31
+		nextPC := pc + 1
+
+		switch {
+		case (w & 0xFF800000) == 0xD2800000: // MOVZ
+			imm16 := uint64((w >> 5) & 0xFFFF)
+			hw := ((w >> 21) & 3) * 16
+			if err := setReg(rd, imm16<<hw); err != nil {
+				return err
+			}
+		case (w & 0xFF800000) == 0xF2800000: // MOVK
+			imm16 := uint64((w >> 5) & 0xFFFF)
+			hw := ((w >> 21) & 3) * 16
+			mask := ^(uint64(0xFFFF) << hw)
+			if err := setReg(rd, (getReg(rd)&mask)|(imm16<<hw)); err != nil {
+				return err
+			}
+		case (w & 0xFF800000) == 0x92800000: // MOVN
+			imm16 := uint64((w >> 5) & 0xFFFF)
+			hw := ((w >> 21) & 3) * 16
+			if err := setReg(rd, ^(imm16 << hw)); err != nil {
+				return err
+			}
+		case (w & 0xFFC00000) == 0x91000000: // ADD imm12
+			imm := uint64((w >> 10) & 0xFFF)
+			if err := setReg(rd, getReg(rn)+imm); err != nil {
+				return err
+			}
+		case (w & 0xFFE0FC00) == 0x8B000000: // ADD reg
+			if err := setReg(rd, getReg(rn)+getReg(rm)); err != nil {
+				return err
+			}
+		case (w & 0xFFE0FC00) == 0xCB000000: // SUB reg
+			if err := setReg(rd, getReg(rn)-getReg(rm)); err != nil {
+				return err
+			}
+		case (w & 0xFFE0FC00) == 0x8A000000: // AND reg
+			if err := setReg(rd, getReg(rn)&getReg(rm)); err != nil {
+				return err
+			}
+		case (w & 0xFFE0FC00) == 0xAA000000: // ORR reg
+			if err := setReg(rd, getReg(rn)|getReg(rm)); err != nil {
+				return err
+			}
+		case (w & 0xFFE0FC00) == 0xCA000000: // EOR reg
+			if err := setReg(rd, getReg(rn)^getReg(rm)); err != nil {
+				return err
+			}
+		case (w & 0xFFE0FC00) == 0x9AC02400: // LSRV
+			if err := setReg(rd, getReg(rn)>>(getReg(rm)&63)); err != nil {
+				return err
+			}
+		case (w & 0xFFE0FC00) == 0x9AC02000: // LSLV
+			if err := setReg(rd, getReg(rn)<<(getReg(rm)&63)); err != nil {
+				return err
+			}
+		case (w & 0xFFC00000) == 0xD3400000: // UBFM (LSR imm)
+			s := (w >> 16) & 63
+			if err := setReg(rd, getReg(rn)>>s); err != nil {
+				return err
+			}
+		case (w & 0xFFFFFC00) == 0xDAC00C00: // REV64
+			if err := setReg(rd, bits.ReverseBytes64(getReg(rn))); err != nil {
+				return err
+			}
+		case (w & 0xFFFFFC00) == 0x5AC00800: // REV32
+			if err := setReg(rd, uint64(bits.ReverseBytes32(uint32(getReg(rn))))); err != nil {
+				return err
+			}
+		case (w & 0xFFE00C00) == 0x9A800400: // CSINC / CSET
+			cond := (w >> 12) & 15
+			var v uint64
+			if evalCond(cond) {
+				v = getReg(rn)
+			} else {
+				v = getReg(rm) + 1
+			}
+			if err := setReg(rd, v); err != nil {
+				return err
+			}
+		case (w & 0xFFE0FC00) == 0xEB000000: // CMP reg
+			setFlagsSub(getReg(rn), getReg(rm))
+		case (w & 0xFFC00000) == 0xF9400000: // LDR X [Xn, #uimm*8]
+			off := uint64(((w >> 10) & 0xFFF) << 3)
+			v, err := m.readU64(getReg(rn) + off)
+			if err != nil {
+				return err
+			}
+			if err := setReg(rd, v); err != nil {
+				return err
+			}
+		case (w & 0xFFC00000) == 0xF9000000: // STR X [Xn, #uimm*8]
+			off := uint64(((w >> 10) & 0xFFF) << 3)
+			if err := m.writeU64(getReg(rn)+off, getReg(rd)); err != nil {
+				return err
+			}
+		case (w & 0xFFE0FC00) == 0x38606800: // LDRB Wt, [Xn, Xm]
+			v, err := m.readU8(getReg(rn) + getReg(rm))
+			if err != nil {
+				return err
+			}
+			if err := setReg(rd, uint64(v)); err != nil {
+				return err
+			}
+		case (w & 0xFFE0FC00) == 0xB8607800: // LDR Wt, [Xn, Xm, LSL #2]
+			v, err := m.readU32(getReg(rn) + (getReg(rm) << 2))
+			if err != nil {
+				return err
+			}
+			if err := setReg(rd, uint64(v)); err != nil {
+				return err
+			}
+		case (w & 0xFFE0FC00) == 0xF8607800: // LDR Xt, [Xn, Xm, LSL #3]
+			v, err := m.readU64(getReg(rn) + (getReg(rm) << 3))
+			if err != nil {
+				return err
+			}
+			if err := setReg(rd, v); err != nil {
+				return err
+			}
+		case (w & 0xFFE0FC00) == 0x38206800: // STRB Wt, [Xn, Xm]
+			if err := m.writeU8(getReg(rn)+getReg(rm), byte(getReg(rd))); err != nil {
+				return err
+			}
+		case (w & 0xFFE0FC00) == 0x78207800: // STRH Wt, [Xn, Xm, LSL #1]
+			if err := m.writeU16(getReg(rn)+(getReg(rm)<<1), uint16(getReg(rd))); err != nil {
+				return err
+			}
+		case (w & 0xFFE0FC00) == 0xB8207800: // STR Wt, [Xn, Xm, LSL #2]
+			if err := m.writeU32(getReg(rn)+(getReg(rm)<<2), uint32(getReg(rd))); err != nil {
+				return err
+			}
+		case (w & 0xFC000000) == 0x14000000: // B
+			imm := int32(w<<6) >> 6
+			nextPC = pc + int(imm)
+		case (w & 0xFF000010) == 0x54000000: // B.cond
+			if evalCond(w & 15) {
+				imm := int32(w<<8) >> 13
+				nextPC = pc + int(imm)
+			}
+		case (w & 0xFF000000) == 0xB4000000: // CBZ
+			if getReg(rd) == 0 {
+				imm := int32(w<<8) >> 13
+				nextPC = pc + int(imm)
+			}
+		case (w & 0xFF000000) == 0xB5000000: // CBNZ
+			if getReg(rd) != 0 {
+				imm := int32(w<<8) >> 13
+				nextPC = pc + int(imm)
+			}
+		default:
+			return fmt.Errorf("ARM64 emu unhandled opcode %#08x at pc=%d", w, pc)
+		}
+		pc = nextPC
+	}
+	return fmt.Errorf("ARM64 emu exceeded maxSteps=%d", m.maxSteps)
+}
+
+// runAMD64WireEmu executes verified AMD64 wire machine code in a strict subset emulator.
+func runAMD64WireEmu(code []byte, m *wireEmuMem) error {
+	if err := VerifyAMD64WireCode(code); err != nil {
+		return err
+	}
+	var regs [16]uint64
+	regs[x64RDI] = m.argsBase
+	var flagZ, flagS, flagC, flagO bool
+
+	setFlagsLogic := func(v uint64) {
+		flagZ = v == 0
+		flagS = (v >> 63) != 0
+		flagC = false
+		flagO = false
+	}
+	setFlagsSub := func(a, b uint64) {
+		res := a - b
+		flagZ = res == 0
+		flagS = (res >> 63) != 0
+		flagC = a < b // borrow (CF=1 when a < b)
+		flagO = ((a ^ b) & (a ^ res) >> 63) != 0
+	}
+	setFlagsAdd := func(a, b uint64) {
+		res := a + b
+		flagZ = res == 0
+		flagS = (res >> 63) != 0
+		flagC = res < a
+		flagO = ((^(a ^ b)) & (a ^ res) >> 63) != 0
+	}
+	evalCond := func(cond uint8) bool {
+		switch cond {
+		case x64CondE:
+			return flagZ
+		case x64CondNE:
+			return !flagZ
+		case x64CondB:
+			return flagC
+		case x64CondAE:
+			return !flagC
+		case x64CondBE:
+			return flagC || flagZ
+		case 0x7: // A
+			return !flagC && !flagZ
+		case x64CondL:
+			return flagS != flagO
+		case x64CondGE:
+			return flagS == flagO
+		case x64CondLE:
+			return flagZ || flagS != flagO
+		case x64CondG:
+			return !flagZ && flagS == flagO
+		default:
+			panic(fmt.Sprintf("unsupported AMD64 cond %#x", cond))
+		}
+	}
+
+	pc := 0
+	for step := 0; step < m.maxSteps; step++ {
+		if pc < 0 || pc >= len(code) {
+			return fmt.Errorf("AMD64 emu pc=%d out of range", pc)
+		}
+		b0 := code[pc]
+		if b0 == 0xC3 {
+			return nil
+		}
+		if b0 == 0xE9 {
+			rel := int32(binary.LittleEndian.Uint32(code[pc+1 : pc+5]))
+			pc = pc + 5 + int(rel)
+			continue
+		}
+		if b0 == 0x0F && code[pc+1] >= 0x80 && code[pc+1] <= 0x8F {
+			cond := code[pc+1] & 0x0F
+			rel := int32(binary.LittleEndian.Uint32(code[pc+2 : pc+6]))
+			if evalCond(cond) {
+				pc = pc + 6 + int(rel)
+			} else {
+				pc += 6
+			}
+			continue
+		}
+
+		if b0 < 0x40 || b0 > 0x4F {
+			return fmt.Errorf("AMD64 emu unexpected byte %#02x at pc=%d", b0, pc)
+		}
+		rexW := (b0 >> 3) & 1
+		rexR := (b0 >> 2) & 1
+		rexX := (b0 >> 1) & 1
+		rexB := b0 & 1
+		pos := pc + 1
+		op := code[pos]
+		pos++
+
+		if op >= 0xB8 && op <= 0xBF {
+			rd := (rexB << 3) | (op - 0xB8)
+			regs[rd] = binary.LittleEndian.Uint64(code[pos : pos+8])
+			pc = pos + 8
+			continue
+		}
+
+		if op == 0x0F {
+			op2 := code[pos]
+			pos++
+			if op2 >= 0xC8 && op2 <= 0xCF {
+				rd := (rexB << 3) | (op2 - 0xC8)
+				if rexW == 1 {
+					regs[rd] = bits.ReverseBytes64(regs[rd])
+				} else {
+					regs[rd] = uint64(bits.ReverseBytes32(uint32(regs[rd])))
+				}
+				pc = pos
+				continue
+			}
+			modrmB := code[pos]
+			pos++
+			mod := modrmB >> 6
+			reg := (rexR << 3) | ((modrmB >> 3) & 7)
+			rm := (rexB << 3) | (modrmB & 7)
+			if op2 == 0xB6 && mod == 0 && (rm&7) == 4 {
+				sib := code[pos]
+				pos++
+				base := (rexB << 3) | (sib & 7)
+				idx := (rexX << 3) | ((sib >> 3) & 7)
+				v, err := m.readU8(regs[base] + regs[idx])
+				if err != nil {
+					return err
+				}
+				regs[reg] = uint64(v)
+				pc = pos
+				continue
+			}
+			if op2 >= 0x90 && op2 <= 0x9F {
+				if evalCond(op2 & 0x0F) {
+					regs[rm] = (regs[rm] &^ 0xFF) | 1
+				} else {
+					regs[rm] = regs[rm] &^ 0xFF
+				}
+				pc = pos
+				continue
+			}
+			if op2 == 0xB6 {
+				regs[reg] = uint64(byte(regs[rm]))
+				pc = pos
+				continue
+			}
+			return fmt.Errorf("AMD64 emu unhandled 0F %#02x at pc=%d", op2, pc)
+		}
+
+		modrmB := code[pos]
+		pos++
+		mod := modrmB >> 6
+		reg := (rexR << 3) | ((modrmB >> 3) & 7)
+		rm := (rexB << 3) | (modrmB & 7)
+
+		switch op {
+		case 0x01: // ADD rm, reg
+			setFlagsAdd(regs[rm], regs[reg])
+			regs[rm] += regs[reg]
+		case 0x29: // SUB rm, reg
+			setFlagsSub(regs[rm], regs[reg])
+			regs[rm] -= regs[reg]
+		case 0x09: // OR rm, reg
+			regs[rm] |= regs[reg]
+			setFlagsLogic(regs[rm])
+		case 0x21: // AND rm, reg
+			regs[rm] &= regs[reg]
+			setFlagsLogic(regs[rm])
+		case 0x31: // XOR rm, reg
+			regs[rm] ^= regs[reg]
+			setFlagsLogic(regs[rm])
+		case 0x39: // CMP rm, reg
+			setFlagsSub(regs[rm], regs[reg])
+		case 0x85: // TEST rm, reg
+			setFlagsLogic(regs[rm] & regs[reg])
+		case 0x83: // ADD rm, imm8
+			imm := uint64(int64(int8(code[pos])))
+			pos++
+			setFlagsAdd(regs[rm], imm)
+			regs[rm] += imm
+		case 0xC1: // shift imm8
+			sub := (modrmB >> 3) & 7
+			sh := code[pos] & 63
+			pos++
+			switch sub {
+			case 4:
+				regs[rm] <<= sh
+			case 5:
+				regs[rm] >>= sh
+			case 7:
+				regs[rm] = uint64(int64(regs[rm]) >> sh)
+			}
+		case 0xD3: // shift CL
+			sub := (modrmB >> 3) & 7
+			sh := regs[x64RCX] & 63
+			switch sub {
+			case 4:
+				regs[rm] <<= sh
+			case 5:
+				regs[rm] >>= sh
+			case 7:
+				regs[rm] = uint64(int64(regs[rm]) >> sh)
+			}
+		case 0x88: // MOV byte [base+idx], rs8
+			sib := code[pos]
+			pos++
+			base := (rexB << 3) | (sib & 7)
+			idx := (rexX << 3) | ((sib >> 3) & 7)
+			if err := m.writeU8(regs[base]+regs[idx], byte(regs[reg])); err != nil {
+				return err
+			}
+		case 0x8B, 0x89:
+			if mod == 3 {
+				if op == 0x8B {
+					regs[reg] = regs[rm]
+				} else {
+					regs[rm] = regs[reg]
+				}
+			} else if mod == 2 {
+				disp := uint64(binary.LittleEndian.Uint32(code[pos : pos+4]))
+				pos += 4
+				if op == 0x8B {
+					v, err := m.readU64(regs[rm] + disp)
+					if err != nil {
+						return err
+					}
+					regs[reg] = v
+				} else {
+					if err := m.writeU64(regs[rm]+disp, regs[reg]); err != nil {
+						return err
+					}
+				}
+			} else if mod == 0 && (rm&7) == 4 {
+				sib := code[pos]
+				pos++
+				scale := sib >> 6
+				base := (rexB << 3) | (sib & 7)
+				idx := (rexX << 3) | ((sib >> 3) & 7)
+				addr := regs[base] + (regs[idx] << scale)
+				if op == 0x8B {
+					if scale == 2 {
+						v, err := m.readU32(addr)
+						if err != nil {
+							return err
+						}
+						regs[reg] = uint64(v)
+					} else {
+						v, err := m.readU64(addr)
+						if err != nil {
+							return err
+						}
+						regs[reg] = v
+					}
+				} else {
+					if err := m.writeU32(addr, uint32(regs[reg])); err != nil {
+						return err
+					}
+				}
+			} else {
+				return fmt.Errorf("AMD64 emu unsupported MOV mod=%d at pc=%d", mod, pc)
+			}
+		default:
+			return fmt.Errorf("AMD64 emu unhandled op %#02x at pc=%d", op, pc)
+		}
+		pc = pos
+	}
+	return fmt.Errorf("AMD64 emu exceeded maxSteps=%d", m.maxSteps)
+}
+
+func makeWireFixedDataset(rows int, withNulls bool) (PipelineCols, WireBinaryInput) {
+	var pc PipelineCols
+	var wi WireBinaryInput
+	pc.RowCount = rows
+	wi.RowCount = rows
+
+	i64Col := make([]int64, rows)
+	f64Col := make([]float64, rows)
+	boolCol := make([]int64, rows)
+	edgeI64 := []int64{0, -1, 1, math.MinInt64, math.MaxInt64, 42, -999999999999}
+	edgeF64 := []float64{0, math.Copysign(0, -1), 1.5, -3.25e12, math.NaN(), math.Inf(1), math.Inf(-1)}
+
+	for r := range rows {
+		if r < len(edgeI64) {
+			i64Col[r] = edgeI64[r]
+			f64Col[r] = edgeF64[r]
+		} else {
+			i64Col[r] = int64(r*131 - 50000)
+			f64Col[r] = float64(r)*0.125 - 10.5
+		}
+		if r%3 == 0 {
+			boolCol[r] = 0
+		} else if r%3 == 1 {
+			boolCol[r] = 1
+		} else {
+			boolCol[r] = 42 // non-zero truthy -> must encode as 1
+		}
+	}
+	pc.Cols[0] = i64Col
+	pc.F64Cols[1] = f64Col
+	pc.Cols[2] = boolCol
+	wi.Cols[0] = i64Col
+	wi.F64Cols[1] = f64Col
+	wi.Cols[2] = boolCol
+
+	if withNulls && rows > 0 {
+		words := (rows + 63) >> 6
+		n0 := make([]uint64, words)
+		n1 := make([]uint64, words)
+		n2 := make([]uint64, words)
+		for r := range rows {
+			if r%5 == 0 {
+				n0[r>>6] |= uint64(1) << (uint(r) & 63)
+			}
+			if r%7 == 1 || r == 63 || r == 64 {
+				n1[r>>6] |= uint64(1) << (uint(r) & 63)
+			}
+			if r%11 == 2 || r == rows-1 {
+				n2[r>>6] |= uint64(1) << (uint(r) & 63)
+			}
+		}
+		pc.ColNulls[0] = n0
+		pc.ColNulls[1] = n1
+		pc.ColNulls[2] = n2
+		wi.ColNulls[0] = n0
+		wi.ColNulls[1] = n1
+		wi.ColNulls[2] = n2
+	}
+	return pc, wi
+}
+
+func pipelineWireRefBytes(pc *PipelineCols, specs []WireColSpec, sel []uint32) []byte {
+	wcols := make([]PipelineWireCol, len(specs))
+	hasNull := false
+	for i, s := range specs {
+		wcols[i] = PipelineWireCol{ColIdx: s.ColIdx, Kind: s.Kind, Binary: true}
+		if len(pc.ColNulls[s.ColIdx]) > 0 {
+			hasNull = true
+		}
+	}
+	indices := sel
+	if len(indices) == 0 {
+		indices = make([]uint32, pc.RowCount)
+		for i := range indices {
+			indices[i] = uint32(i)
+		}
+	}
+	if len(indices) == 0 {
+		return nil
+	}
+	if hasNull {
+		return pc.appendWireRowsNulls(nil, wcols, indices)
+	}
+	return pc.appendWireRowsNoNull(nil, wcols, indices)
+}
+
+func TestWireNativeParityAllBackends(t *testing.T) {
+	specs := []WireColSpec{
+		{Kind: WireColInt64, ColIdx: 0},
+		{Kind: WireColFloat64, ColIdx: 1},
+		{Kind: WireColBool, ColIdx: 2},
+		{Kind: WireColInt64, ColIdx: 0}, // repeated ColIdx
+	}
+
+	armWords, _, err := EmitARM64WireBinary(specs)
+	if err != nil {
+		t.Fatalf("EmitARM64WireBinary: %v", err)
+	}
+	amdCode, err := EmitAMD64WireBinary(specs)
+	if err != nil {
+		t.Fatalf("EmitAMD64WireBinary: %v", err)
+	}
+
+	for _, rows := range []int{0, 1, 7, 64, 1025} {
+		for _, withNulls := range []bool{false, true} {
+			for _, useSel := range []bool{false, true} {
+				if useSel && rows == 0 {
+					continue
+				}
+				name := fmt.Sprintf("rows=%d/null=%v/sel=%v", rows, withNulls, useSel)
+				t.Run(name, func(t *testing.T) {
+					pc, wi := makeWireFixedDataset(rows, withNulls)
+					if useSel {
+						sel := make([]uint32, 0, rows)
+						for r := rows - 1; r >= 0; r -= 2 {
+							sel = append(sel, uint32(r))
+						}
+						if rows > 1 {
+							sel = append(sel, 0, uint32(rows-1), 0) // duplicates
+						}
+						wi.SelIndices = sel
+					}
+
+					want := pipelineWireRefBytes(&pc, specs, wi.SelIndices)
+
+					// 1. Exact-fit EvalWireBinaryFallback.
+					wi.Out = make([]byte, len(want))
+					gotN, err := EvalWireBinaryFallback(specs, &wi)
+					if err != nil {
+						t.Fatalf("EvalWireBinaryFallback exact-fit: %v", err)
+					}
+					if gotN != len(want) || !bytes.Equal(wi.Out[:gotN], want) {
+						t.Fatalf("fallback mismatch: len got=%d want=%d", gotN, len(want))
+					}
+
+					// 2. Exact-fit ARM64 emulator.
+					armMem := newWireEmuMem(specs, &wi)
+					if err := runARM64WireEmu(armWords, armMem); err != nil {
+						t.Fatalf("runARM64WireEmu: %v", err)
+					}
+					if armMem.oobFlag() != 0 {
+						t.Fatalf("ARM64 unexpected OOBFlag=%d", armMem.oobFlag())
+					}
+					if int(armMem.outPos()) != len(want) || !bytes.Equal(armMem.out[:armMem.outPos()], want) {
+						t.Fatalf("ARM64 mismatch: len got=%d want=%d", armMem.outPos(), len(want))
+					}
+
+					// 3. Exact-fit AMD64 emulator.
+					amdMem := newWireEmuMem(specs, &wi)
+					if err := runAMD64WireEmu(amdCode, amdMem); err != nil {
+						t.Fatalf("runAMD64WireEmu: %v", err)
+					}
+					if amdMem.oobFlag() != 0 {
+						t.Fatalf("AMD64 unexpected OOBFlag=%d", amdMem.oobFlag())
+					}
+					if int(amdMem.outPos()) != len(want) || !bytes.Equal(amdMem.out[:amdMem.outPos()], want) {
+						t.Fatalf("AMD64 mismatch: len got=%d want=%d", amdMem.outPos(), len(want))
+					}
+
+					// 4. 1-byte-short buffer MUST reject with ErrBounds / OOBFlag=1 and zero overflow.
+					if len(want) > 0 {
+						shortIn := wi
+						shortIn.Out = make([]byte, len(want)-1)
+						if _, err := EvalWireBinaryFallback(specs, &shortIn); !errors.Is(err, ErrBounds) {
+							t.Fatalf("fallback 1-byte-short: got err=%v, want ErrBounds", err)
+						}
+
+						armShort := newWireEmuMem(specs, &shortIn)
+						if err := runARM64WireEmu(armWords, armShort); err != nil {
+							t.Fatalf("ARM64 1-byte-short emu fault: %v", err)
+						}
+						if armShort.oobFlag() != 1 {
+							t.Fatalf("ARM64 1-byte-short: got OOBFlag=%d, want 1", armShort.oobFlag())
+						}
+
+						amdShort := newWireEmuMem(specs, &shortIn)
+						if err := runAMD64WireEmu(amdCode, amdShort); err != nil {
+							t.Fatalf("AMD64 1-byte-short emu fault: %v", err)
+						}
+						if amdShort.oobFlag() != 1 {
+							t.Fatalf("AMD64 1-byte-short: got OOBFlag=%d, want 1", amdShort.oobFlag())
+						}
+					}
+				})
+			}
+		}
+	}
+}
+
+func TestWireNativeMaxColsAndSameColIdxDualType(t *testing.T) {
+	// Same ColIdx=0 projected as Int64 and Float64, plus full MaxCols=32 plan.
+	var specs []WireColSpec
+	for i := range MaxCols {
+		switch i % 3 {
+		case 0:
+			specs = append(specs, WireColSpec{Kind: WireColInt64, ColIdx: 0})
+		case 1:
+			specs = append(specs, WireColSpec{Kind: WireColFloat64, ColIdx: 0})
+		case 2:
+			specs = append(specs, WireColSpec{Kind: WireColBool, ColIdx: 1})
+		}
+	}
+	var wi WireBinaryInput
+	wi.RowCount = 5
+	wi.Cols[0] = []int64{1, -2, 3, -4, 5}
+	wi.F64Cols[0] = []float64{1.25, -2.5, 3.75, math.NaN(), math.Inf(1)}
+	wi.Cols[1] = []int64{0, 1, 9, 0, -1}
+
+	var pc PipelineCols
+	pc.RowCount = wi.RowCount
+	pc.Cols[0] = wi.Cols[0]
+	pc.F64Cols[0] = wi.F64Cols[0]
+	pc.Cols[1] = wi.Cols[1]
+	want := pipelineWireRefBytes(&pc, specs, nil)
+
+	armWords, _, err := EmitARM64WireBinary(specs)
+	if err != nil {
+		t.Fatalf("EmitARM64WireBinary(32 cols): %v", err)
+	}
+	amdCode, err := EmitAMD64WireBinary(specs)
+	if err != nil {
+		t.Fatalf("EmitAMD64WireBinary(32 cols): %v", err)
+	}
+
+	wi.Out = make([]byte, len(want))
+	if n, err := EvalWireBinaryFallback(specs, &wi); err != nil || n != len(want) || !bytes.Equal(wi.Out[:n], want) {
+		t.Fatalf("fallback 32-col mismatch: n=%d want=%d err=%v", n, len(want), err)
+	}
+	armMem := newWireEmuMem(specs, &wi)
+	if err := runARM64WireEmu(armWords, armMem); err != nil || armMem.oobFlag() != 0 || !bytes.Equal(armMem.out[:armMem.outPos()], want) {
+		t.Fatalf("ARM64 32-col mismatch: pos=%d want=%d oob=%d err=%v", armMem.outPos(), len(want), armMem.oobFlag(), err)
+	}
+	amdMem := newWireEmuMem(specs, &wi)
+	if err := runAMD64WireEmu(amdCode, amdMem); err != nil || amdMem.oobFlag() != 0 || !bytes.Equal(amdMem.out[:amdMem.outPos()], want) {
+		t.Fatalf("AMD64 32-col mismatch: pos=%d want=%d oob=%d err=%v", amdMem.outPos(), len(want), amdMem.oobFlag(), err)
+	}
+}
+
+func TestWireNativeSelIndicesBounds(t *testing.T) {
+	specs := []WireColSpec{{Kind: WireColInt64, ColIdx: 0}}
+	armWords, _, err := EmitARM64WireBinary(specs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	amdCode, err := EmitAMD64WireBinary(specs)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Case 1: SelIndices[1] >= RowCount.
+	inOOB := WireBinaryInput{
+		RowCount:   3,
+		SelIndices: []uint32{0, 3},
+		Out:        make([]byte, 128),
+	}
+	inOOB.Cols[0] = []int64{10, 20, 30}
+	if _, err := EvalWireBinaryFallback(specs, &inOOB); !errors.Is(err, ErrBounds) {
+		t.Fatalf("fallback OOB sel: got %v want ErrBounds", err)
+	}
+	am := newWireEmuMem(specs, &inOOB)
+	if err := runARM64WireEmu(armWords, am); err != nil || am.oobFlag() != 1 {
+		t.Fatalf("ARM64 OOB sel: oob=%d err=%v", am.oobFlag(), err)
+	}
+	xm := newWireEmuMem(specs, &inOOB)
+	if err := runAMD64WireEmu(amdCode, xm); err != nil || xm.oobFlag() != 1 {
+		t.Fatalf("AMD64 OOB sel: oob=%d err=%v", xm.oobFlag(), err)
+	}
+
+	// Case 2: RowCount == 0 with non-empty SelIndices.
+	inEmpty := WireBinaryInput{
+		RowCount:   0,
+		SelIndices: []uint32{0},
+		Out:        make([]byte, 64),
+	}
+	if _, err := EvalWireBinaryFallback(specs, &inEmpty); !errors.Is(err, ErrBounds) {
+		t.Fatalf("fallback empty RowCount + sel: got %v want ErrBounds", err)
+	}
+	am2 := newWireEmuMem(specs, &inEmpty)
+	if err := runARM64WireEmu(armWords, am2); err != nil || am2.oobFlag() != 1 {
+		t.Fatalf("ARM64 empty RowCount + sel: oob=%d err=%v", am2.oobFlag(), err)
+	}
+	xm2 := newWireEmuMem(specs, &inEmpty)
+	if err := runAMD64WireEmu(amdCode, xm2); err != nil || xm2.oobFlag() != 1 {
+		t.Fatalf("AMD64 empty RowCount + sel: oob=%d err=%v", xm2.oobFlag(), err)
+	}
+}
+
+func TestWireStrView16ParityAndBounds(t *testing.T) {
+	var arena StringArena
+	samples := []string{
+		"",
+		"x",
+		"ab\x00d",
+		"123456789012",  // exact inline limit (12)
+		"1234567890123", // first out-of-line (13)
+		"hello, world! this is an out-of-line German string with \x00 NUL bytes",
+		string(bytes.Repeat([]byte("Q"), 2048)),
+	}
+	sv := make([]StringView16, len(samples))
+	rawBytes := make([][]byte, len(samples))
+	ids := make([]int64, len(samples))
+	for i, s := range samples {
+		sv[i] = arena.AppendString(s)
+		rawBytes[i] = []byte(s)
+		ids[i] = int64(100 + i)
+	}
+
+	var pc PipelineCols
+	pc.RowCount = len(samples)
+	pc.Cols[0] = ids
+	pc.BytesCols[1] = rawBytes
+	nulls := []uint64{0b0010_0001} // row 0 (empty) and row 5 (out-of-line) are NULL
+	pc.ColNulls[1] = nulls
+
+	refSpecs := []WireColSpec{
+		{Kind: WireColInt64, ColIdx: 0},
+		{Kind: WireColBytes, ColIdx: 1},
+	}
+	want := pipelineWireRefBytes(&pc, refSpecs, nil)
+
+	specs := []WireColSpec{
+		{Kind: WireColInt64, ColIdx: 0},
+		{Kind: WireColStrView16, ColIdx: 1},
+	}
+	var wi WireBinaryInput
+	wi.RowCount = len(samples)
+	wi.Cols[0] = ids
+	wi.StrCols[1] = sv
+	wi.ColNulls[1] = nulls
+	wi.Arena = arena.Bytes()
+	wi.Out = make([]byte, len(want))
+
+	gotN, err := EvalWireBinaryFallback(specs, &wi)
+	if err != nil {
+		t.Fatalf("EvalWireBinaryFallback StrView16: %v", err)
+	}
+	if gotN != len(want) || !bytes.Equal(wi.Out[:gotN], want) {
+		t.Fatalf("StrView16 wire mismatch: got len=%d want len=%d", gotN, len(want))
+	}
+
+	// 1-byte-short Out must return ErrBounds.
+	wi.Out = make([]byte, len(want)-1)
+	if _, err := EvalWireBinaryFallback(specs, &wi); !errors.Is(err, ErrBounds) {
+		t.Fatalf("StrView16 1-byte-short: got %v want ErrBounds", err)
+	}
+
+	// appendPGStrView16 direct check (inline + out-of-line + OOB).
+	var buf []byte
+	for i, v := range sv {
+		buf, err = appendPGStrView16(buf, v, arena.Bytes())
+		if err != nil {
+			t.Fatalf("appendPGStrView16[%d]: %v", i, err)
+		}
+	}
+	var wantDirect []byte
+	for _, b := range rawBytes {
+		wantDirect = appendPGBytes(wantDirect, b)
+	}
+	if !bytes.Equal(buf, wantDirect) {
+		t.Fatalf("appendPGStrView16 direct mismatch")
+	}
+
+	// OOB arena descriptor cases (tail > arenaLen, len > arenaLen-tail, wraparound).
+	oobViews := []StringView16{
+		{Len: 13, Tail: uint64(len(arena.Bytes()))},
+		{Len: 20, Tail: uint64(len(arena.Bytes()) - 10)},
+		{Len: 16, Tail: math.MaxUint64 - 4},
+	}
+	for i, bad := range oobViews {
+		if _, err := appendPGStrView16(nil, bad, arena.Bytes()); !errors.Is(err, ErrBounds) {
+			t.Fatalf("appendPGStrView16 OOB[%d]: got %v want ErrBounds", i, err)
+		}
+		if _, err := appendPGStrView16Into(make([]byte, 128), 0, bad, arena.Bytes()); !errors.Is(err, ErrBounds) {
+			t.Fatalf("appendPGStrView16Into OOB[%d]: got %v want ErrBounds", i, err)
+		}
+		badIn := wi
+		badIn.Out = make([]byte, len(want)+64)
+		badIn.StrCols[1] = []StringView16{bad}
+		badIn.ColNulls[1] = nil
+		badIn.RowCount = 1
+		if _, err := EvalWireBinaryFallback(specs, &badIn); !errors.Is(err, ErrBounds) {
+			t.Fatalf("EvalWireBinaryFallback OOB[%d]: got %v want ErrBounds", i, err)
+		}
+	}
+
+	// PipelineCols.validateWireCols rejects WireColStrView16 cleanly.
+	if err := pc.validateWireCols([]PipelineWireCol{{ColIdx: 1, Kind: WireColStrView16}}); !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("validateWireCols(WireColStrView16): got %v want ErrUnsupported", err)
+	}
+
+	// Native fixed-width emitters reject WireColStrView16 cleanly.
+	if _, _, err := EmitARM64WireBinary(specs); !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("EmitARM64WireBinary(StrView16): got %v want ErrUnsupported", err)
+	}
+	if _, err := EmitAMD64WireBinary(specs); !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("EmitAMD64WireBinary(StrView16): got %v want ErrUnsupported", err)
+	}
+}
+
+func TestWireBinaryZeroAllocsWarm(t *testing.T) {
+	var arena StringArena
+	rows := 64
+	i64 := make([]int64, rows)
+	f64 := make([]float64, rows)
+	bcol := make([]int64, rows)
+	sv := make([]StringView16, rows)
+	for r := range rows {
+		i64[r] = int64(r)
+		f64[r] = float64(r) * 0.5
+		bcol[r] = int64(r & 1)
+		if r%2 == 0 {
+			sv[r] = arena.AppendString("inline12")
+		} else {
+			sv[r] = arena.AppendString("out-of-line-string-payload")
+		}
+	}
+	specs := []WireColSpec{
+		{Kind: WireColInt64, ColIdx: 0},
+		{Kind: WireColFloat64, ColIdx: 1},
+		{Kind: WireColBool, ColIdx: 2},
+		{Kind: WireColStrView16, ColIdx: 3},
+	}
+	var wi WireBinaryInput
+	wi.RowCount = rows
+	wi.Cols[0] = i64
+	wi.F64Cols[1] = f64
+	wi.Cols[2] = bcol
+	wi.StrCols[3] = sv
+	wi.Arena = arena.Bytes()
+	wi.Out = make([]byte, rows*128)
+
+	allocs := testing.AllocsPerRun(50, func() {
+		n, err := EvalWireBinaryFallback(specs, &wi)
+		if err != nil || n == 0 {
+			t.Fatalf("unexpected err=%v n=%d", err, n)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("EvalWireBinaryFallback warm allocs=%.2f, want 0", allocs)
+	}
+}
+
+func TestWireCompileAndHookLifecycle(t *testing.T) {
+	specs := []WireColSpec{
+		{Kind: WireColInt64, ColIdx: 0},
+		{Kind: WireColBool, ColIdx: 1},
+	}
+
+	// Fallback path (no hook).
+	prevHook := compileWireBinaryHook
+	compileWireBinaryHook = nil
+	t.Cleanup(func() { compileWireBinaryHook = prevHook })
+
+	c, err := CompileWireBinary(specs)
+	if err != nil {
+		t.Fatalf("CompileWireBinary fallback: %v", err)
+	}
+	if c.IsNative() {
+		t.Fatalf("expected fallback encoder (IsNative=false)")
+	}
+	if !c.Plan().FixedWidthOnly() || c.Plan().NumCols() != 2 || c.Plan().MaxRowBytes() != 24 {
+		t.Fatalf("unexpected plan: %+v", c.Plan())
+	}
+
+	var wi WireBinaryInput
+	wi.RowCount = 2
+	wi.Cols[0] = []int64{10, 20}
+	wi.Cols[1] = []int64{1, 0}
+	wi.Out = make([]byte, 48)
+	n, err := c.Emit(&wi)
+	if err != nil || n != 48 {
+		t.Fatalf("fallback Emit: n=%d err=%v", n, err)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+	var nilEnc *CompiledWireBinary
+	if err := nilEnc.Close(); err != nil || nilEnc.IsNative() {
+		t.Fatalf("nil receiver Close/IsNative unexpected")
+	}
+
+	// Hook path (native).
+	closed := false
+	compileWireBinaryHook = func(got []WireColSpec) (func(*WireBinaryInput) (int, error), func() error, error) {
+		return func(in *WireBinaryInput) (int, error) {
+				return EvalWireBinaryFallback(got, in)
+			}, func() error {
+				closed = true
+				return nil
+			}, nil
+	}
+	cn, err := CompileWireBinary(specs)
+	if err != nil {
+		t.Fatalf("CompileWireBinary hook: %v", err)
+	}
+	if !cn.IsNative() {
+		t.Fatalf("expected native encoder (IsNative=true)")
+	}
+	if n, err := cn.Emit(&wi); err != nil || n != 48 {
+		t.Fatalf("hook Emit: n=%d err=%v", n, err)
+	}
+	if err := cn.Close(); err != nil || !closed {
+		t.Fatalf("hook Close: closed=%v err=%v", closed, err)
+	}
+}
+
+func TestWireARM64VerifierNegative(t *testing.T) {
+	specs := []WireColSpec{{Kind: WireColInt64, ColIdx: 0}}
+	good, _, err := EmitARM64WireBinary(specs)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name  string
+		words []uint32
+	}{
+		{"empty", nil},
+		{"no_ret", []uint32{0xD2800003}},
+		{"early_ret", []uint32{a64RET, a64RET}},
+		{"forbidden_svc", []uint32{0xD4000001, a64RET}},
+		{"forbidden_x16", []uint32{0xD2800010, a64RET}}, // MOVZ X16, #0
+		{"modify_x0_args", []uint32{0xD2800000, a64RET}},
+		{"modify_x1_loop", []uint32{0xD2800021, a64RET}}, // MOVZ X1, #1
+		{"untrusted_ldr_base", []uint32{0xD2800003, 0xF9400064, a64RET}},
+		{"unguarded_back_branch", []uint32{0xD2800003, 0x54FFFFE0, a64RET}},
+		{"missing_bounds_check", func() []uint32 {
+			cp := append([]uint32(nil), good...)
+			// Replace the `CMP rowBytes, rem; B.HI oob` branch with harmless NOP-like MOVZ X10, #0.
+			for i := 0; i < len(cp)-1; i++ {
+				// Find B.HI (0x54xxxx08) immediately following CMP (0xEBxxxxxx)
+				if (cp[i]&0xFFE0FC00) == 0xEB000000 && (cp[i+1]&0xFF00001F) == (0x54000000|a64CondHI) {
+					rn := (cp[i] >> 5) & 31
+					rm := (cp[i] >> 16) & 31
+					if rn == w64RowBytes && rm == w64TmpA {
+						cp[i+1] = 0xD280000A // MOVZ X10, #0
+						break
+					}
+				}
+			}
+			return cp
+		}()},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := VerifyARM64WireCode(tc.words); !errors.Is(err, ErrVerifyRejected) {
+				t.Fatalf("VerifyARM64WireCode(%s): got err=%v, want ErrVerifyRejected", tc.name, err)
+			}
+		})
+	}
+}
+
+func TestWireAMD64VerifierNegative(t *testing.T) {
+	specs := []WireColSpec{{Kind: WireColInt64, ColIdx: 0}}
+	good, err := EmitAMD64WireBinary(specs)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	cases := []struct {
+		name string
+		code []byte
+	}{
+		{"empty", nil},
+		{"no_ret", []byte{0x48, 0x31, 0xC0}},
+		{"forbidden_syscall", []byte{0x0F, 0x05, 0xC3}},
+		{"forbidden_rbx", []byte{0x48, 0xB8 + 3, 0, 0, 0, 0, 0, 0, 0, 0, 0xC3}},
+		{"forbidden_r14", []byte{0x49, 0xB8 + 6, 0, 0, 0, 0, 0, 0, 0, 0, 0xC3}},
+		{"modify_rdi", []byte{0x48, 0x31, 0xFF, 0xC3}},
+		{"untrusted_deref", []byte{0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0x48, 0x8B, 0x88, 0, 0, 0, 0, 0xC3}},
+		{"missing_bounds_check", func() []byte {
+			cp := append([]byte(nil), good...)
+			// Overwrite the second JA (0x0F 0x87 rel32) after SUB RAX, R10; CMP RDX, RAX with a harmless MOV RAX, RAX.
+			jaCount := 0
+			for i := 0; i < len(cp)-6; i++ {
+				if cp[i] == 0x0F && cp[i+1] == 0x87 {
+					jaCount++
+					if jaCount == 2 {
+						// Replace 6-byte Jcc with two 3-byte `mov rax, rax` (0x48 0x89 0xC0).
+						cp[i] = 0x48
+						cp[i+1] = 0x89
+						cp[i+2] = 0xC0
+						cp[i+3] = 0x48
+						cp[i+4] = 0x89
+						cp[i+5] = 0xC0
+						break
+					}
+				}
+			}
+			return cp
+		}()},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := VerifyAMD64WireCode(tc.code); !errors.Is(err, ErrVerifyRejected) {
+				t.Fatalf("VerifyAMD64WireCode(%s): got err=%v, want ErrVerifyRejected", tc.name, err)
+			}
+		})
+	}
+}

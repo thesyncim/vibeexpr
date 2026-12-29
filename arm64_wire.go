@@ -1,0 +1,972 @@
+package exprjit
+
+import "fmt"
+
+// wireArgs is the fixed 832-byte pointer-free ABI passed to native ARM64 and
+// AMD64 PGv3 binary DataRow ('D') encoders. Every field is 8-byte aligned and
+// contains zero Go pointers.
+type wireArgs struct {
+	RowCount      uint64           // offset 0
+	OutPtr        uintptr          // offset 8
+	OutCap        uint64           // offset 16
+	OutPos        uint64           // offset 24
+	ColCount      uint64           // offset 32
+	SelIndicesPtr uintptr          // offset 40
+	SelCount      uint64           // offset 48
+	OOBFlag       uint64           // offset 56
+	ColKinds      [MaxCols]uint64  // offset 64
+	ColPtrs       [MaxCols]uintptr // offset 320
+	ColNullsPtrs  [MaxCols]uintptr // offset 576
+}
+
+const (
+	offWireRowCount      = 0
+	offWireOutPtr        = 8
+	offWireOutCap        = 16
+	offWireOutPos        = 24
+	offWireColCount      = 32
+	offWireSelIndicesPtr = 40
+	offWireSelCount      = 48
+	offWireOOBFlag       = 56
+	offWireColKinds      = 64
+	offWireColPtrs       = offWireColKinds + MaxCols*8     // 320
+	offWireColNullsPtrs  = offWireColPtrs + MaxCols*8      // 576
+	wireArgsSize         = offWireColNullsPtrs + MaxCols*8 // 832
+)
+
+// ARM64 wire register discipline (caller-saved X0..X15 only; X0 immutable):
+//
+//	X0  = argsPtr (*wireArgs, immutable)
+//	X1  = loopIdx (0..loopCount-1, strictly incremented by 1)
+//	X2  = loopCount (SelCount if SelCount > 0, else RowCount)
+//	X3  = outPtr (borrowed *byte)
+//	X4  = outCap (uint64)
+//	X5  = outPos (uint64)
+//	X6  = rowIdx (SelIndices[X1] if SelCount > 0, else X1)
+//	X7  = cursor (outPtr + outPos, advanced strictly inside bounded row)
+//	X8  = rowBytes (exact PGv3 DataRow byte size for current row)
+//	X9  = borrowed col / null / sel pointer
+//	X10..X12 = scratch
+//	X13 = constant 0
+//	X14 = constant 1
+//	X15 = rowCount (bound for SelIndices[X1] < RowCount)
+const (
+	w64Args     uint32 = 0
+	w64Idx      uint32 = 1
+	w64LoopCnt  uint32 = 2
+	w64OutPtr   uint32 = 3
+	w64OutCap   uint32 = 4
+	w64OutPos   uint32 = 5
+	w64Row      uint32 = 6
+	w64Cursor   uint32 = 7
+	w64RowBytes uint32 = 8
+	w64Ptr      uint32 = 9
+	w64TmpA     uint32 = 10
+	w64TmpB     uint32 = 11
+	w64TmpC     uint32 = 12
+	w64Zero     uint32 = 13
+	w64One      uint32 = 14
+	w64RowCount uint32 = 15
+)
+
+func validateNativeWireSpecs(specs []WireColSpec) error {
+	if len(specs) == 0 {
+		return fmt.Errorf("%w: empty wire column list", ErrInvalidIR)
+	}
+	if len(specs) > MaxCols {
+		return fmt.Errorf("%w: wire column count %d exceeds MaxCols %d", ErrUnsupported, len(specs), MaxCols)
+	}
+	for i, s := range specs {
+		if s.ColIdx < 0 || s.ColIdx >= MaxCols {
+			return fmt.Errorf("%w: wire col[%d].ColIdx %d out of [0,%d)", ErrInvalidIR, i, s.ColIdx, MaxCols)
+		}
+		switch s.Kind {
+		case WireColInt64, WireColFloat64, WireColBool:
+		case WireColStrView16:
+			return fmt.Errorf("%w: native fixed-width wire emitter does not support WireColStrView16", ErrUnsupported)
+		default:
+			return fmt.Errorf("%w: wire col[%d] unsupported kind %d", ErrInvalidIR, i, s.Kind)
+		}
+	}
+	return nil
+}
+
+// EmitARM64WireBinary compiles fixed-width PGv3 binary DataRow ('D') framing
+// (WireColInt64, WireColFloat64, WireColBool) into verified ARM64 machine code.
+// Every emitted row computes its exact byte size (honoring per-column NULL
+// bitmaps), enforces overflow-safe OutPos + rowBytes <= OutCap before writing
+// any byte, and uses rev32/rev64/strbIdx/strhIdx/strWIdx4/ldrbIdx/ldrIdx8.
+func EmitARM64WireBinary(specs []WireColSpec) ([]uint32, []byte, error) {
+	if err := validateNativeWireSpecs(specs); err != nil {
+		return nil, nil, err
+	}
+
+	var a a64Asm
+	var oobBranches []int
+
+	// Prologue constants and loop count selection.
+	a.movZ(w64Zero, 0, 0)
+	a.movZ(w64One, 1, 0)
+	a.ldrOff(w64RowCount, w64Args, offWireRowCount)
+	a.ldrOff(w64LoopCnt, w64Args, offWireSelCount)
+	hasSelCount := a.pos()
+	a.cbnz(w64LoopCnt, 0)
+	a.orr(w64LoopCnt, a64XZR, w64RowCount)
+	a.patchCBNZ(hasSelCount, w64LoopCnt, a.pos())
+
+	earlyRet := a.pos()
+	a.cbz(w64LoopCnt, 0)
+
+	// Load output descriptors.
+	a.ldrOff(w64OutPtr, w64Args, offWireOutPtr)
+	a.ldrOff(w64OutCap, w64Args, offWireOutCap)
+	a.ldrOff(w64OutPos, w64Args, offWireOutPos)
+
+	// Defensive non-nil check on output buffer pointer and every column pointer.
+	oobBranches = append(oobBranches, a.pos())
+	a.cbz(w64OutPtr, 0)
+	for i := range specs {
+		a.ldrOff(w64Ptr, w64Args, offWireColPtrs+uint32(i)*8)
+		oobBranches = append(oobBranches, a.pos())
+		a.cbz(w64Ptr, 0)
+	}
+
+	// Loop init: X1 = 0.
+	a.movZ(w64Idx, 0, 0)
+	loopHead := a.pos()
+
+	// Resolve effective row index: SelIndices[X1] (bounds-checked < RowCount) or X1.
+	a.ldrOff(w64TmpA, w64Args, offWireSelCount)
+	noSel := a.pos()
+	a.cbz(w64TmpA, 0)
+	a.ldrOff(w64Ptr, w64Args, offWireSelIndicesPtr)
+	oobBranches = append(oobBranches, a.pos())
+	a.cbz(w64Ptr, 0)
+	a.ldrwIdx(w64Row, w64Ptr, w64Idx)
+	a.cmp(w64Row, w64RowCount)
+	oobBranches = append(oobBranches, a.pos())
+	a.bCond(a64CondHS, 0)
+	haveRow := a.pos()
+	a.b(0)
+	a.patchCBZ(noSel, w64TmpA, a.pos())
+	a.orr(w64Row, a64XZR, w64Idx)
+	a.patchB(haveRow, a.pos())
+
+	// Pass 1: compute exact rowBytes (7 + sum(4 if NULL else fixedWidth)).
+	a.movZ(w64RowBytes, 7, 0)
+	for i, s := range specs {
+		colBytes := uint32(12)
+		if s.Kind == WireColBool {
+			colBytes = 5
+		}
+		a.ldrOff(w64Ptr, w64Args, offWireColNullsPtrs+uint32(i)*8)
+		notNullA := a.pos()
+		a.cbz(w64Ptr, 0)
+		a.lsrImm(w64TmpA, w64Row, 3)
+		a.ldrbIdx(w64TmpA, w64Ptr, w64TmpA)
+		a.movZ(w64TmpB, 7, 0)
+		a.and(w64TmpB, w64Row, w64TmpB)
+		a.lsrv(w64TmpA, w64TmpA, w64TmpB)
+		a.and(w64TmpA, w64TmpA, w64One)
+		notNullB := a.pos()
+		a.cbz(w64TmpA, 0)
+		a.addImm(w64RowBytes, w64RowBytes, 4)
+		doneSz := a.pos()
+		a.b(0)
+		notNullPos := a.pos()
+		a.patchCBZ(notNullA, w64Ptr, notNullPos)
+		a.patchCBZ(notNullB, w64TmpA, notNullPos)
+		a.addImm(w64RowBytes, w64RowBytes, colBytes)
+		a.patchB(doneSz, a.pos())
+	}
+
+	// Overflow-safe bounds check: OutPos <= OutCap && rowBytes <= OutCap - OutPos.
+	a.cmp(w64OutPos, w64OutCap)
+	oobBranches = append(oobBranches, a.pos())
+	a.bCond(a64CondHI, 0)
+	a.sub(w64TmpA, w64OutCap, w64OutPos)
+	a.cmp(w64RowBytes, w64TmpA)
+	oobBranches = append(oobBranches, a.pos())
+	a.bCond(a64CondHI, 0)
+
+	// Pass 2: emit PGv3 DataRow ('D') header + binary column payloads.
+	a.add(w64Cursor, w64OutPtr, w64OutPos)
+
+	// 'D' message tag.
+	a.movZ(w64TmpA, 'D', 0)
+	a.strbIdx(w64TmpA, w64Cursor, w64Zero)
+	a.addImm(w64Cursor, w64Cursor, 1)
+
+	// int32BE(rowBytes - 1).
+	a.sub(w64TmpA, w64RowBytes, w64One)
+	a.rev32(w64TmpA, w64TmpA)
+	a.strWIdx4(w64TmpA, w64Cursor, w64Zero)
+	a.addImm(w64Cursor, w64Cursor, 4)
+
+	// int16BE(numCols).
+	numCols := uint32(len(specs))
+	be16 := ((numCols & 0xFF) << 8) | ((numCols >> 8) & 0xFF)
+	a.movZ(w64TmpA, be16, 0)
+	a.strhIdx(w64TmpA, w64Cursor, w64Zero)
+	a.addImm(w64Cursor, w64Cursor, 2)
+
+	for i, s := range specs {
+		a.ldrOff(w64Ptr, w64Args, offWireColNullsPtrs+uint32(i)*8)
+		emitValA := a.pos()
+		a.cbz(w64Ptr, 0)
+		a.lsrImm(w64TmpA, w64Row, 3)
+		a.ldrbIdx(w64TmpA, w64Ptr, w64TmpA)
+		a.movZ(w64TmpB, 7, 0)
+		a.and(w64TmpB, w64Row, w64TmpB)
+		a.lsrv(w64TmpA, w64TmpA, w64TmpB)
+		a.and(w64TmpA, w64TmpA, w64One)
+		emitValB := a.pos()
+		a.cbz(w64TmpA, 0)
+
+		// SQL NULL: int32BE(-1) = 0xFFFFFFFF.
+		a.movN(w64TmpA, 0, 0)
+		a.strWIdx4(w64TmpA, w64Cursor, w64Zero)
+		a.addImm(w64Cursor, w64Cursor, 4)
+		nextCol := a.pos()
+		a.b(0)
+
+		emitValPos := a.pos()
+		a.patchCBZ(emitValA, w64Ptr, emitValPos)
+		a.patchCBZ(emitValB, w64TmpA, emitValPos)
+
+		a.ldrOff(w64Ptr, w64Args, offWireColPtrs+uint32(i)*8)
+		a.ldrIdx8(w64TmpA, w64Ptr, w64Row)
+		switch s.Kind {
+		case WireColInt64, WireColFloat64:
+			a.movZ(w64TmpB, 8, 0)
+			a.rev32(w64TmpB, w64TmpB)
+			a.strWIdx4(w64TmpB, w64Cursor, w64Zero)
+			a.addImm(w64Cursor, w64Cursor, 4)
+			a.rev64(w64TmpA, w64TmpA)
+			a.strWIdx4(w64TmpA, w64Cursor, w64Zero)
+			a.lsrImm(w64TmpC, w64TmpA, 32)
+			a.strWIdx4(w64TmpC, w64Cursor, w64One)
+			a.addImm(w64Cursor, w64Cursor, 8)
+		case WireColBool:
+			a.rev32(w64TmpB, w64One)
+			a.strWIdx4(w64TmpB, w64Cursor, w64Zero)
+			a.addImm(w64Cursor, w64Cursor, 4)
+			a.cmp(w64TmpA, a64XZR)
+			a.cset(w64TmpB, a64CondNE)
+			a.strbIdx(w64TmpB, w64Cursor, w64Zero)
+			a.addImm(w64Cursor, w64Cursor, 1)
+		}
+		a.patchB(nextCol, a.pos())
+	}
+
+	// Advance OutPos by exact emitted rowBytes.
+	a.add(w64OutPos, w64OutPos, w64RowBytes)
+
+	// Strict monotone loop tail: ADD X1, X1, #1; CMP X1, X2; B.LT loopHead.
+	a.addImm(w64Idx, w64Idx, 1)
+	a.cmp(w64Idx, w64LoopCnt)
+	a.bCond(a64CondLT, loopHead-a.pos())
+
+	// Normal exit: write updated OutPos and jump to RET.
+	a.strOff(w64OutPos, w64Args, offWireOutPos)
+	doneExit := a.pos()
+	a.b(0)
+
+	// OOB / bounds exit: preserve OutPos, set OOBFlag = 1.
+	oobExit := a.pos()
+	a.strOff(w64OutPos, w64Args, offWireOutPos)
+	a.strOff(w64One, w64Args, offWireOOBFlag)
+
+	retPos := a.pos()
+	a.patchCBZ(earlyRet, w64LoopCnt, retPos)
+	a.patchB(doneExit, retPos)
+	for _, bIdx := range oobBranches {
+		w := a.words[bIdx]
+		switch {
+		case (w & 0xFF000000) == 0xB4000000:
+			a.patchCBZ(bIdx, w&31, oobExit)
+		case (w & 0xFF000010) == 0x54000000:
+			a.patchBCond(bIdx, w&15, oobExit)
+		default:
+			return nil, nil, fmt.Errorf("%w: unexpected OOB branch opcode %#08x", ErrVerifyRejected, w)
+		}
+	}
+	a.emit(a64RET)
+
+	return a.finalize(VerifyARM64WireCode, "arm64_wire")
+}
+
+type wireProv uint8
+
+const (
+	wProvNone wireProv = iota
+	wProvArgs
+	wProvOutPtr
+	wProvOutElem
+	wProvColPtr
+	wProvNullPtr
+	wProvSelPtr
+	wProvOutCap
+	wProvOutPos
+	wProvOutRem
+	wProvConflict
+)
+
+func wireProvMeet(a, b wireProv) wireProv {
+	if a == b {
+		return a
+	}
+	return wProvConflict
+}
+
+func isWireArgsReadOff(off uint32) bool {
+	return off == offWireRowCount ||
+		off == offWireOutPtr ||
+		off == offWireOutCap ||
+		off == offWireOutPos ||
+		off == offWireColCount ||
+		off == offWireSelIndicesPtr ||
+		off == offWireSelCount ||
+		off == offWireOOBFlag ||
+		(off >= offWireColKinds && off < wireArgsSize && off%8 == 0)
+}
+
+func isWireArgsWriteOff(off uint32) bool {
+	return off == offWireOutPos || off == offWireOOBFlag
+}
+
+func wireArgsPtrProv(off uint32) (wireProv, bool) {
+	switch {
+	case off == offWireOutPtr:
+		return wProvOutPtr, true
+	case off == offWireOutCap:
+		return wProvOutCap, true
+	case off == offWireOutPos:
+		return wProvOutPos, true
+	case off == offWireSelIndicesPtr:
+		return wProvSelPtr, true
+	case off >= offWireColPtrs && off < offWireColNullsPtrs && off%8 == 0:
+		return wProvColPtr, true
+	case off >= offWireColNullsPtrs && off < wireArgsSize && off%8 == 0:
+		return wProvNullPtr, true
+	default:
+		return wProvNone, false
+	}
+}
+
+func isWirePtrProv(p wireProv) bool {
+	return p == wProvArgs || p == wProvOutPtr || p == wProvOutElem ||
+		p == wProvColPtr || p == wProvNullPtr || p == wProvSelPtr
+}
+
+// VerifyARM64WireCode statically decodes and verifies an ARM64 PGv3 binary
+// DataRow encoder stream before mapping executable pages.
+//
+// Enforces:
+//   - Only caller-saved X0..X15 written; X0 (argsPtr) immutable.
+//   - X1 written only by prologue MOVZ X1, #0 or loop tail ADD X1, X1, #1.
+//   - At most one backward branch, strictly guarded by ADD X1, X1, #1; CMP X1, X2; B.LT.
+//   - Forward-only non-loop branches with in-bounds targets; single final RET.
+//   - Sound pointer-provenance fixpoint across all reachable paths ensuring
+//     every load/store uses an exact authorized base and never leaks pointers.
+//   - Mandatory overflow-safe bounds-check dominance (OutPos <= OutCap and
+//     rowBytes <= OutCap - OutPos) before any store to OutElem.
+func VerifyARM64WireCode(words []uint32) error {
+	if len(words) == 0 {
+		return fmt.Errorf("%w: empty ARM64 wire stream", ErrVerifyRejected)
+	}
+	if words[len(words)-1] != a64RET {
+		return fmt.Errorf("%w: ARM64 wire stream must end with RET", ErrVerifyRejected)
+	}
+
+	type wInstKind uint8
+	const (
+		wkOther wInstKind = iota
+		wkMovImm
+		wkMovRR
+		wkAddImm
+		wkAddRR
+		wkSubRR
+		wkALU
+		wkCmpRR
+		wkLdrXOff
+		wkStrXOff
+		wkLdrBIdx
+		wkLdrWIdx
+		wkLdrXIdx8
+		wkStrBIdx
+		wkStrHIdx
+		wkStrWIdx4
+		wkB
+		wkBCond
+		wkCBZ
+		wkCBNZ
+	)
+	type wInst struct {
+		kind   wInstKind
+		rd     uint32
+		rn     uint32
+		rm     uint32
+		off    uint32
+		cond   uint32
+		target int
+	}
+
+	n := len(words) - 1
+	insts := make([]wInst, n)
+	backBranches := 0
+
+	checkDst := func(pc int, rd uint32) error {
+		if rd >= 16 {
+			return fmt.Errorf("%w: pc=%d writes forbidden register X%d", ErrVerifyRejected, pc, rd)
+		}
+		if rd == w64Args {
+			return fmt.Errorf("%w: pc=%d modifies immutable argsPtr X0", ErrVerifyRejected, pc)
+		}
+		return nil
+	}
+	checkLoopReg := func(pc int, rd uint32, ok bool) error {
+		if rd == w64Idx && !ok {
+			return fmt.Errorf("%w: pc=%d unexpected write to loop counter X1", ErrVerifyRejected, pc)
+		}
+		return nil
+	}
+
+	for pc := 0; pc < n; pc++ {
+		w := words[pc]
+		if (w&0xFFE0001F) == 0xD4000001 || // SVC/HVC/SMC
+			(w&0xFFE00000) == 0xD4200000 || // BRK/HLT
+			(w&0xFF000000) == 0xD5000000 || // MSR/MRS/SYS
+			(w&0xFC000000) == 0x94000000 || // BL
+			(w&0xFFFFFC1F) == 0xD61F0000 || // BR
+			(w&0xFFFFFC1F) == 0xD63F0000 || // BLR
+			w == a64RET {
+			return fmt.Errorf("%w: pc=%d forbidden ARM64 wire opcode %#08x", ErrVerifyRejected, pc, w)
+		}
+		rd := w & 31
+		rn := (w >> 5) & 31
+		rm := (w >> 16) & 31
+
+		switch {
+		// MOVZ / MOVK / MOVN
+		case (w&0xFF800000) == 0xD2800000 || (w&0xFF800000) == 0xF2800000 || (w&0xFF800000) == 0x92800000:
+			if err := checkDst(pc, rd); err != nil {
+				return err
+			}
+			isZeroInit := w == 0xD2800001 // MOVZ X1, #0
+			if err := checkLoopReg(pc, rd, isZeroInit); err != nil {
+				return err
+			}
+			insts[pc] = wInst{kind: wkMovImm, rd: rd}
+
+		// ADD Xd, Xn, #imm12
+		case (w & 0xFFC00000) == 0x91000000:
+			if err := checkDst(pc, rd); err != nil {
+				return err
+			}
+			if rn >= 16 {
+				return fmt.Errorf("%w: pc=%d ADD imm reads forbidden X%d", ErrVerifyRejected, pc, rn)
+			}
+			isInc := w == 0x91000421 && pc+2 < len(words) &&
+				words[pc+1] == 0xEB02003F && // CMP X1, X2
+				(words[pc+2]&0xFF00001F) == (0x54000000|a64CondLT)
+			if err := checkLoopReg(pc, rd, isInc); err != nil {
+				return err
+			}
+			insts[pc] = wInst{kind: wkAddImm, rd: rd, rn: rn}
+
+		// ADD Xd, Xn, Xm
+		case (w & 0xFFE0FC00) == 0x8B000000:
+			if err := checkDst(pc, rd); err != nil {
+				return err
+			}
+			if err := checkLoopReg(pc, rd, false); err != nil {
+				return err
+			}
+			if rn >= 16 || rm >= 16 {
+				return fmt.Errorf("%w: pc=%d ADD reads forbidden reg", ErrVerifyRejected, pc)
+			}
+			insts[pc] = wInst{kind: wkAddRR, rd: rd, rn: rn, rm: rm}
+
+		// SUB Xd, Xn, Xm
+		case (w & 0xFFE0FC00) == 0xCB000000:
+			if err := checkDst(pc, rd); err != nil {
+				return err
+			}
+			if err := checkLoopReg(pc, rd, false); err != nil {
+				return err
+			}
+			if rn >= 16 || rm >= 16 {
+				return fmt.Errorf("%w: pc=%d SUB reads forbidden reg", ErrVerifyRejected, pc)
+			}
+			insts[pc] = wInst{kind: wkSubRR, rd: rd, rn: rn, rm: rm}
+
+		// ORR Xd, XZR, Xm (register move)
+		case (w&0xFFE0FC00) == 0xAA000000 && rn == a64XZR:
+			if err := checkDst(pc, rd); err != nil {
+				return err
+			}
+			if err := checkLoopReg(pc, rd, false); err != nil {
+				return err
+			}
+			if rm >= 16 {
+				return fmt.Errorf("%w: pc=%d MOV reads forbidden X%d", ErrVerifyRejected, pc, rm)
+			}
+			insts[pc] = wInst{kind: wkMovRR, rd: rd, rn: rm}
+
+		// AND / ORR / EOR / LSRV / LSLV
+		case (w&0xFFE0FC00) == 0x8A000000 || (w&0xFFE0FC00) == 0xAA000000 ||
+			(w&0xFFE0FC00) == 0xCA000000 || (w&0xFFE0FC00) == 0x9AC02400 ||
+			(w&0xFFE0FC00) == 0x9AC02000:
+			if err := checkDst(pc, rd); err != nil {
+				return err
+			}
+			if err := checkLoopReg(pc, rd, false); err != nil {
+				return err
+			}
+			if rn >= 16 || rm >= 16 {
+				return fmt.Errorf("%w: pc=%d ALU reads forbidden reg", ErrVerifyRejected, pc)
+			}
+			insts[pc] = wInst{kind: wkALU, rd: rd}
+
+		// UBFM (LSR imm)
+		case (w & 0xFFC00000) == 0xD3400000:
+			if err := checkDst(pc, rd); err != nil {
+				return err
+			}
+			if err := checkLoopReg(pc, rd, false); err != nil {
+				return err
+			}
+			if rn >= 16 {
+				return fmt.Errorf("%w: pc=%d UBFM reads forbidden X%d", ErrVerifyRejected, pc, rn)
+			}
+			insts[pc] = wInst{kind: wkALU, rd: rd}
+
+		// REV64 / REV32
+		case (w&0xFFFFFC00) == 0xDAC00C00 || (w&0xFFFFFC00) == 0x5AC00800:
+			if err := checkDst(pc, rd); err != nil {
+				return err
+			}
+			if err := checkLoopReg(pc, rd, false); err != nil {
+				return err
+			}
+			if rn >= 16 {
+				return fmt.Errorf("%w: pc=%d REV reads forbidden X%d", ErrVerifyRejected, pc, rn)
+			}
+			insts[pc] = wInst{kind: wkALU, rd: rd}
+
+		// CSET (CSINC Xd, XZR, XZR, cond)
+		case (w&0xFFE00C00) == 0x9A800400 && rn == a64XZR && rm == a64XZR:
+			if err := checkDst(pc, rd); err != nil {
+				return err
+			}
+			if err := checkLoopReg(pc, rd, false); err != nil {
+				return err
+			}
+			insts[pc] = wInst{kind: wkALU, rd: rd}
+
+		// CMP Xn, Xm (SUBS XZR, Xn, Xm)
+		case (w & 0xFFE0FC00) == 0xEB000000:
+			if rd != a64XZR {
+				return fmt.Errorf("%w: pc=%d SUBS must target XZR", ErrVerifyRejected, pc)
+			}
+			if (rn >= 16 && rn != a64XZR) || (rm >= 16 && rm != a64XZR) {
+				return fmt.Errorf("%w: pc=%d CMP reads forbidden reg", ErrVerifyRejected, pc)
+			}
+			insts[pc] = wInst{kind: wkCmpRR, rn: rn, rm: rm}
+
+		// LDR Xt, [Xn, #uimm*8]
+		case (w & 0xFFC00000) == 0xF9400000:
+			if err := checkDst(pc, rd); err != nil {
+				return err
+			}
+			if err := checkLoopReg(pc, rd, false); err != nil {
+				return err
+			}
+			if rn >= 16 {
+				return fmt.Errorf("%w: pc=%d LDR base X%d forbidden", ErrVerifyRejected, pc, rn)
+			}
+			off := ((w >> 10) & 0xFFF) << 3
+			insts[pc] = wInst{kind: wkLdrXOff, rd: rd, rn: rn, off: off}
+
+		// STR Xt, [Xn, #uimm*8]
+		case (w & 0xFFC00000) == 0xF9000000:
+			if rd >= 16 || rn >= 16 {
+				return fmt.Errorf("%w: pc=%d STR forbidden reg X%d,[X%d]", ErrVerifyRejected, pc, rd, rn)
+			}
+			off := ((w >> 10) & 0xFFF) << 3
+			insts[pc] = wInst{kind: wkStrXOff, rd: rd, rn: rn, off: off}
+
+		// LDRB Wt, [Xn, Xm]
+		case (w & 0xFFE0FC00) == 0x38606800:
+			if err := checkDst(pc, rd); err != nil {
+				return err
+			}
+			if err := checkLoopReg(pc, rd, false); err != nil {
+				return err
+			}
+			if rn >= 16 || rm >= 16 {
+				return fmt.Errorf("%w: pc=%d LDRB forbidden reg", ErrVerifyRejected, pc)
+			}
+			insts[pc] = wInst{kind: wkLdrBIdx, rd: rd, rn: rn, rm: rm}
+
+		// LDR Wt, [Xn, Xm, LSL #2]
+		case (w & 0xFFE0FC00) == 0xB8607800:
+			if err := checkDst(pc, rd); err != nil {
+				return err
+			}
+			if err := checkLoopReg(pc, rd, false); err != nil {
+				return err
+			}
+			if rn >= 16 || rm >= 16 {
+				return fmt.Errorf("%w: pc=%d LDRW forbidden reg", ErrVerifyRejected, pc)
+			}
+			insts[pc] = wInst{kind: wkLdrWIdx, rd: rd, rn: rn, rm: rm}
+
+		// LDR Xt, [Xn, Xm, LSL #3]
+		case (w & 0xFFE0FC00) == 0xF8607800:
+			if err := checkDst(pc, rd); err != nil {
+				return err
+			}
+			if err := checkLoopReg(pc, rd, false); err != nil {
+				return err
+			}
+			if rn >= 16 || rm >= 16 {
+				return fmt.Errorf("%w: pc=%d LDR idx8 forbidden reg", ErrVerifyRejected, pc)
+			}
+			insts[pc] = wInst{kind: wkLdrXIdx8, rd: rd, rn: rn, rm: rm}
+
+		// STRB Wt, [Xn, Xm]
+		case (w & 0xFFE0FC00) == 0x38206800:
+			if rd >= 16 || rn >= 16 || rm >= 16 {
+				return fmt.Errorf("%w: pc=%d STRB forbidden reg", ErrVerifyRejected, pc)
+			}
+			insts[pc] = wInst{kind: wkStrBIdx, rd: rd, rn: rn, rm: rm}
+
+		// STRH Wt, [Xn, Xm, LSL #1]
+		case (w & 0xFFE0FC00) == 0x78207800:
+			if rd >= 16 || rn >= 16 || rm >= 16 {
+				return fmt.Errorf("%w: pc=%d STRH forbidden reg", ErrVerifyRejected, pc)
+			}
+			insts[pc] = wInst{kind: wkStrHIdx, rd: rd, rn: rn, rm: rm}
+
+		// STR Wt, [Xn, Xm, LSL #2]
+		case (w & 0xFFE0FC00) == 0xB8207800:
+			if rd >= 16 || rn >= 16 || rm >= 16 {
+				return fmt.Errorf("%w: pc=%d STRW idx4 forbidden reg", ErrVerifyRejected, pc)
+			}
+			insts[pc] = wInst{kind: wkStrWIdx4, rd: rd, rn: rn, rm: rm}
+
+		// B #imm26 (forward only)
+		case (w & 0xFC000000) == 0x14000000:
+			imm := int32(w<<6) >> 6
+			target := pc + int(imm)
+			if target <= pc || target >= len(words) {
+				return fmt.Errorf("%w: pc=%d invalid B target %d", ErrVerifyRejected, pc, target)
+			}
+			insts[pc] = wInst{kind: wkB, target: target}
+
+		// B.cond #imm19
+		case (w & 0xFF000010) == 0x54000000:
+			imm := int32(w<<8) >> 13
+			target := pc + int(imm)
+			if target < 0 || target >= len(words) {
+				return fmt.Errorf("%w: pc=%d out-of-bounds B.cond target %d", ErrVerifyRejected, pc, target)
+			}
+			if target <= pc {
+				backBranches++
+				isLoop := pc >= 2 && words[pc-2] == 0x91000421 && words[pc-1] == 0xEB02003F && (w&15) == a64CondLT
+				if backBranches > 1 || !isLoop {
+					return fmt.Errorf("%w: pc=%d unguarded or excessive backward branch", ErrVerifyRejected, pc)
+				}
+			}
+			insts[pc] = wInst{kind: wkBCond, cond: w & 15, target: target}
+
+		// CBZ / CBNZ (forward only)
+		case (w&0xFF000000) == 0xB4000000 || (w&0xFF000000) == 0xB5000000:
+			imm := int32(w<<8) >> 13
+			target := pc + int(imm)
+			if target <= pc || target >= len(words) {
+				return fmt.Errorf("%w: pc=%d invalid CBZ/CBNZ target %d", ErrVerifyRejected, pc, target)
+			}
+			k := wkCBZ
+			if (w & 0xFF000000) == 0xB5000000 {
+				k = wkCBNZ
+			}
+			insts[pc] = wInst{kind: k, rd: rd, target: target}
+
+		default:
+			return fmt.Errorf("%w: pc=%d unrecognized ARM64 wire instruction %#08x", ErrVerifyRejected, pc, w)
+		}
+	}
+
+	// Forward abstract state tracking provenance + bounds-check dominance.
+	type wState struct {
+		regs          [16]wireProv
+		lastCmp       uint8 // 0=none, 1=posLeCap, 2=rowLeRem
+		posLeCap      bool
+		boundsChecked bool
+	}
+	joinState := func(dst *wState, src wState) bool {
+		changed := false
+		for i := range dst.regs {
+			m := wireProvMeet(dst.regs[i], src.regs[i])
+			if m != dst.regs[i] {
+				dst.regs[i] = m
+				changed = true
+			}
+		}
+		if dst.lastCmp != src.lastCmp {
+			dst.lastCmp = 0
+			changed = true
+		}
+		if dst.posLeCap && !src.posLeCap {
+			dst.posLeCap = false
+			changed = true
+		}
+		if dst.boundsChecked && !src.boundsChecked {
+			dst.boundsChecked = false
+			changed = true
+		}
+		return changed
+	}
+
+	states := make([]wState, n)
+	visited := make([]bool, n)
+	if n > 0 {
+		visited[0] = true
+		states[0].regs[w64Args] = wProvArgs
+	}
+	retPC := n
+	propagate := func(t int, st wState) bool {
+		if t == retPC {
+			return false
+		}
+		if t < 0 || t >= n {
+			return false
+		}
+		if !visited[t] {
+			visited[t] = true
+			states[t] = st
+			return true
+		}
+		return joinState(&states[t], st)
+	}
+
+	changed := true
+	converged := false
+	for iter := 0; iter < 64; iter++ {
+		if !changed {
+			converged = true
+			break
+		}
+		changed = false
+		for pc := 0; pc < n; pc++ {
+			if !visited[pc] {
+				continue
+			}
+			ins := insts[pc]
+			st := states[pc]
+			prevCmp := st.lastCmp
+			st.lastCmp = 0
+
+			switch ins.kind {
+			case wkB:
+				st.lastCmp = 0
+				if propagate(ins.target, st) {
+					changed = true
+				}
+			case wkBCond:
+				fallSt := st
+				if ins.cond == a64CondHI {
+					if prevCmp == 1 {
+						fallSt.posLeCap = true
+					} else if prevCmp == 2 {
+						fallSt.boundsChecked = true
+					}
+				}
+				if propagate(pc+1, fallSt) {
+					changed = true
+				}
+				if propagate(ins.target, st) {
+					changed = true
+				}
+			case wkCBZ, wkCBNZ:
+				if propagate(pc+1, st) {
+					changed = true
+				}
+				if propagate(ins.target, st) {
+					changed = true
+				}
+			case wkMovImm, wkALU, wkLdrBIdx, wkLdrWIdx, wkLdrXIdx8:
+				if st.regs[ins.rd] == wProvOutPos {
+					st.posLeCap = false
+					st.boundsChecked = false
+				}
+				st.regs[ins.rd] = wProvNone
+				if propagate(pc+1, st) {
+					changed = true
+				}
+			case wkMovRR:
+				if st.regs[ins.rd] == wProvOutPos {
+					st.posLeCap = false
+					st.boundsChecked = false
+				}
+				st.regs[ins.rd] = st.regs[ins.rn]
+				if propagate(pc+1, st) {
+					changed = true
+				}
+			case wkAddImm:
+				if st.regs[ins.rd] == wProvOutPos {
+					st.posLeCap = false
+					st.boundsChecked = false
+				}
+				p := st.regs[ins.rn]
+				switch p {
+				case wProvOutPtr, wProvOutElem:
+					st.regs[ins.rd] = wProvOutElem
+				case wProvNone, wProvOutCap, wProvOutPos, wProvOutRem:
+					st.regs[ins.rd] = wProvNone
+				default:
+					st.regs[ins.rd] = wProvConflict
+				}
+				if propagate(pc+1, st) {
+					changed = true
+				}
+			case wkAddRR:
+				pN := st.regs[ins.rn]
+				pM := st.regs[ins.rm]
+				isValN := !isWirePtrProv(pN) && pN != wProvConflict
+				isValM := !isWirePtrProv(pM) && pM != wProvConflict
+				if st.regs[ins.rd] == wProvOutPos {
+					st.posLeCap = false
+					st.boundsChecked = false
+				}
+				switch {
+				case (pN == wProvOutPtr || pN == wProvOutElem) && isValM:
+					st.regs[ins.rd] = wProvOutElem
+				case isValN && (pM == wProvOutPtr || pM == wProvOutElem):
+					st.regs[ins.rd] = wProvOutElem
+				case isValN && isValM:
+					if pN == wProvOutPos || pM == wProvOutPos {
+						st.regs[ins.rd] = wProvOutPos
+						st.posLeCap = false
+						st.boundsChecked = false
+					} else {
+						st.regs[ins.rd] = wProvNone
+					}
+				default:
+					st.regs[ins.rd] = wProvConflict
+				}
+				if propagate(pc+1, st) {
+					changed = true
+				}
+			case wkSubRR:
+				pN := st.regs[ins.rn]
+				pM := st.regs[ins.rm]
+				if st.regs[ins.rd] == wProvOutPos {
+					st.posLeCap = false
+					st.boundsChecked = false
+				}
+				if pN == wProvOutCap && pM == wProvOutPos && st.posLeCap {
+					st.regs[ins.rd] = wProvOutRem
+				} else if !isWirePtrProv(pN) && pN != wProvConflict && !isWirePtrProv(pM) && pM != wProvConflict {
+					st.regs[ins.rd] = wProvNone
+				} else {
+					st.regs[ins.rd] = wProvConflict
+				}
+				if propagate(pc+1, st) {
+					changed = true
+				}
+			case wkCmpRR:
+				if ins.rn < 16 && ins.rm < 16 {
+					pN := st.regs[ins.rn]
+					pM := st.regs[ins.rm]
+					if pN == wProvOutPos && pM == wProvOutCap {
+						st.lastCmp = 1
+					} else if !isWirePtrProv(pN) && pN != wProvConflict && pM == wProvOutRem {
+						st.lastCmp = 2
+					}
+				}
+				if propagate(pc+1, st) {
+					changed = true
+				}
+			case wkLdrXOff:
+				if st.regs[ins.rd] == wProvOutPos {
+					st.posLeCap = false
+					st.boundsChecked = false
+				}
+				if st.regs[ins.rn] == wProvArgs {
+					if pt, ok := wireArgsPtrProv(ins.off); ok {
+						st.regs[ins.rd] = pt
+					} else {
+						st.regs[ins.rd] = wProvNone
+					}
+				} else {
+					st.regs[ins.rd] = wProvNone
+				}
+				if propagate(pc+1, st) {
+					changed = true
+				}
+			case wkStrXOff, wkStrBIdx, wkStrHIdx, wkStrWIdx4:
+				if propagate(pc+1, st) {
+					changed = true
+				}
+			}
+		}
+	}
+	if !converged {
+		return fmt.Errorf("%w: ARM64 wire provenance fixpoint did not converge", ErrVerifyRejected)
+	}
+
+	// Verify every memory access and bounds-check dominance.
+	for pc := 0; pc < n; pc++ {
+		ins := insts[pc]
+		isMem := ins.kind == wkLdrXOff || ins.kind == wkStrXOff ||
+			ins.kind == wkLdrBIdx || ins.kind == wkLdrWIdx || ins.kind == wkLdrXIdx8 ||
+			ins.kind == wkStrBIdx || ins.kind == wkStrHIdx || ins.kind == wkStrWIdx4
+		if !isMem {
+			continue
+		}
+		if !visited[pc] {
+			return fmt.Errorf("%w: pc=%d unreachable memory instruction forbidden", ErrVerifyRejected, pc)
+		}
+		st := states[pc]
+		switch ins.kind {
+		case wkLdrXOff:
+			if st.regs[ins.rn] != wProvArgs || !isWireArgsReadOff(ins.off) {
+				return fmt.Errorf("%w: pc=%d LDR X forbidden base X%d (prov=%d) off=%d", ErrVerifyRejected, pc, ins.rn, st.regs[ins.rn], ins.off)
+			}
+		case wkStrXOff:
+			if st.regs[ins.rn] != wProvArgs || !isWireArgsWriteOff(ins.off) {
+				return fmt.Errorf("%w: pc=%d STR X forbidden target X%d+%d (prov=%d)", ErrVerifyRejected, pc, ins.rn, ins.off, st.regs[ins.rn])
+			}
+			if isWirePtrProv(st.regs[ins.rd]) || st.regs[ins.rd] == wProvConflict {
+				return fmt.Errorf("%w: pc=%d STR X leaks pointer X%d", ErrVerifyRejected, pc, ins.rd)
+			}
+		case wkLdrBIdx:
+			if st.regs[ins.rn] != wProvNullPtr || isWirePtrProv(st.regs[ins.rm]) || st.regs[ins.rm] == wProvConflict {
+				return fmt.Errorf("%w: pc=%d LDRB forbidden base X%d (prov=%d)", ErrVerifyRejected, pc, ins.rn, st.regs[ins.rn])
+			}
+		case wkLdrWIdx:
+			if st.regs[ins.rn] != wProvSelPtr || isWirePtrProv(st.regs[ins.rm]) || st.regs[ins.rm] == wProvConflict {
+				return fmt.Errorf("%w: pc=%d LDRW forbidden base X%d (prov=%d)", ErrVerifyRejected, pc, ins.rn, st.regs[ins.rn])
+			}
+		case wkLdrXIdx8:
+			if st.regs[ins.rn] != wProvColPtr || isWirePtrProv(st.regs[ins.rm]) || st.regs[ins.rm] == wProvConflict {
+				return fmt.Errorf("%w: pc=%d LDR idx8 forbidden base X%d (prov=%d)", ErrVerifyRejected, pc, ins.rn, st.regs[ins.rn])
+			}
+		case wkStrBIdx, wkStrHIdx, wkStrWIdx4:
+			if st.regs[ins.rn] != wProvOutElem || isWirePtrProv(st.regs[ins.rm]) || st.regs[ins.rm] == wProvConflict {
+				return fmt.Errorf("%w: pc=%d output store forbidden base X%d (prov=%d)", ErrVerifyRejected, pc, ins.rn, st.regs[ins.rn])
+			}
+			if isWirePtrProv(st.regs[ins.rd]) || st.regs[ins.rd] == wProvConflict {
+				return fmt.Errorf("%w: pc=%d output store leaks pointer X%d", ErrVerifyRejected, pc, ins.rd)
+			}
+			if !st.boundsChecked {
+				return fmt.Errorf("%w: pc=%d output store missing dominating OutPos+rowBytes<=OutCap bounds check", ErrVerifyRejected, pc)
+			}
+		}
+	}
+	return nil
+}

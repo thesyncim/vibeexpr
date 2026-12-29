@@ -1,0 +1,864 @@
+package exprjit
+
+import (
+	"encoding/binary"
+	"fmt"
+)
+
+// AMD64 wire register discipline (caller-saved only: RAX, RCX, RDX, RSI, RDI, R8..R11):
+//
+//	RDI = argsPtr (*wireArgs, immutable)
+//	RSI = loopIdx (0..loopCount-1, strictly incremented by 1)
+//	R8  = loopCount (SelCount if SelCount > 0, else RowCount)
+//	R9  = memory base pointer (OutElem / ColPtr / NullPtr / SelPtr)
+//	R10 = outPos (Pass 1 & bounds check) / outCursor (Pass 2)
+//	R11 = rowIdx (SelIndices[RSI] if SelCount > 0, else RSI)
+//	RAX, RCX, RDX = scratch (RDX holds rowBytes across Pass 1 -> bounds check)
+//
+// Forbidden: RBX(3), RSP(4), RBP(5), R12, R13, R14(g), R15(zero).
+
+// EmitAMD64WireBinary compiles fixed-width PGv3 binary DataRow ('D') framing
+// (WireColInt64, WireColFloat64, WireColBool) into verified AMD64 machine code
+// matching the exact wireArgs ABI and overflow-safe bounds checks of
+// EmitARM64WireBinary. Uses bswap32, bswap64, storeBIdx, and storeWIdx4.
+func EmitAMD64WireBinary(specs []WireColSpec) ([]byte, error) {
+	if err := validateNativeWireSpecs(specs); err != nil {
+		return nil, err
+	}
+
+	var a x64Asm
+	var oobJumps []int
+
+	// Prologue: select loopCount = SelCount > 0 ? SelCount : RowCount.
+	a.loadDisp32(x64R8, x64RDI, offWireSelCount)
+	a.testRR(x64R8, x64R8)
+	hasSelCount := a.jccRel32(x64CondNE)
+	a.loadDisp32(x64R8, x64RDI, offWireRowCount)
+	a.patchRel32(hasSelCount, len(a.b))
+
+	a.testRR(x64R8, x64R8)
+	earlyRet := a.jccRel32(x64CondE)
+
+	// Load OutPos into R10.
+	a.loadDisp32(x64R10, x64RDI, offWireOutPos)
+
+	// Defensive non-nil checks for OutPtr and every projected ColPtr before entering loop.
+	a.loadDisp32(x64R9, x64RDI, offWireOutPtr)
+	a.testRR(x64R9, x64R9)
+	oobJumps = append(oobJumps, a.jccRel32(x64CondE))
+	for i := range specs {
+		a.loadDisp32(x64R9, x64RDI, offWireColPtrs+uint32(i)*8)
+		a.testRR(x64R9, x64R9)
+		oobJumps = append(oobJumps, a.jccRel32(x64CondE))
+	}
+
+	// Loop init: RSI = 0.
+	a.xorRR(x64RSI, x64RSI)
+	loopHead := len(a.b)
+
+	// Resolve effective row index in R11: SelIndices[RSI] (< RowCount) or RSI.
+	a.loadDisp32(x64RAX, x64RDI, offWireSelCount)
+	a.testRR(x64RAX, x64RAX)
+	noSel := a.jccRel32(x64CondE)
+	a.loadDisp32(x64R9, x64RDI, offWireSelIndicesPtr)
+	a.testRR(x64R9, x64R9)
+	oobJumps = append(oobJumps, a.jccRel32(x64CondE))
+	a.loadDWordIdx(x64R11, x64R9, x64RSI)
+	a.loadDisp32(x64RAX, x64RDI, offWireRowCount)
+	a.cmpRR(x64R11, x64RAX)
+	oobJumps = append(oobJumps, a.jccRel32(x64CondAE))
+	haveRow := a.jmpRel32()
+	a.patchRel32(noSel, len(a.b))
+	a.movRR(x64R11, x64RSI)
+	a.patchRel32(haveRow, len(a.b))
+
+	// Pass 1: compute exact rowBytes in RDX (7 + sum(4 if NULL else fixedWidth)).
+	a.movImm64(x64RDX, 7)
+	for i, s := range specs {
+		colBytes := uint8(12)
+		if s.Kind == WireColBool {
+			colBytes = 5
+		}
+		a.loadDisp32(x64R9, x64RDI, offWireColNullsPtrs+uint32(i)*8)
+		a.testRR(x64R9, x64R9)
+		notNullA := a.jccRel32(x64CondE)
+		a.movRR(x64RAX, x64R11)
+		a.shrImm(x64RAX, 3)
+		a.loadZXByteIdx(x64RAX, x64R9, x64RAX)
+		a.movRR(x64RCX, x64R11)
+		a.movImm64(x64R9, 7)
+		a.andRR(x64RCX, x64R9)
+		a.shrCL(x64RAX)
+		a.movImm64(x64R9, 1)
+		a.andRR(x64RAX, x64R9)
+		a.testRR(x64RAX, x64RAX)
+		notNullB := a.jccRel32(x64CondE)
+		a.addImm8(x64RDX, 4)
+		doneSz := a.jmpRel32()
+		notNullPos := len(a.b)
+		a.patchRel32(notNullA, notNullPos)
+		a.patchRel32(notNullB, notNullPos)
+		a.addImm8(x64RDX, colBytes)
+		a.patchRel32(doneSz, len(a.b))
+	}
+
+	// Overflow-safe bounds check: OutPos <= OutCap && rowBytes <= OutCap - OutPos.
+	a.loadDisp32(x64RAX, x64RDI, offWireOutCap)
+	a.cmpRR(x64R10, x64RAX)
+	oobJumps = append(oobJumps, a.jccRel32(x64CondA))
+	a.subRR(x64RAX, x64R10)
+	a.cmpRR(x64RDX, x64RAX)
+	oobJumps = append(oobJumps, a.jccRel32(x64CondA))
+
+	// Save newOutPos = rowBytes + oldOutPos in args.OutPos, then turn R10 into cursor = OutPtr + oldOutPos.
+	a.movRR(x64RCX, x64RDX)
+	a.addRR(x64RCX, x64R10)
+	a.storeDisp32(x64RDI, x64RCX, offWireOutPos)
+	a.loadDisp32(x64RCX, x64RDI, offWireOutPtr)
+	a.addRR(x64R10, x64RCX)
+
+	// Pass 2: emit PGv3 DataRow ('D') header.
+	a.movRR(x64R9, x64R10)
+	a.xorRR(x64RCX, x64RCX)
+	a.movImm64(x64RAX, 'D')
+	a.storeBIdx(x64R9, x64RCX, x64RAX)
+	a.addImm8(x64R10, 1)
+
+	// int32BE(rowBytes - 1).
+	a.movImm64(x64RCX, 1)
+	a.subRR(x64RDX, x64RCX)
+	a.bswap32(x64RDX)
+	a.movRR(x64R9, x64R10)
+	a.xorRR(x64RCX, x64RCX)
+	a.storeWIdx4(x64R9, x64RCX, x64RDX)
+	a.addImm8(x64R10, 4)
+
+	// int16BE(numCols) via two byte stores.
+	numCols := uint16(len(specs))
+	a.movRR(x64R9, x64R10)
+	a.xorRR(x64RCX, x64RCX)
+	a.movImm64(x64RAX, int64(numCols>>8))
+	a.storeBIdx(x64R9, x64RCX, x64RAX)
+	a.addImm1(x64RCX)
+	a.movImm64(x64RAX, int64(numCols&0xFF))
+	a.storeBIdx(x64R9, x64RCX, x64RAX)
+	a.addImm8(x64R10, 2)
+
+	for i, s := range specs {
+		a.loadDisp32(x64R9, x64RDI, offWireColNullsPtrs+uint32(i)*8)
+		a.testRR(x64R9, x64R9)
+		emitValA := a.jccRel32(x64CondE)
+		a.movRR(x64RAX, x64R11)
+		a.shrImm(x64RAX, 3)
+		a.loadZXByteIdx(x64RAX, x64R9, x64RAX)
+		a.movRR(x64RCX, x64R11)
+		a.movImm64(x64R9, 7)
+		a.andRR(x64RCX, x64R9)
+		a.shrCL(x64RAX)
+		a.movImm64(x64R9, 1)
+		a.andRR(x64RAX, x64R9)
+		a.testRR(x64RAX, x64RAX)
+		emitValB := a.jccRel32(x64CondE)
+
+		// SQL NULL: int32BE(-1) = 0xFFFFFFFF.
+		a.movRR(x64R9, x64R10)
+		a.xorRR(x64RCX, x64RCX)
+		a.movImm64(x64RAX, -1)
+		a.storeWIdx4(x64R9, x64RCX, x64RAX)
+		a.addImm8(x64R10, 4)
+		nextCol := a.jmpRel32()
+
+		emitValPos := len(a.b)
+		a.patchRel32(emitValA, emitValPos)
+		a.patchRel32(emitValB, emitValPos)
+
+		a.loadDisp32(x64R9, x64RDI, offWireColPtrs+uint32(i)*8)
+		a.loadIdx8(x64RAX, x64R9, x64R11)
+		a.movRR(x64R9, x64R10)
+		a.xorRR(x64RCX, x64RCX)
+		switch s.Kind {
+		case WireColInt64, WireColFloat64:
+			a.movImm64(x64RDX, 8)
+			a.bswap32(x64RDX)
+			a.storeWIdx4(x64R9, x64RCX, x64RDX)
+			a.addImm8(x64R10, 4)
+			a.movRR(x64R9, x64R10)
+			a.bswap64(x64RAX)
+			a.storeWIdx4(x64R9, x64RCX, x64RAX)
+			a.shrImm(x64RAX, 32)
+			a.addImm1(x64RCX)
+			a.storeWIdx4(x64R9, x64RCX, x64RAX)
+			a.addImm8(x64R10, 8)
+		case WireColBool:
+			a.movImm64(x64RDX, 1)
+			a.bswap32(x64RDX)
+			a.storeWIdx4(x64R9, x64RCX, x64RDX)
+			a.addImm8(x64R10, 4)
+			a.movRR(x64R9, x64R10)
+			a.testRR(x64RAX, x64RAX)
+			a.setCC(x64CondNE, x64RAX)
+			a.storeBIdx(x64R9, x64RCX, x64RAX)
+			a.addImm8(x64R10, 1)
+		}
+		a.patchRel32(nextCol, len(a.b))
+	}
+
+	// Reload updated OutPos into R10 for next iteration.
+	a.loadDisp32(x64R10, x64RDI, offWireOutPos)
+
+	// Strict monotone loop tail: ADD RSI, 1; CMP RSI, R8; JL loopHead.
+	a.addImm1(x64RSI)
+	a.cmpRR(x64RSI, x64R8)
+	back := a.jccRel32(x64CondL)
+	a.patchRel32(back, loopHead)
+
+	doneExit := a.jmpRel32()
+
+	// OOB / bounds exit: set OOBFlag = 1.
+	oobExit := len(a.b)
+	a.movImm64(x64RAX, 1)
+	a.storeDisp32(x64RDI, x64RAX, offWireOOBFlag)
+
+	retPos := len(a.b)
+	a.patchRel32(earlyRet, retPos)
+	a.patchRel32(doneExit, retPos)
+	for _, j := range oobJumps {
+		a.patchRel32(j, oobExit)
+	}
+	a.emit(0xC3) // RET
+
+	return a.finalize(VerifyAMD64WireCode, "amd64_wire")
+}
+
+// VerifyAMD64WireCode statically decodes and validates an AMD64 PGv3 binary
+// DataRow encoder stream before mapping executable pages.
+//
+// Enforces:
+//   - Strict caller-saved GPR allowlist (no RBX, RSP, RBP, R12, R13, R14/g, R15).
+//   - Immutable argsPtr (RDI).
+//   - Exact instruction-boundary CFG target validation for every branch.
+//   - At most one backward branch, strictly guarded by ADD RSI, 1; CMP RSI, R8; JL.
+//   - Sound pointer-provenance fixpoint across all reachable paths ensuring
+//     every load/store uses an authorized base and never leaks pointers.
+//   - Mandatory overflow-safe bounds-check dominance (OutPos <= OutCap and
+//     rowBytes <= OutCap - OutPos) before any output store to OutElem.
+func VerifyAMD64WireCode(code []byte) error {
+	if len(code) == 0 {
+		return fmt.Errorf("%w: empty AMD64 wire stream", ErrVerifyRejected)
+	}
+	if code[len(code)-1] != 0xC3 {
+		return fmt.Errorf("%w: AMD64 wire stream must end with RET", ErrVerifyRejected)
+	}
+
+	type xwKind uint8
+	const (
+		xwOther xwKind = iota
+		xwMovImm
+		xwMovRR
+		xwAddImm
+		xwAddRR
+		xwSubRR
+		xwALU
+		xwCmpRR
+		xwLoadArgs
+		xwStoreArgs
+		xwLoadZXByteSIB
+		xwLoadDWordSIB
+		xwLoadIdx8SIB
+		xwStoreBSIB
+		xwStoreWSIB
+		xwJMP
+		xwJcc
+	)
+	type xwInst struct {
+		pc     int
+		next   int
+		target int
+		kind   xwKind
+		dst    uint8
+		src    uint8
+		idx    uint8
+		disp   uint32
+		cond   uint8
+		isJL   bool
+		isBack bool
+	}
+
+	validTarget := make([]bool, len(code))
+	offsetToIdx := make([]int, len(code))
+	for i := range offsetToIdx {
+		offsetToIdx[i] = -1
+	}
+
+	var insts []xwInst
+	prevLoopInc1 := -1
+	var validLoopCmps []int
+
+	pos := 0
+	for pos < len(code)-1 {
+		start := pos
+		validTarget[start] = true
+		offsetToIdx[start] = len(insts)
+		b0 := code[pos]
+
+		// Unconditional rel32 JMP (E9)
+		if b0 == 0xE9 {
+			if pos+5 > len(code)-1 {
+				return fmt.Errorf("%w: pc=%d truncated JMP", ErrVerifyRejected, start)
+			}
+			rel := int32(binary.LittleEndian.Uint32(code[pos+1 : pos+5]))
+			t := pos + 5 + int(rel)
+			if t <= start || t >= len(code) {
+				return fmt.Errorf("%w: pc=%d invalid JMP target %d", ErrVerifyRejected, start, t)
+			}
+			insts = append(insts, xwInst{pc: start, next: pos + 5, target: t, kind: xwJMP})
+			pos += 5
+			continue
+		}
+
+		// Conditional rel32 Jcc (0F 80..8F)
+		if b0 == 0x0F && pos+6 <= len(code)-1 && code[pos+1] >= 0x80 && code[pos+1] <= 0x8F {
+			rel := int32(binary.LittleEndian.Uint32(code[pos+2 : pos+6]))
+			t := pos + 6 + int(rel)
+			if t < 0 || t >= len(code) {
+				return fmt.Errorf("%w: pc=%d out-of-bounds Jcc target %d", ErrVerifyRejected, start, t)
+			}
+			cond := code[pos+1] & 0x0F
+			insts = append(insts, xwInst{
+				pc:     start,
+				next:   pos + 6,
+				target: t,
+				kind:   xwJcc,
+				cond:   cond,
+				isJL:   cond == x64CondL,
+				isBack: t <= start,
+			})
+			pos += 6
+			continue
+		}
+
+		// Require explicit REX prefix (0x40..0x4F) and reject embedded RET / other opcodes.
+		if b0 < 0x40 || b0 > 0x4F {
+			return fmt.Errorf("%w: pc=%d forbidden/unexpected AMD64 wire byte %#02x", ErrVerifyRejected, start, b0)
+		}
+		rexR := (b0 >> 2) & 1
+		rexX := (b0 >> 1) & 1
+		rexB := b0 & 1
+		pos++
+		if pos >= len(code)-1 {
+			return fmt.Errorf("%w: pc=%d truncated REX instruction", ErrVerifyRejected, start)
+		}
+		op := code[pos]
+		pos++
+
+		// mov rd, imm64 (REX.W + B8..BF + imm64)
+		if op >= 0xB8 && op <= 0xBF {
+			rd := (rexB << 3) | (op - 0xB8)
+			if !x64AllowedReg(rd) || rd == x64RDI {
+				return fmt.Errorf("%w: pc=%d forbidden mov imm64 dst R%d", ErrVerifyRejected, start, rd)
+			}
+			if pos+8 > len(code)-1 {
+				return fmt.Errorf("%w: pc=%d truncated mov imm64", ErrVerifyRejected, start)
+			}
+			pos += 8
+			insts = append(insts, xwInst{pc: start, next: pos, kind: xwMovImm, dst: rd})
+			continue
+		}
+
+		// Two-byte opcode (0F xx)
+		if op == 0x0F {
+			if pos >= len(code)-1 {
+				return fmt.Errorf("%w: pc=%d truncated 0F opcode", ErrVerifyRejected, start)
+			}
+			op2 := code[pos]
+			// BSWAP rd (0F C8..CF)
+			if op2 >= 0xC8 && op2 <= 0xCF {
+				rd := (rexB << 3) | (op2 - 0xC8)
+				if !x64AllowedReg(rd) || rd == x64RDI {
+					return fmt.Errorf("%w: pc=%d forbidden BSWAP R%d", ErrVerifyRejected, start, rd)
+				}
+				pos++
+				insts = append(insts, xwInst{pc: start, next: pos, kind: xwALU, dst: rd})
+				continue
+			}
+			if pos+2 > len(code)-1 {
+				return fmt.Errorf("%w: pc=%d truncated 0F opcode", ErrVerifyRejected, start)
+			}
+			mod := code[pos+1] >> 6
+			reg := (rexR << 3) | ((code[pos+1] >> 3) & 7)
+			rm := (rexB << 3) | (code[pos+1] & 7)
+			pos += 2
+			// MOVZX r64, byte ptr [R9 + idx*1] (0F B6 SIB)
+			if op2 == 0xB6 && mod == 0 && (rm&7) == 4 {
+				if pos >= len(code)-1 {
+					return fmt.Errorf("%w: pc=%d truncated MOVZX SIB", ErrVerifyRejected, start)
+				}
+				sib := code[pos]
+				pos++
+				base := (rexB << 3) | (sib & 7)
+				idx := (rexX << 3) | ((sib >> 3) & 7)
+				scale := sib >> 6
+				if !x64AllowedReg(reg) || reg == x64RDI || !x64AllowedReg(base) || !x64AllowedReg(idx) || scale != 0 {
+					return fmt.Errorf("%w: pc=%d invalid MOVZX byte SIB reg=R%d base=R%d idx=R%d scale=%d", ErrVerifyRejected, start, reg, base, idx, scale)
+				}
+				insts = append(insts, xwInst{pc: start, next: pos, kind: xwLoadZXByteSIB, dst: reg, src: base, idx: idx})
+				continue
+			}
+			if mod != 3 || !x64AllowedReg(reg) || !x64AllowedReg(rm) {
+				return fmt.Errorf("%w: pc=%d invalid 0F modrm", ErrVerifyRejected, start)
+			}
+			switch {
+			case op2 >= 0x90 && op2 <= 0x9F:
+				if rm == x64RDI {
+					return fmt.Errorf("%w: pc=%d SETcc writes RDI", ErrVerifyRejected, start)
+				}
+				insts = append(insts, xwInst{pc: start, next: pos, kind: xwALU, dst: rm})
+			case op2 == 0xB6:
+				if reg == x64RDI {
+					return fmt.Errorf("%w: pc=%d MOVZX writes RDI", ErrVerifyRejected, start)
+				}
+				insts = append(insts, xwInst{pc: start, next: pos, kind: xwALU, dst: reg})
+			default:
+				return fmt.Errorf("%w: pc=%d forbidden 0F opcode %#02x", ErrVerifyRejected, start, op2)
+			}
+			continue
+		}
+
+		if pos >= len(code)-1 {
+			return fmt.Errorf("%w: pc=%d missing ModRM", ErrVerifyRejected, start)
+		}
+		m := code[pos]
+		pos++
+		mod := m >> 6
+		reg := (rexR << 3) | ((m >> 3) & 7)
+		rm := (rexB << 3) | (m & 7)
+
+		inst := xwInst{pc: start, kind: xwOther}
+		switch op {
+		case 0x01: // ADD rm, reg
+			if mod != 3 || !x64AllowedReg(reg) || !x64AllowedReg(rm) || rm == x64RDI {
+				return fmt.Errorf("%w: pc=%d invalid ADD", ErrVerifyRejected, start)
+			}
+			inst.kind = xwAddRR
+			inst.dst, inst.src = rm, reg
+		case 0x29: // SUB rm, reg
+			if mod != 3 || !x64AllowedReg(reg) || !x64AllowedReg(rm) || rm == x64RDI {
+				return fmt.Errorf("%w: pc=%d invalid SUB", ErrVerifyRejected, start)
+			}
+			inst.kind = xwSubRR
+			inst.dst, inst.src = rm, reg
+		case 0x09, 0x21, 0x31: // OR / AND / XOR rm, reg
+			if mod != 3 || !x64AllowedReg(reg) || !x64AllowedReg(rm) || rm == x64RDI {
+				return fmt.Errorf("%w: pc=%d invalid ALU op %#02x", ErrVerifyRejected, start, op)
+			}
+			inst.kind = xwALU
+			inst.dst = rm
+		case 0x39: // CMP rm, reg
+			if mod != 3 || !x64AllowedReg(reg) || !x64AllowedReg(rm) {
+				return fmt.Errorf("%w: pc=%d invalid CMP", ErrVerifyRejected, start)
+			}
+			inst.kind = xwCmpRR
+			inst.dst, inst.src = rm, reg
+			if rm == x64RSI && reg == x64R8 && prevLoopInc1 == start-4 {
+				validLoopCmps = append(validLoopCmps, start)
+			}
+		case 0x85: // TEST rm, reg
+			if mod != 3 || !x64AllowedReg(reg) || !x64AllowedReg(rm) {
+				return fmt.Errorf("%w: pc=%d invalid TEST", ErrVerifyRejected, start)
+			}
+			inst.kind = xwOther
+		case 0x83: // ADD rm, imm8
+			if mod != 3 || ((m>>3)&7) != 0 || !x64AllowedReg(rm) || rm == x64RDI || pos >= len(code)-1 {
+				return fmt.Errorf("%w: pc=%d invalid 0x83 op", ErrVerifyRejected, start)
+			}
+			imm := code[pos]
+			pos++
+			if rm == x64RSI && imm == 1 {
+				prevLoopInc1 = start
+			}
+			inst.kind = xwAddImm
+			inst.dst = rm
+		case 0xC1, 0xD3: // SHL/SHR/SAR imm8 / CL
+			sub := (m >> 3) & 7
+			if mod != 3 || (sub != 4 && sub != 5 && sub != 7) || !x64AllowedReg(rm) || rm == x64RDI {
+				return fmt.Errorf("%w: pc=%d invalid shift op", ErrVerifyRejected, start)
+			}
+			if op == 0xC1 {
+				if pos >= len(code)-1 {
+					return fmt.Errorf("%w: pc=%d truncated shift imm", ErrVerifyRejected, start)
+				}
+				pos++
+			}
+			inst.kind = xwALU
+			inst.dst = rm
+		case 0x88: // MOV byte ptr [base + idx*1], rs8
+			if mod != 0 || (m&7) != 4 || pos >= len(code)-1 {
+				return fmt.Errorf("%w: pc=%d invalid MOV byte", ErrVerifyRejected, start)
+			}
+			sib := code[pos]
+			pos++
+			base := (rexB << 3) | (sib & 7)
+			idx := (rexX << 3) | ((sib >> 3) & 7)
+			scale := sib >> 6
+			if !x64AllowedReg(reg) || !x64AllowedReg(base) || !x64AllowedReg(idx) || scale != 0 {
+				return fmt.Errorf("%w: pc=%d forbidden MOV byte SIB", ErrVerifyRejected, start)
+			}
+			inst.kind = xwStoreBSIB
+			inst.dst, inst.src, inst.idx = base, reg, idx
+		case 0x8B, 0x89: // MOV load / store
+			if !x64AllowedReg(reg) {
+				return fmt.Errorf("%w: pc=%d forbidden MOV reg R%d", ErrVerifyRejected, start, reg)
+			}
+			if mod == 3 {
+				if !x64AllowedReg(rm) {
+					return fmt.Errorf("%w: pc=%d forbidden MOV rm R%d", ErrVerifyRejected, start, rm)
+				}
+				if op == 0x8B {
+					if reg == x64RDI {
+						return fmt.Errorf("%w: pc=%d MOV writes immutable RDI", ErrVerifyRejected, start)
+					}
+					inst.kind = xwMovRR
+					inst.dst, inst.src = reg, rm
+				} else {
+					if rm == x64RDI {
+						return fmt.Errorf("%w: pc=%d MOV writes immutable RDI", ErrVerifyRejected, start)
+					}
+					inst.kind = xwMovRR
+					inst.dst, inst.src = rm, reg
+				}
+			} else if mod == 2 {
+				if !x64AllowedReg(rm) || pos+4 > len(code)-1 {
+					return fmt.Errorf("%w: pc=%d invalid MOV disp32", ErrVerifyRejected, start)
+				}
+				disp := binary.LittleEndian.Uint32(code[pos : pos+4])
+				pos += 4
+				if op == 0x8B {
+					if reg == x64RDI {
+						return fmt.Errorf("%w: pc=%d load into immutable RDI", ErrVerifyRejected, start)
+					}
+					inst.kind = xwLoadArgs
+					inst.dst, inst.src, inst.disp = reg, rm, disp
+				} else {
+					inst.kind = xwStoreArgs
+					inst.dst, inst.src, inst.disp = rm, reg, disp
+				}
+			} else if mod == 0 && (m&7) == 4 {
+				if pos >= len(code)-1 {
+					return fmt.Errorf("%w: pc=%d missing SIB byte", ErrVerifyRejected, start)
+				}
+				sib := code[pos]
+				pos++
+				base := (rexB << 3) | (sib & 7)
+				idx := (rexX << 3) | ((sib >> 3) & 7)
+				scale := sib >> 6
+				if !x64AllowedReg(base) || !x64AllowedReg(idx) || (scale != 2 && scale != 3) {
+					return fmt.Errorf("%w: pc=%d forbidden SIB base=R%d idx=R%d scale=%d", ErrVerifyRejected, start, base, idx, scale)
+				}
+				if op == 0x8B {
+					if reg == x64RDI {
+						return fmt.Errorf("%w: pc=%d SIB load into RDI", ErrVerifyRejected, start)
+					}
+					if scale == 2 {
+						inst.kind = xwLoadDWordSIB
+					} else {
+						inst.kind = xwLoadIdx8SIB
+					}
+					inst.dst, inst.src, inst.idx = reg, base, idx
+				} else {
+					if scale != 2 {
+						return fmt.Errorf("%w: pc=%d forbidden SIB store scale=%d", ErrVerifyRejected, start, scale)
+					}
+					inst.kind = xwStoreWSIB
+					inst.dst, inst.src, inst.idx = base, reg, idx
+				}
+			} else {
+				return fmt.Errorf("%w: pc=%d unsupported MOV mod=%d", ErrVerifyRejected, start, mod)
+			}
+		default:
+			return fmt.Errorf("%w: pc=%d forbidden AMD64 wire opcode %#02x", ErrVerifyRejected, start, op)
+		}
+		inst.next = pos
+		insts = append(insts, inst)
+	}
+
+	// Verify exact CFG targets and bounded guarded backward branch.
+	retPC := len(code) - 1
+	backCount := 0
+	for _, ins := range insts {
+		if ins.kind != xwJMP && ins.kind != xwJcc {
+			continue
+		}
+		if ins.target != retPC && (ins.target < 0 || ins.target >= len(validTarget) || !validTarget[ins.target]) {
+			return fmt.Errorf("%w: pc=%d branch target %d not on instruction boundary", ErrVerifyRejected, ins.pc, ins.target)
+		}
+		if ins.isBack {
+			backCount++
+			isValidCmp := false
+			for _, cpc := range validLoopCmps {
+				if cpc == ins.pc-3 {
+					isValidCmp = true
+					break
+				}
+			}
+			if backCount > 1 || !ins.isJL || !isValidCmp {
+				return fmt.Errorf("%w: pc=%d unguarded or excessive backward branch", ErrVerifyRejected, ins.pc)
+			}
+		}
+	}
+
+	// Sound forward abstract provenance + bounds-check dominance fixpoint.
+	type xwState struct {
+		regs          [16]wireProv
+		lastCmp       uint8 // 0=none, 1=posLeCap, 2=rowLeRem
+		posLeCap      bool
+		boundsChecked bool
+	}
+	joinState := func(dst *xwState, src xwState) bool {
+		changed := false
+		for i := range dst.regs {
+			m := wireProvMeet(dst.regs[i], src.regs[i])
+			if m != dst.regs[i] {
+				dst.regs[i] = m
+				changed = true
+			}
+		}
+		if dst.lastCmp != src.lastCmp {
+			dst.lastCmp = 0
+			changed = true
+		}
+		if dst.posLeCap && !src.posLeCap {
+			dst.posLeCap = false
+			changed = true
+		}
+		if dst.boundsChecked && !src.boundsChecked {
+			dst.boundsChecked = false
+			changed = true
+		}
+		return changed
+	}
+
+	n := len(insts)
+	states := make([]xwState, n)
+	visited := make([]bool, n)
+	if n > 0 {
+		visited[0] = true
+		states[0].regs[x64RDI] = wProvArgs
+	}
+	propagateOff := func(off int, st xwState) bool {
+		if off == retPC || off < 0 || off >= len(offsetToIdx) {
+			return false
+		}
+		ti := offsetToIdx[off]
+		if ti < 0 || ti >= n {
+			return false
+		}
+		if !visited[ti] {
+			visited[ti] = true
+			states[ti] = st
+			return true
+		}
+		return joinState(&states[ti], st)
+	}
+
+	changed := true
+	converged := false
+	for iter := 0; iter < 64; iter++ {
+		if !changed {
+			converged = true
+			break
+		}
+		changed = false
+		for i := 0; i < n; i++ {
+			if !visited[i] {
+				continue
+			}
+			ins := insts[i]
+			st := states[i]
+			prevCmp := st.lastCmp
+			st.lastCmp = 0
+
+			switch ins.kind {
+			case xwJMP:
+				if propagateOff(ins.target, st) {
+					changed = true
+				}
+			case xwJcc:
+				fallSt := st
+				if ins.cond == 0x7 { // JA (unsigned >)
+					if prevCmp == 1 {
+						fallSt.posLeCap = true
+					} else if prevCmp == 2 {
+						fallSt.boundsChecked = true
+					}
+				}
+				if propagateOff(ins.next, fallSt) {
+					changed = true
+				}
+				if propagateOff(ins.target, st) {
+					changed = true
+				}
+			case xwMovImm, xwALU, xwLoadZXByteSIB, xwLoadDWordSIB, xwLoadIdx8SIB:
+				if st.regs[ins.dst] == wProvOutPos {
+					st.posLeCap = false
+					st.boundsChecked = false
+				}
+				st.regs[ins.dst] = wProvNone
+				if propagateOff(ins.next, st) {
+					changed = true
+				}
+			case xwMovRR:
+				if st.regs[ins.dst] == wProvOutPos && st.regs[ins.src] != wProvOutElem {
+					st.posLeCap = false
+					st.boundsChecked = false
+				}
+				st.regs[ins.dst] = st.regs[ins.src]
+				if propagateOff(ins.next, st) {
+					changed = true
+				}
+			case xwAddImm:
+				p := st.regs[ins.dst]
+				switch p {
+				case wProvOutPtr, wProvOutElem:
+					st.regs[ins.dst] = wProvOutElem
+				case wProvOutPos:
+					st.regs[ins.dst] = wProvNone
+					st.posLeCap = false
+					st.boundsChecked = false
+				case wProvNone, wProvOutCap, wProvOutRem:
+					st.regs[ins.dst] = wProvNone
+				default:
+					st.regs[ins.dst] = wProvConflict
+				}
+				if propagateOff(ins.next, st) {
+					changed = true
+				}
+			case xwAddRR:
+				pd, ps := st.regs[ins.dst], st.regs[ins.src]
+				isValD := !isWirePtrProv(pd) && pd != wProvConflict
+				isValS := !isWirePtrProv(ps) && ps != wProvConflict
+				if pd == wProvOutPos && ps != wProvOutPtr && ps != wProvOutElem {
+					st.posLeCap = false
+					st.boundsChecked = false
+				}
+				switch {
+				case (pd == wProvOutPtr || pd == wProvOutElem) && isValS:
+					st.regs[ins.dst] = wProvOutElem
+				case isValD && (ps == wProvOutPtr || ps == wProvOutElem):
+					st.regs[ins.dst] = wProvOutElem
+				case isValD && isValS:
+					st.regs[ins.dst] = wProvNone
+				default:
+					st.regs[ins.dst] = wProvConflict
+				}
+				if propagateOff(ins.next, st) {
+					changed = true
+				}
+			case xwSubRR:
+				pd, ps := st.regs[ins.dst], st.regs[ins.src]
+				if pd == wProvOutPos {
+					st.posLeCap = false
+					st.boundsChecked = false
+				}
+				if pd == wProvOutCap && ps == wProvOutPos && st.posLeCap {
+					st.regs[ins.dst] = wProvOutRem
+				} else if !isWirePtrProv(pd) && pd != wProvConflict && !isWirePtrProv(ps) && ps != wProvConflict {
+					st.regs[ins.dst] = wProvNone
+				} else {
+					st.regs[ins.dst] = wProvConflict
+				}
+				if propagateOff(ins.next, st) {
+					changed = true
+				}
+			case xwCmpRR:
+				pd, ps := st.regs[ins.dst], st.regs[ins.src]
+				if pd == wProvOutPos && ps == wProvOutCap {
+					st.lastCmp = 1
+				} else if !isWirePtrProv(pd) && pd != wProvConflict && ps == wProvOutRem {
+					st.lastCmp = 2
+				}
+				if propagateOff(ins.next, st) {
+					changed = true
+				}
+			case xwLoadArgs:
+				if st.regs[ins.dst] == wProvOutPos {
+					st.posLeCap = false
+					st.boundsChecked = false
+				}
+				if st.regs[ins.src] == wProvArgs {
+					if pt, ok := wireArgsPtrProv(ins.disp); ok {
+						st.regs[ins.dst] = pt
+						if pt == wProvOutPos {
+							st.posLeCap = false
+							st.boundsChecked = false
+						}
+					} else {
+						st.regs[ins.dst] = wProvNone
+					}
+				} else {
+					st.regs[ins.dst] = wProvNone
+				}
+				if propagateOff(ins.next, st) {
+					changed = true
+				}
+			case xwOther, xwStoreArgs, xwStoreBSIB, xwStoreWSIB:
+				if propagateOff(ins.next, st) {
+					changed = true
+				}
+			}
+		}
+	}
+	if !converged {
+		return fmt.Errorf("%w: AMD64 wire provenance fixpoint did not converge", ErrVerifyRejected)
+	}
+
+	// Verify every memory access and bounds-check dominance.
+	for i := 0; i < n; i++ {
+		ins := insts[i]
+		isMem := ins.kind == xwLoadArgs || ins.kind == xwStoreArgs ||
+			ins.kind == xwLoadZXByteSIB || ins.kind == xwLoadDWordSIB || ins.kind == xwLoadIdx8SIB ||
+			ins.kind == xwStoreBSIB || ins.kind == xwStoreWSIB
+		if !isMem {
+			continue
+		}
+		if !visited[i] {
+			return fmt.Errorf("%w: pc=%d unreachable memory instruction forbidden", ErrVerifyRejected, ins.pc)
+		}
+		st := states[i]
+		switch ins.kind {
+		case xwLoadArgs:
+			if st.regs[ins.src] != wProvArgs || !isWireArgsReadOff(ins.disp) {
+				return fmt.Errorf("%w: pc=%d forbidden load [R%d+%d] (prov=%d)", ErrVerifyRejected, ins.pc, ins.src, ins.disp, st.regs[ins.src])
+			}
+		case xwStoreArgs:
+			if st.regs[ins.dst] != wProvArgs || !isWireArgsWriteOff(ins.disp) {
+				return fmt.Errorf("%w: pc=%d forbidden store [R%d+%d] (prov=%d)", ErrVerifyRejected, ins.pc, ins.dst, ins.disp, st.regs[ins.dst])
+			}
+			if isWirePtrProv(st.regs[ins.src]) || st.regs[ins.src] == wProvConflict {
+				return fmt.Errorf("%w: pc=%d store leaks pointer R%d", ErrVerifyRejected, ins.pc, ins.src)
+			}
+		case xwLoadZXByteSIB:
+			if st.regs[ins.src] != wProvNullPtr || isWirePtrProv(st.regs[ins.idx]) || st.regs[ins.idx] == wProvConflict {
+				return fmt.Errorf("%w: pc=%d forbidden MOVZX byte [R%d+R%d] (prov=%d)", ErrVerifyRejected, ins.pc, ins.src, ins.idx, st.regs[ins.src])
+			}
+		case xwLoadDWordSIB:
+			if st.regs[ins.src] != wProvSelPtr || isWirePtrProv(st.regs[ins.idx]) || st.regs[ins.idx] == wProvConflict {
+				return fmt.Errorf("%w: pc=%d forbidden dword load [R%d+R%d*4] (prov=%d)", ErrVerifyRejected, ins.pc, ins.src, ins.idx, st.regs[ins.src])
+			}
+		case xwLoadIdx8SIB:
+			if st.regs[ins.src] != wProvColPtr || isWirePtrProv(st.regs[ins.idx]) || st.regs[ins.idx] == wProvConflict {
+				return fmt.Errorf("%w: pc=%d forbidden qword load [R%d+R%d*8] (prov=%d)", ErrVerifyRejected, ins.pc, ins.src, ins.idx, st.regs[ins.src])
+			}
+		case xwStoreBSIB, xwStoreWSIB:
+			if st.regs[ins.dst] != wProvOutElem || isWirePtrProv(st.regs[ins.idx]) || st.regs[ins.idx] == wProvConflict {
+				return fmt.Errorf("%w: pc=%d output store forbidden base R%d (prov=%d)", ErrVerifyRejected, ins.pc, ins.dst, st.regs[ins.dst])
+			}
+			if isWirePtrProv(st.regs[ins.src]) || st.regs[ins.src] == wProvConflict {
+				return fmt.Errorf("%w: pc=%d output store leaks pointer R%d", ErrVerifyRejected, ins.pc, ins.src)
+			}
+			if !st.boundsChecked {
+				return fmt.Errorf("%w: pc=%d output store missing dominating OutPos+rowBytes<=OutCap bounds check", ErrVerifyRejected, ins.pc)
+			}
+		}
+	}
+	return nil
+}
