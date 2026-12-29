@@ -1,6 +1,9 @@
 package exprjit
 
-import "fmt"
+import (
+	"fmt"
+	"math/bits"
+)
 
 // VerifiedProgram holds a statically verified IR program and inferred node types.
 type VerifiedProgram struct {
@@ -11,7 +14,25 @@ type VerifiedProgram struct {
 	UsesF64        bool
 	UsesBitset     bool
 	BitsetSlotMask uint8 // bit s = 1 iff OpBitsetSlot references slot s
+	ParamMask      uint8 // bit s = 1 iff OpParamI64 or OpParamF64 references slot s
+	F64ParamMask   uint8 // bit s = 1 iff OpParamF64 references slot s
+	ParamCount     int   // popcount(ParamMask)
 	FP             uint64
+}
+
+// CheckBounds validates caller-owned slices in O(1) using precomputed
+// verification metadata instead of rescanning Program.Nodes.
+func (vp *VerifiedProgram) CheckBounds(in *EvalInput) error {
+	if vp == nil || in == nil {
+		return ErrBounds
+	}
+	if in.RowCount < 0 {
+		return ErrBounds
+	}
+	if in.RowCount == 0 {
+		return nil
+	}
+	return vp.Program.checkBoundsWithMeta(in, vp.UsedCol, vp.F64ColMask, vp.UsesBitset, vp.BitsetSlotMask)
 }
 
 // VerifyIR performs static eBPF-style validation on p driven directly by the
@@ -41,6 +62,10 @@ func (p *Program) clone() Program {
 		Sink:       p.Sink,
 	}
 	copy(out.Nodes, p.Nodes)
+	if len(p.Aggs) > 0 {
+		out.Aggs = make([]AggSpec, len(p.Aggs))
+		copy(out.Aggs, p.Aggs)
+	}
 	return out
 }
 
@@ -80,6 +105,8 @@ func (p *Program) verify(vp *VerifiedProgram, detailed bool) error {
 	usesF64 := sm.NeedsF64
 	usesBitset := false
 	var bitsetSlotMask uint8
+	var paramMask uint8
+	var f64ParamMask uint8
 	validRef := func(idx, limit int, want ValueType) bool {
 		return idx >= 0 && idx < limit && (want == TypeInvalid || types[idx] == want)
 	}
@@ -164,6 +191,25 @@ func (p *Program) verify(vp *VerifiedProgram, detailed bool) error {
 				return fmt.Errorf("%w: node %d bitset slot %d out of [0,%d)", ErrInvalidIR, i, n.Imm, MaxBitsets)
 			}
 			bitsetSlotMask |= 1 << uint8(n.Imm)
+		case OpParamI64, OpParamF64:
+			if n.Imm < 0 || n.Imm >= MaxParams {
+				if !detailed {
+					return ErrInvalidIR
+				}
+				return fmt.Errorf("%w: node %d param slot %d out of [0,%d)", ErrInvalidIR, i, n.Imm, MaxParams)
+			}
+			pm := uint8(1) << uint8(n.Imm)
+			isF64 := n.Op == OpParamF64
+			if paramMask&pm != 0 && (f64ParamMask&pm != 0) != isF64 {
+				if !detailed {
+					return ErrInvalidIR
+				}
+				return fmt.Errorf("%w: node %d param slot %d used as both int64 and float64", ErrInvalidIR, i, n.Imm)
+			}
+			paramMask |= pm
+			if isF64 {
+				f64ParamMask |= pm
+			}
 		}
 
 		types[i] = m.RetType
@@ -188,6 +234,46 @@ func (p *Program) verify(vp *VerifiedProgram, detailed bool) error {
 		return fmt.Errorf("%w: sink %s value root invalid: %v", ErrInvalidIR, sm.Name, badRef(p.ValueNode, len(p.Nodes), sm.ValueType))
 	}
 
+	if p.Sink == SinkMultiAgg {
+		if len(p.Aggs) == 0 || len(p.Aggs) > MaxAggs {
+			if !detailed {
+				return ErrInvalidIR
+			}
+			return fmt.Errorf("%w: SinkMultiAgg requires 1..%d Aggs, got %d", ErrInvalidIR, MaxAggs, len(p.Aggs))
+		}
+		for ai, a := range p.Aggs {
+			switch a.Op {
+			case AggCount:
+				if a.ValueNode != -1 && (int(a.ValueNode) < 0 || int(a.ValueNode) >= len(p.Nodes)) {
+					if !detailed {
+						return ErrInvalidIR
+					}
+					return fmt.Errorf("%w: Aggs[%d] AggCount invalid ValueNode %d", ErrInvalidIR, ai, a.ValueNode)
+				}
+			case AggSumI64, AggMinI64, AggMaxI64:
+				if !validRef(int(a.ValueNode), len(p.Nodes), TypeInt64) {
+					if !detailed {
+						return ErrInvalidIR
+					}
+					return fmt.Errorf("%w: Aggs[%d] value root invalid: %v", ErrInvalidIR, ai, badRef(int(a.ValueNode), len(p.Nodes), TypeInt64))
+				}
+			case AggSumF64, AggMinF64, AggMaxF64:
+				usesF64 = true
+				if !validRef(int(a.ValueNode), len(p.Nodes), TypeFloat64) {
+					if !detailed {
+						return ErrInvalidIR
+					}
+					return fmt.Errorf("%w: Aggs[%d] value root invalid: %v", ErrInvalidIR, ai, badRef(int(a.ValueNode), len(p.Nodes), TypeFloat64))
+				}
+			default:
+				if !detailed {
+					return ErrInvalidIR
+				}
+				return fmt.Errorf("%w: Aggs[%d] invalid AggOp %d", ErrInvalidIR, ai, a.Op)
+			}
+		}
+	}
+
 	if sm.NeedsGroup {
 		if p.GroupCol < 0 || p.GroupCol >= p.NumCols {
 			if !detailed {
@@ -195,7 +281,7 @@ func (p *Program) verify(vp *VerifiedProgram, detailed bool) error {
 			}
 			return fmt.Errorf("%w: GroupCol %d out of [0,%d)", ErrInvalidIR, p.GroupCol, p.NumCols)
 		}
-		if p.Sink != SinkHashGroupSum && (p.MaxGroups <= 0 || p.MaxGroups > MaxGroups) {
+		if p.Sink != SinkHashGroupSum && p.Sink != SinkHashGroupMinMaxSumCount && (p.MaxGroups <= 0 || p.MaxGroups > MaxGroups) {
 			if !detailed {
 				return ErrInvalidIR
 			}
@@ -222,5 +308,8 @@ func (p *Program) verify(vp *VerifiedProgram, detailed bool) error {
 	vp.UsesF64 = usesF64
 	vp.UsesBitset = usesBitset
 	vp.BitsetSlotMask = bitsetSlotMask
+	vp.ParamMask = paramMask
+	vp.F64ParamMask = f64ParamMask
+	vp.ParamCount = bits.OnesCount8(paramMask)
 	return nil
 }

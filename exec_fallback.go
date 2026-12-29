@@ -34,16 +34,40 @@ func (c *CodeCache) Compile(p *Program) (*CompiledProgram, error) {
 	return &CompiledProgram{vp: vp}, nil
 }
 
+func (c *CodeCache) compileVerified(vp *VerifiedProgram) (*CompiledProgram, error) {
+	if vp == nil {
+		return nil, ErrInvalidIR
+	}
+	return &CompiledProgram{vp: vp}, nil
+}
+
+// Info returns diagnostic metadata describing the selected fallback kernel.
+func (cp *CompiledProgram) Info() CompileInfo {
+	if cp == nil {
+		return baseCompileInfo(nil)
+	}
+	info := baseCompileInfo(cp.vp)
+	info.SIMDRejectReason = "native JIT disabled or unsupported target"
+	if cp.vp != nil && (cp.vp.Program.Sink == SinkCount || cp.vp.Program.Sink == SinkSumI64 || cp.vp.Program.Sink == SinkFilterBitmask) {
+		info.FastKernel = KernelFallbackFast
+		info.HasFastKernel = true
+	}
+	return info
+}
+
+// Explain returns a human-readable summary of kernel selection and diagnostics.
+func (cp *CompiledProgram) Explain() string { return cp.Info().Format() }
+
 // Eval runs the verified program through the 4x-unrolled NOT-NULL fast path
 // when eligible, falling back seamlessly to the full 3VL interpreter.
 func (cp *CompiledProgram) Eval(in *EvalInput, res *EvalResult) error {
 	if cp == nil || cp.vp == nil || res == nil {
 		return ErrBounds
 	}
-	p := &cp.vp.Program
-	if err := p.CheckBounds(in); err != nil {
+	if err := cp.vp.CheckBounds(in); err != nil {
 		return err
 	}
+	p := &cp.vp.Program
 	if p.Sink == SinkTopKF64 {
 		return p.evalTopKF64Fast(in, res)
 	}

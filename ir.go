@@ -15,6 +15,10 @@ const (
 	MaxCols = 8
 	// MaxBitsets bounds the number of multi-bitmap slots probed by OpBitsetSlot.
 	MaxBitsets = 8
+	// MaxParams bounds the number of runtime scalar parameter slots per program.
+	MaxParams = 8
+	// MaxAggs bounds the number of fused aggregates in a SinkMultiAgg program.
+	MaxAggs = 8
 	// MaxGroups bounds the cardinality of SinkGroupCodeSum hash-free code tables.
 	MaxGroups = 65536
 	// MorselRows is the chunk size executed per native entry so Go safepoints
@@ -115,6 +119,8 @@ const (
 	OpF64IsNotNull   // float64 A IS NOT NULL (always non-null bool)
 	OpF64ToI64Trunc  // float64 -> int64 NaN/Inf/overflow-safe truncation
 	OpBitsetSlot     // bounds-checked multi-bitmap probe on EvalInput.Bitsets[Imm] (Imm in 0..7)
+	OpParamI64       // runtime int64 scalar parameter EvalInput.ParamsI64[Imm] (Imm in 0..7)
+	OpParamF64       // runtime float64 scalar parameter EvalInput.ParamsF64[Imm] (Imm in 0..7)
 	opMax
 )
 
@@ -132,11 +138,13 @@ const (
 	SinkSumF64
 	SinkMinMaxSumCountF64
 	SinkGroupCodeSumF64
-	SinkHashGroupSum  // arbitrary-cardinality power-of-2 open-addressed hash table
-	SinkProjectI64    // materialize int64 ValueNode into OutI64 + optional OutNulls
-	SinkProjectF64    // materialize float64 ValueNode into OutF64 + optional OutNulls
-	SinkFilterBitmask // materialize passing FilterNode rows into packed OutBitmask
-	SinkTopKF64       // inline min-heap keeping top-K highest float64 scores (ties: lowest row index)
+	SinkHashGroupSum            // arbitrary-cardinality power-of-2 open-addressed hash table
+	SinkProjectI64              // materialize int64 ValueNode into OutI64 + optional OutNulls
+	SinkProjectF64              // materialize float64 ValueNode into OutF64 + optional OutNulls
+	SinkFilterBitmask           // materialize passing FilterNode rows into packed OutBitmask
+	SinkTopKF64                 // inline min-heap keeping top-K highest float64 scores (ties: lowest row index)
+	SinkHashGroupMinMaxSumCount // power-of-2 open-addressed hash table tracking min/max/sum/count per key
+	SinkMultiAgg                // fused single-pass multi-aggregate evaluation over Program.Aggs
 	sinkMax
 )
 
@@ -238,23 +246,59 @@ var opMeta = [opMax]OpMeta{
 	OpF64IsNotNull:   {Name: "F64IsNotNull", Arity: 1, ArgTypes: [3]ValueType{TypeFloat64}, RetType: TypeBool, Pure: true, NullRule: NullNever, FPEligible: true},
 	OpF64ToI64Trunc:  {Name: "F64ToI64Trunc", Arity: 1, ArgTypes: [3]ValueType{TypeFloat64}, RetType: TypeInt64, Pure: true, NullRule: NullStrict, FPEligible: true},
 	OpBitsetSlot:     {Name: "BitsetSlot", Arity: 1, ArgTypes: [3]ValueType{TypeInt64}, RetType: TypeBool, Pure: true, NullRule: NullStrict},
+	OpParamI64:       {Name: "ParamI64", Arity: 0, RetType: TypeInt64, Pure: true, NullRule: NullNever, SIMDEligible: true},
+	OpParamF64:       {Name: "ParamF64", Arity: 0, RetType: TypeFloat64, Pure: true, NullRule: NullNever, SIMDEligible: true, FPEligible: true},
 }
 
 var sinkMeta = [sinkMax]SinkMeta{
-	SinkCount:               {Name: "Count", NeedsValue: false, ValueType: TypeInvalid},
-	SinkSumI64:              {Name: "SumI64", NeedsValue: true, ValueType: TypeInt64},
-	SinkMinMaxSumCount:      {Name: "MinMaxSumCount", NeedsValue: true, ValueType: TypeInt64},
-	SinkFilterIndices:       {Name: "FilterIndices", NeedsValue: false, ValueType: TypeInvalid},
-	SinkGroupCodeSum:        {Name: "GroupCodeSum", NeedsValue: true, ValueType: TypeInt64, NeedsGroup: true},
-	SinkGroupMinMaxSumCount: {Name: "GroupMinMaxSumCount", NeedsValue: true, ValueType: TypeInt64, NeedsGroup: true},
-	SinkSumF64:              {Name: "SumF64", NeedsValue: true, ValueType: TypeFloat64, NeedsF64: true},
-	SinkMinMaxSumCountF64:   {Name: "MinMaxSumCountF64", NeedsValue: true, ValueType: TypeFloat64, NeedsF64: true},
-	SinkGroupCodeSumF64:     {Name: "GroupCodeSumF64", NeedsValue: true, ValueType: TypeFloat64, NeedsGroup: true, NeedsF64: true},
-	SinkHashGroupSum:        {Name: "HashGroupSum", NeedsValue: true, ValueType: TypeInt64, NeedsGroup: true},
-	SinkProjectI64:          {Name: "ProjectI64", NeedsValue: true, ValueType: TypeInt64},
-	SinkProjectF64:          {Name: "ProjectF64", NeedsValue: true, ValueType: TypeFloat64, NeedsF64: true},
-	SinkFilterBitmask:       {Name: "FilterBitmask", NeedsValue: false, ValueType: TypeInvalid},
-	SinkTopKF64:             {Name: "TopKF64", NeedsValue: true, ValueType: TypeFloat64, NeedsF64: true},
+	SinkCount:                   {Name: "Count", NeedsValue: false, ValueType: TypeInvalid},
+	SinkSumI64:                  {Name: "SumI64", NeedsValue: true, ValueType: TypeInt64},
+	SinkMinMaxSumCount:          {Name: "MinMaxSumCount", NeedsValue: true, ValueType: TypeInt64},
+	SinkFilterIndices:           {Name: "FilterIndices", NeedsValue: false, ValueType: TypeInvalid},
+	SinkGroupCodeSum:            {Name: "GroupCodeSum", NeedsValue: true, ValueType: TypeInt64, NeedsGroup: true},
+	SinkGroupMinMaxSumCount:     {Name: "GroupMinMaxSumCount", NeedsValue: true, ValueType: TypeInt64, NeedsGroup: true},
+	SinkSumF64:                  {Name: "SumF64", NeedsValue: true, ValueType: TypeFloat64, NeedsF64: true},
+	SinkMinMaxSumCountF64:       {Name: "MinMaxSumCountF64", NeedsValue: true, ValueType: TypeFloat64, NeedsF64: true},
+	SinkGroupCodeSumF64:         {Name: "GroupCodeSumF64", NeedsValue: true, ValueType: TypeFloat64, NeedsGroup: true, NeedsF64: true},
+	SinkHashGroupSum:            {Name: "HashGroupSum", NeedsValue: true, ValueType: TypeInt64, NeedsGroup: true},
+	SinkProjectI64:              {Name: "ProjectI64", NeedsValue: true, ValueType: TypeInt64},
+	SinkProjectF64:              {Name: "ProjectF64", NeedsValue: true, ValueType: TypeFloat64, NeedsF64: true},
+	SinkFilterBitmask:           {Name: "FilterBitmask", NeedsValue: false, ValueType: TypeInvalid},
+	SinkTopKF64:                 {Name: "TopKF64", NeedsValue: true, ValueType: TypeFloat64, NeedsF64: true},
+	SinkHashGroupMinMaxSumCount: {Name: "HashGroupMinMaxSumCount", NeedsValue: true, ValueType: TypeInt64, NeedsGroup: true},
+	SinkMultiAgg:                {Name: "MultiAgg", NeedsValue: false, ValueType: TypeInvalid},
+}
+
+// AggOp selects one reduction inside a fused SinkMultiAgg program.
+type AggOp uint8
+
+const (
+	AggNone  AggOp = iota
+	AggCount       // COUNT(*) if ValueNode == -1, else COUNT(ValueNode)
+	AggSumI64
+	AggMinI64
+	AggMaxI64
+	AggSumF64
+	AggMinF64
+	AggMaxF64
+)
+
+// AggSpec specifies one aggregate output computed in a single SinkMultiAgg pass.
+type AggSpec struct {
+	Op        AggOp
+	ValueNode int32 // -1 only valid for AggCount (COUNT(*))
+}
+
+// AggResult stores the accumulated result for one AggSpec slot.
+type AggResult struct {
+	Count  uint64
+	SumI64 int64
+	MinI64 int64
+	MaxI64 int64
+	SumF64 float64
+	MinF64 float64
+	MaxF64 float64
+	HasVal bool
 }
 
 // LookupOpMeta returns declarative metadata for op.
@@ -291,11 +335,12 @@ type Node struct {
 type Program struct {
 	Nodes      []Node
 	NumCols    int
-	FilterNode int      // -1 means all rows pass
-	ValueNode  int      // -1 if unused (e.g. SinkCount / SinkFilterIndices)
-	GroupCol   int      // column index for SinkGroupCodeSum (-1 if unused)
-	MaxGroups  int      // 1..MaxGroups for SinkGroupCodeSum
-	Sink       SinkKind // reduction or output sink
+	FilterNode int       // -1 means all rows pass
+	ValueNode  int       // -1 if unused (e.g. SinkCount / SinkFilterIndices / SinkMultiAgg)
+	GroupCol   int       // column index for SinkGroupCodeSum (-1 if unused)
+	MaxGroups  int       // 1..MaxGroups for SinkGroupCodeSum
+	Sink       SinkKind  // reduction or output sink
+	Aggs       []AggSpec // required (1..MaxAggs) for SinkMultiAgg
 }
 
 // EvalInput supplies borrowed columnar buffers and optional output slices.
@@ -306,6 +351,9 @@ type EvalInput struct {
 	Cols            [MaxCols][]int64
 	F64Cols         [MaxCols][]float64   // optional float64 columns for OpF64ColRef
 	ColNulls        [MaxCols][]uint64    // optional LSB-first 64-bit word null masks (1 = NULL)
+	ColNoNullMask   uint8                // optional storage hint: bit c=1 guarantees ColNulls[c] has zero set bits
+	ParamsI64       [MaxParams]int64     // runtime int64 scalar parameters for OpParamI64
+	ParamsF64       [MaxParams]float64   // runtime float64 scalar parameters for OpParamF64
 	Bitset          []uint64             // read-only semi-join bitmap for OpBitsetLookup
 	BitsetBits      uint64               // logical bit length (0 => len(Bitset)*64)
 	Bitsets         [MaxBitsets][]uint64 // read-only posting bitmaps for OpBitsetSlot
@@ -315,9 +363,12 @@ type EvalInput struct {
 	GroupCounts     []uint64             // required for SinkGroupCodeSum / SinkGroupMinMaxSumCount / SinkGroupCodeSumF64
 	GroupMins       []int64              // required for SinkGroupMinMaxSumCount
 	GroupMaxs       []int64              // required for SinkGroupMinMaxSumCount
-	HashKeys        []int64              // power-of-2 flat table for SinkHashGroupSum
-	HashSums        []int64              // power-of-2 sums for SinkHashGroupSum
+	HashKeys        []int64              // power-of-2 flat table for SinkHashGroupSum / SinkHashGroupMinMaxSumCount
+	HashSums        []int64              // power-of-2 sums for SinkHashGroupSum / SinkHashGroupMinMaxSumCount
 	HashCounts      []uint64             // power-of-2 counts (0 = empty sentinel, no reserved key!)
+	HashMins        []int64              // power-of-2 mins for SinkHashGroupMinMaxSumCount
+	HashMaxs        []int64              // power-of-2 maxs for SinkHashGroupMinMaxSumCount
+	HashTouched     []uint32             // optional touched-slot indices for O(groups) clearing
 	OutI64          []int64              // output column for SinkProjectI64 (len >= RowCount)
 	OutF64          []float64            // output column for SinkProjectF64 (len >= RowCount)
 	OutNulls        []uint64             // optional LSB-first null bitmap for SinkProjectI64/F64
@@ -329,15 +380,18 @@ type EvalInput struct {
 
 // EvalResult receives scalar aggregate outputs or written index count.
 type EvalResult struct {
-	Count        uint64
-	Sum          int64
-	Min          int64
-	Max          int64
-	SumF64       float64
-	MinF64       float64
-	MaxF64       float64
-	HasMin       bool
-	HashOverflow bool
+	Count          uint64
+	Sum            int64
+	Min            int64
+	Max            int64
+	SumF64         float64
+	MinF64         float64
+	MaxF64         float64
+	HasMin         bool
+	HashOverflow   bool
+	HashGroups     uint64 // incremental distinct-group count for hash sinks
+	HashTouchedLen uint64 // touched slot indices recorded (valid iff <= cap/len of HashTouched and !HashOverflow)
+	AggResults     [MaxAggs]AggResult
 }
 
 // batchArgs matches the fixed ABI layout shared by emit_arm64.go, emit_amd64.go,
@@ -375,6 +429,14 @@ type batchArgs struct {
 	OutBitmaskPtr   uintptr             // offset 400 (SinkFilterBitmask)
 	BitsetSlotsPtr  [MaxBitsets]uintptr // offset 408 (64 B, OpBitsetSlot)
 	BitsetSlotsBits [MaxBitsets]uint64  // offset 472 (64 B, OpBitsetSlot)
+	Params          [MaxParams]uint64   // offset 536 (64 B, OpParamI64/OpParamF64)
+	HashGroups      uint64              // offset 600 (incremental distinct group count)
+	HashTouchedPtr  uintptr             // offset 608 (optional []uint32 touched-slot log)
+	HashTouchedLen  uint64              // offset 616
+	HashTouchedCap  uint64              // offset 624
+	HashMinsPtr     uintptr             // offset 632 (SinkHashGroupMinMaxSumCount)
+	HashMaxsPtr     uintptr             // offset 640 (SinkHashGroupMinMaxSumCount)
+	MultiAggOutPtr  uintptr             // offset 648 ([MaxAggs]multiAggSlot)
 }
 
 const (
@@ -409,7 +471,15 @@ const (
 	offOutBitmaskPtr   = 400
 	offBitsetSlotsPtr  = 408
 	offBitsetSlotsBits = 472
-	batchArgsSize      = 536
+	offParams          = 536
+	offHashGroups      = 600
+	offHashTouchedPtr  = 608
+	offHashTouchedLen  = 616
+	offHashTouchedCap  = 624
+	offHashMinsPtr     = 632
+	offHashMaxsPtr     = 640
+	offMultiAggOutPtr  = 648
+	batchArgsSize      = 656
 )
 
 // Fingerprint returns a canonical 64-bit xxHash64 digest of the IR program.
@@ -426,6 +496,7 @@ func (p *Program) Fingerprint() uint64 {
 	binary.LittleEndian.PutUint32(buf[12:16], uint32(p.GroupCol))
 	binary.LittleEndian.PutUint32(buf[16:20], uint32(p.MaxGroups))
 	buf[20] = byte(p.Sink)
+	buf[21] = byte(len(p.Aggs))
 	binary.LittleEndian.PutUint32(buf[24:28], uint32(len(p.Nodes)))
 	_, _ = d.Write(buf[:28])
 	for i := range p.Nodes {
@@ -438,6 +509,11 @@ func (p *Program) Fingerprint() uint64 {
 		binary.LittleEndian.PutUint64(buf[16:24], uint64(n.Imm))
 		binary.LittleEndian.PutUint64(buf[24:32], n.Mask)
 		_, _ = d.Write(buf[:32])
+	}
+	for i := range p.Aggs {
+		buf[0] = byte(p.Aggs[i].Op)
+		binary.LittleEndian.PutUint32(buf[4:8], uint32(p.Aggs[i].ValueNode))
+		_, _ = d.Write(buf[:8])
 	}
 	return d.Sum64()
 }
@@ -453,7 +529,6 @@ func (p *Program) CheckBounds(in *EvalInput) error {
 	if in.RowCount == 0 {
 		return nil
 	}
-	needWords := (in.RowCount + 63) >> 6
 	var f64Mask uint8
 	var slotMask uint8
 	usesBitset := false
@@ -471,8 +546,17 @@ func (p *Program) CheckBounds(in *EvalInput) error {
 			slotMask |= 1 << uint8(s)
 		}
 	}
+	return p.checkBoundsWithMeta(in, (uint8(1)<<uint8(p.NumCols))-1, f64Mask, usesBitset, slotMask)
+}
+
+func (p *Program) checkBoundsWithMeta(in *EvalInput, usedColMask, f64Mask uint8, usesBitset bool, slotMask uint8) error {
+	needWords := (in.RowCount + 63) >> 6
 	for c := range p.NumCols {
-		if (f64Mask & (1 << uint8(c))) != 0 {
+		bit := uint8(1) << uint8(c)
+		if (usedColMask & bit) == 0 {
+			continue
+		}
+		if (f64Mask & bit) != 0 {
 			if len(in.F64Cols[c]) < in.RowCount {
 				return ErrBounds
 			}
@@ -519,6 +603,15 @@ func (p *Program) CheckBounds(in *EvalInput) error {
 			len(in.Cols[p.GroupCol]) < in.RowCount {
 			return ErrBounds
 		}
+	case SinkHashGroupMinMaxSumCount:
+		hc := len(in.HashKeys)
+		if hc == 0 || (hc&(hc-1)) != 0 ||
+			len(in.HashSums) < hc || len(in.HashCounts) < hc ||
+			len(in.HashMins) < hc || len(in.HashMaxs) < hc ||
+			p.GroupCol < 0 || p.GroupCol >= p.NumCols ||
+			len(in.Cols[p.GroupCol]) < in.RowCount {
+			return ErrBounds
+		}
 	case SinkProjectI64:
 		if len(in.OutI64) < in.RowCount || (len(in.OutNulls) > 0 && len(in.OutNulls) < needWords) {
 			return ErrBounds
@@ -534,6 +627,10 @@ func (p *Program) CheckBounds(in *EvalInput) error {
 	case SinkTopKF64:
 		if in.TopK < 0 || (in.TopK > 0 && (len(in.OutTopKIdx) < in.TopK || len(in.OutTopKScore) < in.TopK)) {
 			return ErrBounds
+		}
+	case SinkMultiAgg:
+		if len(p.Aggs) == 0 || len(p.Aggs) > MaxAggs {
+			return ErrInvalidIR
 		}
 	}
 	return nil
@@ -578,6 +675,16 @@ func F64ColRef(col uint8) Node {
 // F64Const returns a float64 literal node storing IEEE-754 bits in Imm.
 func F64Const(v float64) Node {
 	return Node{Op: OpF64Const, Imm: int64(math.Float64bits(v)), A: -1, B: -1, C: -1}
+}
+
+// ParamI64 returns a runtime int64 scalar parameter node reading EvalInput.ParamsI64[slot].
+func ParamI64(slot int) Node {
+	return Node{Op: OpParamI64, Imm: int64(slot), A: -1, B: -1, C: -1}
+}
+
+// ParamF64 returns a runtime float64 scalar parameter node reading EvalInput.ParamsF64[slot].
+func ParamF64(slot int) Node {
+	return Node{Op: OpParamF64, Imm: int64(slot), A: -1, B: -1, C: -1}
 }
 
 // HashMix64 computes the canonical bijective SplitMix64 hash mix matching OpHashMix64.

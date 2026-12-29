@@ -12,8 +12,10 @@ func (p *Program) evalFallbackFastNoNull(in *EvalInput, res *EvalResult) bool {
 		return false
 	}
 	for c := range p.NumCols {
-		if len(in.ColNulls[c]) > 0 {
-			return false
+		if len(in.ColNulls[c]) > 0 && (in.ColNoNullMask&(1<<uint8(c))) == 0 {
+			if chunkHasAnyNull(in.ColNulls[c], 0, in.RowCount) {
+				return false
+			}
 		}
 	}
 	// Fast path handles compact DAGs (<= 8 nodes) with pure NOT-NULL ops.
@@ -23,7 +25,7 @@ func (p *Program) evalFallbackFastNoNull(in *EvalInput, res *EvalResult) bool {
 	}
 	for i := range nodes {
 		switch nodes[i].Op {
-		case OpColRef, OpConstI64, OpAdd, OpSub, OpMul, OpBitAnd, OpBitOr, OpBitXor,
+		case OpColRef, OpConstI64, OpParamI64, OpAdd, OpSub, OpMul, OpBitAnd, OpBitOr, OpBitXor,
 			OpEq, OpNe, OpLt, OpLe, OpGt, OpGe, OpAnd, OpOr, OpNot, OpSelect, OpBetween,
 			OpMin2, OpMax2, OpInBitset64, OpPrefixEq, OpPrefixLt, OpHashMix64, OpIsDistinctFrom:
 		default:
@@ -54,6 +56,8 @@ func (p *Program) evalFallbackFastNoNull(in *EvalInput, res *EvalResult) bool {
 				vals[i] = in.Cols[n.Col][r]
 			case OpConstI64:
 				vals[i] = n.Imm
+			case OpParamI64:
+				vals[i] = in.ParamsI64[n.Imm]
 			case OpAdd:
 				vals[i] = vals[n.A] + vals[n.B]
 			case OpSub:

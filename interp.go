@@ -81,6 +81,12 @@ func evalNode(n *Node, i, r, wordIdx int, bitMask uint64, in *EvalInput, bitsetB
 	case OpConstI64, OpF64Const:
 		vals[i] = n.Imm
 		nulls[i] = false
+	case OpParamI64:
+		vals[i] = in.ParamsI64[n.Imm]
+		nulls[i] = false
+	case OpParamF64:
+		vals[i] = int64(math.Float64bits(in.ParamsF64[n.Imm]))
+		nulls[i] = false
 	case OpNeg:
 		vals[i] = -vals[n.A]
 		nulls[i] = nulls[n.A]
@@ -398,7 +404,7 @@ func (p *Program) applyRowSink(in *EvalInput, res *EvalResult, r, wordIdx int, b
 			in.GroupCounts[g]++
 			res.Count++
 		}
-	case SinkHashGroupSum:
+	case SinkHashGroupSum, SinkHashGroupMinMaxSumCount:
 		if nulls[valIdx] || evalColNull(in.ColNulls[grpCol], wordIdx, bitMask) {
 			return
 		}
@@ -410,11 +416,23 @@ func (p *Program) applyRowSink(in *EvalInput, res *EvalResult, r, wordIdx int, b
 		for range hCap {
 			if in.HashCounts[slot] == 0 {
 				in.HashKeys[slot], in.HashSums[slot], in.HashCounts[slot] = key, val, 1
+				if p.Sink == SinkHashGroupMinMaxSumCount {
+					in.HashMins[slot], in.HashMaxs[slot] = val, val
+				}
+				res.HashGroups++
+				if int(res.HashTouchedLen) < len(in.HashTouched) {
+					in.HashTouched[res.HashTouchedLen] = uint32(slot)
+				}
+				res.HashTouchedLen++
 				res.Count++
 				return
 			}
 			if in.HashKeys[slot] == key {
 				in.HashSums[slot] += val
+				if p.Sink == SinkHashGroupMinMaxSumCount {
+					in.HashMins[slot] = min(in.HashMins[slot], val)
+					in.HashMaxs[slot] = max(in.HashMaxs[slot], val)
+				}
 				in.HashCounts[slot]++
 				res.Count++
 				return
@@ -422,6 +440,69 @@ func (p *Program) applyRowSink(in *EvalInput, res *EvalResult, r, wordIdx int, b
 			slot = (slot + 1) & hMask
 		}
 		res.HashOverflow = true
+	case SinkMultiAgg:
+		for ai, a := range p.Aggs {
+			ar := &res.AggResults[ai]
+			switch a.Op {
+			case AggCount:
+				if a.ValueNode < 0 || !nulls[a.ValueNode] {
+					ar.Count++
+				}
+			case AggSumI64:
+				if !nulls[a.ValueNode] {
+					ar.SumI64 += vals[a.ValueNode]
+					ar.Count++
+					ar.HasVal = true
+				}
+			case AggMinI64:
+				if !nulls[a.ValueNode] {
+					v := vals[a.ValueNode]
+					if !ar.HasVal {
+						ar.MinI64, ar.HasVal = v, true
+					} else if v < ar.MinI64 {
+						ar.MinI64 = v
+					}
+					ar.Count++
+				}
+			case AggMaxI64:
+				if !nulls[a.ValueNode] {
+					v := vals[a.ValueNode]
+					if !ar.HasVal {
+						ar.MaxI64, ar.HasVal = v, true
+					} else if v > ar.MaxI64 {
+						ar.MaxI64 = v
+					}
+					ar.Count++
+				}
+			case AggSumF64:
+				if !nulls[a.ValueNode] {
+					ar.SumF64 += f64bits(vals[a.ValueNode])
+					ar.Count++
+					ar.HasVal = true
+				}
+			case AggMinF64:
+				if !nulls[a.ValueNode] {
+					v := f64bits(vals[a.ValueNode])
+					if !ar.HasVal {
+						ar.MinF64, ar.HasVal = v, true
+					} else if v < ar.MinF64 {
+						ar.MinF64 = v
+					}
+					ar.Count++
+				}
+			case AggMaxF64:
+				if !nulls[a.ValueNode] {
+					v := f64bits(vals[a.ValueNode])
+					if !ar.HasVal {
+						ar.MaxF64, ar.HasVal = v, true
+					} else if v > ar.MaxF64 {
+						ar.MaxF64 = v
+					}
+					ar.Count++
+				}
+			}
+		}
+		res.Count++
 	case SinkTopKF64:
 		if !nulls[valIdx] && in.TopK > 0 {
 			in.topKF64Insert(res, int32(rowBase+uint32(r)), f64bits(vals[valIdx]))

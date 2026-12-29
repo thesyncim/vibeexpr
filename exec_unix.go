@@ -54,8 +54,24 @@ func (e *execEntry) release() {
 	}
 }
 
-// Eval executes cp in MorselRows chunks so Go safepoints and async preemption
-// remain responsive. Performs 0 B/op and 0 allocs/op warm.
+func init() {
+	var a batchArgs
+	if unsafe.Offsetof(a.Params) != offParams ||
+		unsafe.Offsetof(a.HashGroups) != offHashGroups ||
+		unsafe.Offsetof(a.HashTouchedPtr) != offHashTouchedPtr ||
+		unsafe.Offsetof(a.HashTouchedLen) != offHashTouchedLen ||
+		unsafe.Offsetof(a.HashTouchedCap) != offHashTouchedCap ||
+		unsafe.Offsetof(a.HashMinsPtr) != offHashMinsPtr ||
+		unsafe.Offsetof(a.HashMaxsPtr) != offHashMaxsPtr ||
+		unsafe.Offsetof(a.MultiAggOutPtr) != offMultiAggOutPtr ||
+		unsafe.Sizeof(a) != batchArgsSize {
+		panic("exprjit: batchArgs ABI offset mismatch")
+	}
+}
+
+// Eval executes cp in MorselRows chunks with adaptive per-sub-block NULL
+// dispatch so Go safepoints and async preemption remain responsive.
+// Performs 0 B/op and 0 allocs/op warm.
 func (cp *CompiledProgram) Eval(in *EvalInput, res *EvalResult) error {
 	if cp == nil || cp.vp == nil || res == nil {
 		return ErrBounds
@@ -65,21 +81,25 @@ func (cp *CompiledProgram) Eval(in *EvalInput, res *EvalResult) error {
 		return ErrCacheClosed
 	}
 	if !cp.IsNative() {
+		if err := cp.vp.CheckBounds(in); err != nil {
+			return err
+		}
 		if cp.vp.Program.Sink == SinkTopKF64 {
 			return cp.vp.Program.evalTopKF64Fast(in, res)
 		}
 		return EvalInterpreted(&cp.vp.Program, in, res)
 	}
-	p := &cp.vp.Program
-	if err := p.CheckBounds(in); err != nil {
+	if err := cp.vp.CheckBounds(in); err != nil {
 		return err
 	}
 	if in.RowCount == 0 {
 		return nil
 	}
+	p := &cp.vp.Program
 
 	var args batchArgs
 	var spill [MaxOps]int64
+	var aggSlots [MaxAggs]multiAggSlot
 	args.Spill = uintptr(unsafe.Pointer(&spill[0]))
 	args.OutCount = res.Count
 	if p.Sink == SinkSumF64 || p.Sink == SinkMinMaxSumCountF64 {
@@ -95,6 +115,22 @@ func (cp *CompiledProgram) Eval(in *EvalInput, res *EvalResult) error {
 		args.HasMin = 1
 	}
 	args.MaxGroups = uint64(p.MaxGroups)
+
+	if cp.vp.ParamMask != 0 {
+		pm := cp.vp.ParamMask
+		for s := 0; pm != 0; s++ {
+			bit := uint8(1) << uint8(s)
+			if (pm & bit) == 0 {
+				continue
+			}
+			pm &^= bit
+			if (cp.vp.F64ParamMask & bit) != 0 {
+				args.Params[s] = math.Float64bits(in.ParamsF64[s])
+			} else {
+				args.Params[s] = uint64(in.ParamsI64[s])
+			}
+		}
+	}
 
 	if cp.vp.UsesBitset && len(in.Bitset) > 0 {
 		args.BitsetPtr = uintptr(unsafe.Pointer(&in.Bitset[0]))
@@ -128,14 +164,57 @@ func (cp *CompiledProgram) Eval(in *EvalInput, res *EvalResult) error {
 		args.GroupMins = uintptr(unsafe.Pointer(&in.GroupMins[0]))
 		args.GroupMaxs = uintptr(unsafe.Pointer(&in.GroupMaxs[0]))
 	}
-	if p.Sink == SinkHashGroupSum && len(in.HashKeys) > 0 {
+	if (p.Sink == SinkHashGroupSum || p.Sink == SinkHashGroupMinMaxSumCount) && len(in.HashKeys) > 0 {
 		args.HashKeysPtr = uintptr(unsafe.Pointer(&in.HashKeys[0]))
 		args.HashSumsPtr = uintptr(unsafe.Pointer(&in.HashSums[0]))
 		args.HashCountsPtr = uintptr(unsafe.Pointer(&in.HashCounts[0]))
 		args.HashCap = uint64(len(in.HashKeys))
+		args.HashGroups = res.HashGroups
+		args.HashTouchedLen = res.HashTouchedLen
+		if len(in.HashTouched) > 0 {
+			args.HashTouchedPtr = uintptr(unsafe.Pointer(&in.HashTouched[0]))
+			args.HashTouchedCap = uint64(len(in.HashTouched))
+		}
+		if p.Sink == SinkHashGroupMinMaxSumCount {
+			args.HashMinsPtr = uintptr(unsafe.Pointer(&in.HashMins[0]))
+			args.HashMaxsPtr = uintptr(unsafe.Pointer(&in.HashMaxs[0]))
+		}
 	}
 	if res.HashOverflow {
 		args.HashOverflow = 1
+	}
+	if p.Sink == SinkMultiAgg {
+		for ai, a := range p.Aggs {
+			ar := &res.AggResults[ai]
+			aggSlots[ai].Count = ar.Count
+			switch a.Op {
+			case AggSumI64:
+				aggSlots[ai].Val = uint64(ar.SumI64)
+			case AggMinI64:
+				aggSlots[ai].Val = uint64(ar.MinI64)
+				if !ar.HasVal {
+					aggSlots[ai].Count = 0
+				}
+			case AggMaxI64:
+				aggSlots[ai].Val = uint64(ar.MaxI64)
+				if !ar.HasVal {
+					aggSlots[ai].Count = 0
+				}
+			case AggSumF64:
+				aggSlots[ai].Val = math.Float64bits(ar.SumF64)
+			case AggMinF64:
+				aggSlots[ai].Val = math.Float64bits(ar.MinF64)
+				if !ar.HasVal {
+					aggSlots[ai].Count = 0
+				}
+			case AggMaxF64:
+				aggSlots[ai].Val = math.Float64bits(ar.MaxF64)
+				if !ar.HasVal {
+					aggSlots[ai].Count = 0
+				}
+			}
+		}
+		args.MultiAggOutPtr = uintptr(unsafe.Pointer(&aggSlots[0]))
 	}
 
 	codePtr := cp.entry.codePtr
@@ -146,16 +225,17 @@ func (cp *CompiledProgram) Eval(in *EvalInput, res *EvalResult) error {
 	if p.Sink == SinkFilterIndices && int(res.Count)+in.RowCount > len(in.OutIndices) {
 		allowNoNull = false
 	}
+	usedCol := cp.vp.UsedCol
+	f64Col := cp.vp.F64ColMask
+	noNullMask := in.ColNoNullMask
 	argsPtr := uintptr(unsafe.Pointer(&args))
 	total := in.RowCount
 
-	// Execute in MorselRows (16,384) chunks so GC safepoints never stall.
-	for off := 0; off < total; off += MorselRows {
-		chunk := min(MorselRows, total-off)
-		args.RowCount = uint64(chunk)
+	runSpan := func(off, span int, colHasNull uint64, useNoNull bool) {
+		args.RowCount = uint64(span)
 		args.RowBase = uint64(in.RowBase + off)
 		wordOff := off >> 6
-		nWords := (chunk + 63) >> 6
+		nWords := (span + 63) >> 6
 
 		if p.Sink == SinkProjectI64 {
 			args.OutI64Ptr = uintptr(unsafe.Pointer(&in.OutI64[off]))
@@ -174,27 +254,79 @@ func (cp *CompiledProgram) Eval(in *EvalInput, res *EvalResult) error {
 			args.OutBitmaskPtr = uintptr(unsafe.Pointer(&in.OutBitmask[wordOff]))
 		}
 
-		var colHasNull uint64
-		for c := range p.NumCols {
-			if (cp.vp.F64ColMask & (1 << uint8(c))) != 0 {
+		rem := usedCol
+		for c := 0; rem != 0; c++ {
+			bit := uint8(1) << uint8(c)
+			if (rem & bit) == 0 {
+				continue
+			}
+			rem &^= bit
+			if (f64Col & bit) != 0 {
 				args.F64Cols[c] = uintptr(unsafe.Pointer(&in.F64Cols[c][off]))
 			} else {
 				args.Cols[c] = uintptr(unsafe.Pointer(&in.Cols[c][off]))
 			}
-			if len(in.ColNulls[c]) > 0 {
+			if (colHasNull&uint64(bit)) != 0 && len(in.ColNulls[c]) > 0 {
 				args.ColNulls[c] = uintptr(unsafe.Pointer(&in.ColNulls[c][wordOff]))
-				colHasNull |= 1 << uint8(c)
 			} else {
 				args.ColNulls[c] = 0
 			}
 		}
 		args.ColHasNull = colHasNull
 
-		if allowNoNull && colHasNull == 0 {
+		if useNoNull && colHasNull == 0 {
 			callJITCode(noNullPtr, argsPtr)
 		} else {
 			callJITCode(codePtr, argsPtr)
 		}
+	}
+
+	// Execute in MorselRows (16,384) chunks so GC safepoints never stall.
+	for off := 0; off < total; off += MorselRows {
+		chunk := min(MorselRows, total-off)
+		if !allowNoNull {
+			var staticNull uint64
+			rem := usedCol
+			for c := 0; rem != 0; c++ {
+				bit := uint8(1) << uint8(c)
+				if (rem & bit) == 0 {
+					continue
+				}
+				rem &^= bit
+				if len(in.ColNulls[c]) > 0 && (noNullMask&bit) == 0 {
+					staticNull |= uint64(bit)
+				}
+			}
+			runSpan(off, chunk, staticNull, false)
+			continue
+		}
+
+		morselNull := anyColHasNull(usedCol, noNullMask, &in.ColNulls, off, chunk)
+		if morselNull == 0 {
+			runSpan(off, chunk, 0, true)
+			continue
+		}
+		if chunk < nullAdaptiveMinRow {
+			runSpan(off, chunk, morselNull, false)
+			continue
+		}
+
+		// Adaptive sub-block coalescing: consecutive clean 1024-row blocks run
+		// together on NEON/AVX2; consecutive dirty blocks coalesce into one call.
+		spanStart := off
+		spanNull := anyColHasNull(usedCol, noNullMask, &in.ColNulls, off, min(nullSubBlockRows, chunk))
+		for sub := off + nullSubBlockRows; sub < off+chunk; sub += nullSubBlockRows {
+			subLen := min(nullSubBlockRows, off+chunk-sub)
+			subNull := anyColHasNull(usedCol, noNullMask, &in.ColNulls, sub, subLen)
+			if (spanNull == 0) == (subNull == 0) {
+				spanNull |= subNull
+				continue
+			}
+			runSpan(spanStart, sub-spanStart, spanNull, spanNull == 0)
+			spanStart = sub
+			spanNull = subNull
+		}
+		runSpan(spanStart, off+chunk-spanStart, spanNull, spanNull == 0)
 	}
 
 	res.Count = args.OutCount
@@ -209,11 +341,41 @@ func (cp *CompiledProgram) Eval(in *EvalInput, res *EvalResult) error {
 	}
 	res.HasMin = args.HasMin != 0
 	res.HashOverflow = args.HashOverflow != 0
+	res.HashGroups = args.HashGroups
+	res.HashTouchedLen = args.HashTouchedLen
+	if p.Sink == SinkMultiAgg {
+		for ai, a := range p.Aggs {
+			ar := &res.AggResults[ai]
+			sl := aggSlots[ai]
+			ar.Count = sl.Count
+			switch a.Op {
+			case AggSumI64:
+				ar.SumI64 = int64(sl.Val)
+				ar.HasVal = sl.Count > 0
+			case AggMinI64:
+				ar.MinI64 = int64(sl.Val)
+				ar.HasVal = sl.Count > 0
+			case AggMaxI64:
+				ar.MaxI64 = int64(sl.Val)
+				ar.HasVal = sl.Count > 0
+			case AggSumF64:
+				ar.SumF64 = math.Float64frombits(sl.Val)
+				ar.HasVal = sl.Count > 0
+			case AggMinF64:
+				ar.MinF64 = math.Float64frombits(sl.Val)
+				ar.HasVal = sl.Count > 0
+			case AggMaxF64:
+				ar.MaxF64 = math.Float64frombits(sl.Val)
+				ar.HasVal = sl.Count > 0
+			}
+		}
+	}
 
 	// Keep handle and all borrowed Go slices alive until after the final native call returns.
 	runtime.KeepAlive(cp)
 	runtime.KeepAlive(in)
 	runtime.KeepAlive(&spill)
+	runtime.KeepAlive(&aggSlots)
 	runtime.KeepAlive(&args)
 	return nil
 }

@@ -11,13 +11,16 @@ import (
 // NativeJITSupported reports whether native W^X execution is compiled in.
 func NativeJITSupported() bool { return true }
 
+const codeCacheShards = 16
+
 type execEntry struct {
 	vp *VerifiedProgram
 	execMapping
 	codePtr       uintptr
 	codeNoNullPtr uintptr
+	info          CompileInfo
 	refs          atomic.Int64
-	lastUse       atomic.Uint64
+	accessed      atomic.Uint32 // CLOCK second-chance bit (0/1)
 }
 
 func (e *execEntry) dropRef() {
@@ -31,6 +34,7 @@ func (e *execEntry) dropRef() {
 type CompiledProgram struct {
 	entry    *execEntry
 	vp       *VerifiedProgram
+	info     CompileInfo
 	released atomic.Bool
 }
 
@@ -45,7 +49,7 @@ func (cp *CompiledProgram) Release() {
 
 func (e *execEntry) newHandle() *CompiledProgram {
 	e.refs.Add(1)
-	cp := &CompiledProgram{entry: e, vp: e.vp}
+	cp := &CompiledProgram{entry: e, vp: e.vp, info: e.info}
 	runtime.SetFinalizer(cp, (*CompiledProgram).Release)
 	return cp
 }
@@ -55,9 +59,39 @@ func (cp *CompiledProgram) IsNative() bool {
 	return cp != nil && cp.entry != nil
 }
 
+// Info returns compile-time backend selection and SIMD diagnostic metadata.
+func (cp *CompiledProgram) Info() CompileInfo {
+	if cp == nil {
+		return baseCompileInfo(nil)
+	}
+	return cp.info
+}
+
+// Explain returns a formatted multi-line summary of the selected execution plan.
+func (cp *CompiledProgram) Explain() string {
+	return cp.Info().Format()
+}
+
 type execCacheSlot struct {
 	key   uint64
 	entry *execEntry
+}
+
+type compileWait struct {
+	done  chan struct{}
+	entry *execEntry
+	cp    *CompiledProgram // non-nil only on non-cached fallback/error-free return
+	err   error
+}
+
+type codeCacheShard struct {
+	mu       sync.RWMutex
+	entries  []execCacheSlot
+	count    int
+	used     int
+	hand     int // CLOCK eviction hand
+	closed   bool
+	inflight map[uint64]*compileWait
 }
 
 func mixExecFP(k uint64) uint64 {
@@ -69,16 +103,13 @@ func mixExecFP(k uint64) uint64 {
 }
 
 // CodeCache manages bounded W^X executable mappings for verified expression DAGs.
-// Safe for concurrent Compile, lookup, eviction, and Close calls.
+// Sharded across 16 open-addressed tables with CLOCK eviction and per-fingerprint
+// singleflight compilation. Safe for concurrent Compile, lookup, eviction, and Close.
 type CodeCache struct {
-	mu       sync.Mutex
-	maxBytes int
-	used     int
-	clock    uint64
-	closed   bool
-	entries  []execCacheSlot
-	count    int
-	pageSize int
+	shards       [codeCacheShards]codeCacheShard
+	maxBytes     int
+	shardMaxByte int
+	pageSize     int
 }
 
 // NewCodeCache creates a bounded W^X code cache (<= 0 selects DefaultCodeCacheBytes = 4 MiB).
@@ -86,20 +117,30 @@ func NewCodeCache(maxBytes int) *CodeCache {
 	if maxBytes <= 0 {
 		maxBytes = DefaultCodeCacheBytes
 	}
+	pg := nativePageSize()
+	perShard := (maxBytes + codeCacheShards - 1) / codeCacheShards
+	if perShard < pg {
+		perShard = pg
+	}
 	return &CodeCache{
-		maxBytes: maxBytes,
-		pageSize: nativePageSize(),
+		maxBytes:     maxBytes,
+		shardMaxByte: perShard,
+		pageSize:     pg,
 	}
 }
 
-func (c *CodeCache) lookupLocked(key uint64) *execEntry {
-	if c.count == 0 {
+func (c *CodeCache) shardFor(fp uint64) *codeCacheShard {
+	return &c.shards[mixExecFP(fp)&(codeCacheShards-1)]
+}
+
+func (s *codeCacheShard) lookupLocked(key uint64) *execEntry {
+	if s.count == 0 {
 		return nil
 	}
-	mask := uint64(len(c.entries) - 1)
+	mask := uint64(len(s.entries) - 1)
 	i := mixExecFP(key) & mask
 	for {
-		sl := c.entries[i]
+		sl := s.entries[i]
 		if sl.entry == nil {
 			return nil
 		}
@@ -110,127 +151,260 @@ func (c *CodeCache) lookupLocked(key uint64) *execEntry {
 	}
 }
 
-func (c *CodeCache) growLocked(newCap int) {
+func (s *codeCacheShard) growLocked(newCap int) {
 	if newCap < 16 {
 		newCap = 16
 	}
-	old := c.entries
-	c.entries = make([]execCacheSlot, newCap)
+	old := s.entries
+	s.entries = make([]execCacheSlot, newCap)
 	mask := uint64(newCap - 1)
 	for _, sl := range old {
 		if sl.entry == nil {
 			continue
 		}
 		i := mixExecFP(sl.key) & mask
-		for c.entries[i].entry != nil {
+		for s.entries[i].entry != nil {
 			i = (i + 1) & mask
 		}
-		c.entries[i] = sl
+		s.entries[i] = sl
 	}
+	s.hand = 0
 }
 
-func (c *CodeCache) insertLocked(key uint64, e *execEntry) {
-	if len(c.entries) == 0 {
-		c.growLocked(16)
-	} else if (c.count+1)*5 > len(c.entries)*4 {
-		c.growLocked(len(c.entries) << 1)
+func (s *codeCacheShard) insertLocked(key uint64, e *execEntry) {
+	if len(s.entries) == 0 {
+		s.growLocked(16)
+	} else if (s.count+1)*5 > len(s.entries)*4 {
+		s.growLocked(len(s.entries) << 1)
 	}
-	mask := uint64(len(c.entries) - 1)
+	mask := uint64(len(s.entries) - 1)
 	i := mixExecFP(key) & mask
 	for {
-		sl := c.entries[i]
+		sl := s.entries[i]
 		if sl.entry == nil {
-			c.entries[i] = execCacheSlot{key: key, entry: e}
-			c.count++
+			s.entries[i] = execCacheSlot{key: key, entry: e}
+			s.count++
 			return
 		}
 		if sl.key == key {
-			c.entries[i].entry = e
+			s.entries[i].entry = e
 			return
 		}
 		i = (i + 1) & mask
 	}
 }
 
-func (c *CodeCache) deleteSlotLocked(hole uint64) {
-	mask := uint64(len(c.entries) - 1)
-	c.count--
+func (s *codeCacheShard) deleteSlotLocked(hole uint64) {
+	mask := uint64(len(s.entries) - 1)
+	s.count--
 	i := hole
 	for {
 		i = (i + 1) & mask
-		sl := c.entries[i]
+		sl := s.entries[i]
 		if sl.entry == nil {
-			c.entries[hole] = execCacheSlot{}
+			s.entries[hole] = execCacheSlot{}
 			return
 		}
 		home := mixExecFP(sl.key) & mask
 		if (i-home)&mask >= (i-hole)&mask {
-			c.entries[hole] = sl
+			s.entries[hole] = sl
 			hole = i
 		}
 	}
 }
 
-// EntryCount returns the number of cached programs.
+// EntryCount returns the number of cached programs across all shards.
 func (c *CodeCache) EntryCount() int {
-	c.mu.Lock()
-	n := c.count
-	c.mu.Unlock()
-	return n
+	total := 0
+	for i := range c.shards {
+		s := &c.shards[i]
+		s.mu.RLock()
+		total += s.count
+		s.mu.RUnlock()
+	}
+	return total
 }
 
-// UsedBytes returns total executable mapping bytes currently retained.
+// UsedBytes returns total executable mapping bytes currently retained across all shards.
 func (c *CodeCache) UsedBytes() int {
-	c.mu.Lock()
-	u := c.used
-	c.mu.Unlock()
-	return u
+	total := 0
+	for i := range c.shards {
+		s := &c.shards[i]
+		s.mu.RLock()
+		total += s.used
+		s.mu.RUnlock()
+	}
+	return total
 }
 
 // Close unmaps all retained executable pages and marks the cache closed.
 func (c *CodeCache) Close() error {
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.closed {
-		return nil
-	}
-	c.closed = true
-	for i := range c.entries {
-		if e := c.entries[i].entry; e != nil {
-			c.entries[i] = execCacheSlot{}
-			e.dropRef()
+	for i := range c.shards {
+		s := &c.shards[i]
+		s.mu.Lock()
+		if !s.closed {
+			s.closed = true
+			for j := range s.entries {
+				if e := s.entries[j].entry; e != nil {
+					s.entries[j] = execCacheSlot{}
+					e.dropRef()
+				}
+			}
+			s.count = 0
+			s.used = 0
 		}
+		s.mu.Unlock()
 	}
-	c.count = 0
-	c.used = 0
 	return nil
 }
 
 // Compile verifies p, emits native machine code, verifies the machine code
 // statically, maps it W^X (RW -> RX), and caches it by Fingerprint().
-// If executable mapping is denied by the OS runtime, falls back gracefully to
-// EvalInterpreted without failing callers.
+// Fast path checks the shard cache under RLock before calling VerifyIR.
+// Concurrent cold misses for the same fingerprint coalesce via singleflight.
 func (c *CodeCache) Compile(p *Program) (*CompiledProgram, error) {
+	if err := p.verify(nil, false); err != nil {
+		// Re-run detailed verification to return the exact diagnostic error.
+		_, derr := VerifyIR(p)
+		if derr != nil {
+			return nil, derr
+		}
+		return nil, err
+	}
+	fp := p.Fingerprint()
+	sh := c.shardFor(fp)
+	sh.mu.RLock()
+	if sh.closed {
+		sh.mu.RUnlock()
+		return nil, ErrCacheClosed
+	}
+	if e := sh.lookupLocked(fp); e != nil {
+		e.accessed.Store(1)
+		cp := e.newHandle()
+		sh.mu.RUnlock()
+		return cp, nil
+	}
+	sh.mu.RUnlock()
+
 	vp, err := VerifyIR(p)
 	if err != nil {
 		return nil, err
 	}
-	c.mu.Lock()
-	if c.closed {
-		c.mu.Unlock()
+	return c.compileVerified(vp)
+}
+
+func (c *CodeCache) compileVerified(vp *VerifiedProgram) (*CompiledProgram, error) {
+	if vp == nil {
+		return nil, ErrInvalidIR
+	}
+	fp := vp.FP
+	sh := c.shardFor(fp)
+
+	sh.mu.Lock()
+	if sh.closed {
+		sh.mu.Unlock()
 		return nil, ErrCacheClosed
 	}
-	if e := c.lookupLocked(vp.FP); e != nil {
-		c.clock++
-		e.lastUse.Store(c.clock)
+	if e := sh.lookupLocked(fp); e != nil {
+		e.accessed.Store(1)
 		cp := e.newHandle()
-		c.mu.Unlock()
+		sh.mu.Unlock()
 		return cp, nil
 	}
-	c.mu.Unlock()
+	if w := sh.inflight[fp]; w != nil {
+		sh.mu.Unlock()
+		<-w.done
+		if w.err != nil {
+			return nil, w.err
+		}
+		if w.entry != nil {
+			w.entry.accessed.Store(1)
+			return w.entry.newHandle(), nil
+		}
+		return w.cp, nil
+	}
+	w := &compileWait{done: make(chan struct{})}
+	if sh.inflight == nil {
+		sh.inflight = make(map[uint64]*compileWait)
+	}
+	sh.inflight[fp] = w
+	sh.mu.Unlock()
 
+	entry, fallbackCP, err := c.buildEntry(vp)
+
+	sh.mu.Lock()
+	delete(sh.inflight, fp)
+	if err != nil {
+		w.err = err
+		close(w.done)
+		sh.mu.Unlock()
+		return nil, err
+	}
+	if entry == nil {
+		w.cp = fallbackCP
+		close(w.done)
+		sh.mu.Unlock()
+		return fallbackCP, nil
+	}
+	if sh.closed {
+		entry.dropRef()
+		w.err = ErrCacheClosed
+		close(w.done)
+		sh.mu.Unlock()
+		return nil, ErrCacheClosed
+	}
+	if existing := sh.lookupLocked(fp); existing != nil {
+		entry.dropRef()
+		existing.accessed.Store(1)
+		cp := existing.newHandle()
+		w.entry = existing
+		close(w.done)
+		sh.mu.Unlock()
+		return cp, nil
+	}
+
+	// Approximate CLOCK eviction bounded by shardMaxByte.
+	needed := entry.size()
+	for sh.used+needed > sh.shardMaxByte && sh.count > 0 && len(sh.entries) > 0 {
+		victimIdx := -1
+		n := len(sh.entries)
+		for steps := 0; steps < n*2; steps++ {
+			idx := sh.hand % n
+			sh.hand = (idx + 1) % n
+			e := sh.entries[idx].entry
+			if e == nil {
+				continue
+			}
+			if e.accessed.CompareAndSwap(1, 0) {
+				continue
+			}
+			victimIdx = idx
+			break
+		}
+		if victimIdx < 0 {
+			break
+		}
+		v := sh.entries[victimIdx].entry
+		sh.used -= v.size()
+		sh.deleteSlotLocked(uint64(victimIdx))
+		v.dropRef()
+	}
+
+	entry.accessed.Store(1)
+	sh.insertLocked(fp, entry)
+	sh.used += needed
+	cp := entry.newHandle()
+	w.entry = entry
+	close(w.done)
+	sh.mu.Unlock()
+	return cp, nil
+}
+
+func (c *CodeCache) buildEntry(vp *VerifiedProgram) (*execEntry, *CompiledProgram, error) {
 	if vp.Program.Sink == SinkTopKF64 {
-		return &CompiledProgram{vp: vp}, nil
+		info := baseCompileInfo(vp)
+		info.SIMDRejectReason = "TopKF64 uses specialized pure-Go heap kernel"
+		return nil, &CompiledProgram{vp: vp, info: info}, nil
 	}
 
 	// The input is already verified. Verify the optimized copy independently
@@ -242,125 +416,180 @@ func (c *CodeCache) Compile(p *Program) (*CompiledProgram, error) {
 		optVP = vp
 	}
 
-	raw, noNullRaw, err := optVP.emitAndVerifyHost()
+	raw, noNullRaw, info, err := optVP.emitAndVerifyHost()
 	if err != nil {
 		// Verifier failures are hard security errors, never silently ignored.
-		return nil, err
+		return nil, nil, err
 	}
+	info.ParamCount = vp.ParamCount
 
-	probeEntry := &execEntry{vp: optVP}
+	probeEntry := &execEntry{vp: optVP, info: info}
 	if err := probeEntry.mapCode(raw, noNullRaw, c.pageSize); err != nil {
 		// The OS denied an executable mapping. Keep the verified interpreter.
-		return &CompiledProgram{vp: vp}, nil
+		fb := baseCompileInfo(vp)
+		fb.SIMDRejectReason = "executable mmap denied; using interpreter"
+		return nil, &CompiledProgram{vp: vp, info: fb}, nil
 	}
 	probeEntry.refs.Store(1)
-	probe := &CompiledProgram{entry: probeEntry, vp: optVP}
+	probe := &CompiledProgram{entry: probeEntry, vp: optVP, info: info}
 	// Self-check optimized native machine code directly against the UNOPTIMIZED oracle vp.
 	if err := probe.VerifyAgainstOracle(vp); err != nil {
 		// Fail closed to pure-Go interpreter if oracle self-check detects any mismatch.
 		probeEntry.dropRef()
-		return &CompiledProgram{vp: vp}, nil
+		fb := baseCompileInfo(vp)
+		fb.SIMDRejectReason = "oracle self-check mismatch; failed closed to interpreter"
+		return nil, &CompiledProgram{vp: vp, info: fb}, nil
 	}
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	if c.closed {
-		probeEntry.dropRef()
-		return nil, ErrCacheClosed
-	}
-	if existing := c.lookupLocked(vp.FP); existing != nil {
-		probeEntry.dropRef()
-		c.clock++
-		existing.lastUse.Store(c.clock)
-		return existing.newHandle(), nil
-	}
-	// Evict least-recently-used entries if exceeding maxBytes.
-	for c.used+probeEntry.size() > c.maxBytes && c.count > 0 {
-		var victimIdx int
-		var victimUse uint64 = ^uint64(0)
-		for i, sl := range c.entries {
-			if sl.entry == nil {
-				continue
-			}
-			if lu := sl.entry.lastUse.Load(); lu < victimUse {
-				victimUse = lu
-				victimIdx = i
-			}
-		}
-		v := c.entries[victimIdx].entry
-		c.used -= v.size()
-		c.deleteSlotLocked(uint64(victimIdx))
-		v.dropRef()
-	}
-	c.clock++
-	probeEntry.lastUse.Store(c.clock)
-	c.insertLocked(vp.FP, probeEntry)
-	c.used += probeEntry.size()
-	return probeEntry.newHandle(), nil
+	return probeEntry, nil, nil
 }
 
 // Each emitter checks eligibility and verifies its own instruction stream.
 // Only optional no-null variants can fall back to the verified scalar stream.
-func (vp *VerifiedProgram) emitAndVerifyHost() ([]byte, []byte, error) {
+func (vp *VerifiedProgram) emitAndVerifyHost() ([]byte, []byte, CompileInfo, error) {
+	info := baseCompileInfo(vp)
 	switch runtime.GOARCH {
 	case "arm64":
-		if vp.Program.Sink == SinkHashGroupSum {
+		if vp.Program.Sink == SinkHashGroupSum || vp.Program.Sink == SinkHashGroupMinMaxSumCount {
 			_, raw, noNullRaw, err := vp.EmitARM64Hash()
-			return raw, noNullRaw, err
+			info.Native = err == nil
+			info.PrimaryKernel = KernelARM64Hash
+			info.CodeBytes = len(raw)
+			if len(noNullRaw) > 0 {
+				info.FastKernel = KernelARM64Hash
+				info.HasFastKernel = true
+				info.NoNullCodeBytes = len(noNullRaw)
+			}
+			info.SIMDRejectReason = "hash-group sink uses dedicated scalar probe loop"
+			return raw, noNullRaw, info, err
+		}
+		if vp.Program.Sink == SinkMultiAgg {
+			_, raw, noNullRaw, err := vp.EmitARM64MultiAgg()
+			info.Native = err == nil
+			info.PrimaryKernel = KernelARM64MultiAgg
+			info.CodeBytes = len(raw)
+			if len(noNullRaw) > 0 {
+				info.FastKernel = KernelARM64MultiAgg
+				info.HasFastKernel = true
+				info.NoNullCodeBytes = len(noNullRaw)
+			}
+			info.SIMDRejectReason = "multi-aggregate fusion uses single-pass scalar loop"
+			return raw, noNullRaw, info, err
 		}
 		if vp.UsesF64 {
 			_, raw, err := vp.EmitARM64F64()
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, info, err
 			}
+			info.Native = true
+			info.PrimaryKernel = KernelARM64F64Scalar
+			info.CodeBytes = len(raw)
 			if _, neonRaw, nerr := vp.EmitARM64F64NEON(); nerr == nil {
-				return raw, neonRaw, nil
+				info.FastKernel = KernelARM64F64NEON
+				info.HasFastKernel = true
+				info.NoNullCodeBytes = len(neonRaw)
+				info.VectorWidth = 2
+				info.Unroll = 2
+				return raw, neonRaw, info, nil
+			} else {
+				info.SIMDRejectReason = nerr.Error()
 			}
-			return raw, nil, nil
+			return raw, nil, info, nil
 		}
 		_, raw, err := vp.EmitARM64()
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, info, err
 		}
+		info.Native = true
+		info.PrimaryKernel = KernelARM64Scalar
+		info.CodeBytes = len(raw)
 		if _, neonRaw, nerr := vp.EmitARM64NEON(); nerr == nil {
-			return raw, neonRaw, nil
+			info.FastKernel = KernelARM64NEON
+			info.HasFastKernel = true
+			info.NoNullCodeBytes = len(neonRaw)
+			info.VectorWidth = 2
+			info.Unroll = 2
+			return raw, neonRaw, info, nil
+		} else {
+			info.SIMDRejectReason = nerr.Error()
 		}
 		if _, noNullRaw, nerr := vp.EmitARM64NoNull(); nerr == nil {
-			return raw, noNullRaw, nil
+			info.FastKernel = KernelARM64NoNull
+			info.HasFastKernel = true
+			info.NoNullCodeBytes = len(noNullRaw)
+			return raw, noNullRaw, info, nil
 		}
-		return raw, nil, nil
+		return raw, nil, info, nil
 	case "amd64":
-		if vp.Program.Sink == SinkHashGroupSum {
+		if vp.Program.Sink == SinkHashGroupSum || vp.Program.Sink == SinkHashGroupMinMaxSumCount {
 			raw, err := vp.EmitAMD64Hash()
-			return raw, nil, err
+			info.Native = err == nil
+			info.PrimaryKernel = KernelAMD64Hash
+			info.CodeBytes = len(raw)
+			info.SIMDRejectReason = "hash-group sink uses dedicated scalar probe loop"
+			return raw, nil, info, err
+		}
+		if vp.Program.Sink == SinkMultiAgg {
+			raw, err := vp.EmitAMD64MultiAgg()
+			info.Native = err == nil
+			info.PrimaryKernel = KernelAMD64MultiAgg
+			info.CodeBytes = len(raw)
+			info.SIMDRejectReason = "multi-aggregate fusion uses single-pass scalar loop"
+			return raw, nil, info, err
 		}
 		if vp.UsesF64 {
 			raw, err := vp.EmitAMD64F64()
 			if err != nil {
-				return nil, nil, err
+				return nil, nil, info, err
 			}
+			info.Native = true
+			info.PrimaryKernel = KernelAMD64F64Scalar
+			info.CodeBytes = len(raw)
 			if hostHasAVX2() {
 				if avxRaw, aerr := vp.EmitAMD64F64AVX2(); aerr == nil {
-					return raw, avxRaw, nil
+					info.FastKernel = KernelAMD64F64AVX2
+					info.HasFastKernel = true
+					info.NoNullCodeBytes = len(avxRaw)
+					info.VectorWidth = 4
+					info.Unroll = 1
+					return raw, avxRaw, info, nil
+				} else {
+					info.SIMDRejectReason = aerr.Error()
 				}
+			} else {
+				info.SIMDRejectReason = "CPU lacks AVX2"
 			}
-			return raw, nil, nil
+			return raw, nil, info, nil
 		}
 		raw, err := vp.EmitAMD64()
 		if err != nil {
-			return nil, nil, err
+			return nil, nil, info, err
 		}
+		info.Native = true
+		info.PrimaryKernel = KernelAMD64Scalar
+		info.CodeBytes = len(raw)
 		if hostHasAVX2() {
 			if avxRaw, aerr := vp.EmitAMD64AVX2(); aerr == nil {
-				return raw, avxRaw, nil
+				info.FastKernel = KernelAMD64AVX2
+				info.HasFastKernel = true
+				info.NoNullCodeBytes = len(avxRaw)
+				info.VectorWidth = 4
+				info.Unroll = 1
+				return raw, avxRaw, info, nil
+			} else {
+				info.SIMDRejectReason = aerr.Error()
 			}
+		} else {
+			info.SIMDRejectReason = "CPU lacks AVX2"
 		}
 		if noNullRaw, nerr := vp.EmitAMD64NoNull(); nerr == nil {
-			return raw, noNullRaw, nil
+			info.FastKernel = KernelAMD64NoNull
+			info.HasFastKernel = true
+			info.NoNullCodeBytes = len(noNullRaw)
+			return raw, noNullRaw, info, nil
 		}
-		return raw, nil, nil
+		return raw, nil, info, nil
 	default:
-		return nil, nil, ErrUnsupported
+		return nil, nil, info, ErrUnsupported
 	}
 }
 

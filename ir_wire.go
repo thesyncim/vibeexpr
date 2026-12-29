@@ -23,6 +23,8 @@ const (
 	irPresImm      uint8 = 1 << 4
 	irPresMask     uint8 = 1 << 5
 	irPresReserved uint8 = 0xC0
+
+	irFlagHasAggs uint8 = 1 << 0
 )
 
 var (
@@ -111,10 +113,22 @@ func EncodeIRFrame(dst []byte, prog *Program) ([]byte, error) {
 		}
 	}
 
+	var flags uint8
+	if len(prog.Aggs) > 0 {
+		if len(prog.Aggs) > MaxAggs {
+			return dst[:0], ErrInvalidIR
+		}
+		flags |= irFlagHasAggs
+		dst = append(dst, byte(len(prog.Aggs)))
+		for _, a := range prog.Aggs {
+			dst = append(dst, byte(a.Op), byte(int8(a.ValueNode)))
+		}
+	}
+
 	bodyLen := len(dst) - irWireHeaderLen
 	copy(dst[:4], IRWireMagic)
 	dst[4] = IRWireVersion
-	dst[5] = 0
+	dst[5] = flags
 	dst[6] = byte(prog.NumCols)
 	dst[7] = byte(prog.Sink)
 	dst[8] = byte(nodeCount)
@@ -143,7 +157,8 @@ func DecodeIRFrameInto(raw []byte, nodes []Node) (VerifiedProgram, error) {
 	if string(raw[:4]) != IRWireMagic {
 		return VerifiedProgram{}, ErrIRWireCorrupt
 	}
-	if raw[4] != IRWireVersion || raw[5] != 0 {
+	flags := raw[5]
+	if raw[4] != IRWireVersion || (flags&^irFlagHasAggs) != 0 {
 		return VerifiedProgram{}, ErrIRWireCorrupt
 	}
 	crcOff := len(raw) - irWireCRCLen
@@ -229,6 +244,25 @@ func DecodeIRFrameInto(raw []byte, nodes []Node) (VerifiedProgram, error) {
 		}
 		nodes[i] = n
 	}
+	var aggs []AggSpec
+	if flags&irFlagHasAggs != 0 {
+		if pos >= len(body) {
+			return VerifiedProgram{}, ErrIRWireCorrupt
+		}
+		aggCount := int(body[pos])
+		pos++
+		if aggCount <= 0 || aggCount > MaxAggs || pos+aggCount*2 > len(body) {
+			return VerifiedProgram{}, ErrIRWireCorrupt
+		}
+		aggs = make([]AggSpec, aggCount)
+		for i := range aggCount {
+			aggs[i] = AggSpec{
+				Op:        AggOp(body[pos]),
+				ValueNode: int32(int8(body[pos+1])),
+			}
+			pos += 2
+		}
+	}
 	if pos != len(body) {
 		return VerifiedProgram{}, ErrIRWireCorrupt
 	}
@@ -241,6 +275,7 @@ func DecodeIRFrameInto(raw []byte, nodes []Node) (VerifiedProgram, error) {
 		GroupCol:   groupCol,
 		MaxGroups:  int(maxGroupsU),
 		Sink:       sink,
+		Aggs:       aggs,
 	}
 	var vp VerifiedProgram
 	if err := prog.verify(&vp, false); err != nil {

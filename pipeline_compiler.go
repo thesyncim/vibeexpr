@@ -28,6 +28,10 @@ const (
 	// PipelineSinkDirectPGv3 streams passing rows directly into caller-owned
 	// PostgreSQL v3 DataRow ('D') wire bytes.
 	PipelineSinkDirectPGv3
+	// PipelineSinkHashGroupMinMaxSumCount aggregates MIN/MAX/SUM/COUNT per GroupCol key.
+	PipelineSinkHashGroupMinMaxSumCount
+	// PipelineSinkMultiAgg computes multiple fused aggregates in a single scan pass.
+	PipelineSinkMultiAgg
 )
 
 // PipelineWireColKind selects the typed column source for PipelineSinkDirectPGv3.
@@ -62,17 +66,21 @@ type PipelineSpec struct {
 	MaxGroups  int // optional power-of-2 capacity hint/floor for PipelineSinkHashGroupSum
 	TopK       int // required (> 0) for PipelineSinkTopKF64
 	Sink       PipelineSinkKind
+	Aggs       []AggSpec         // required (1..MaxAggs) for PipelineSinkMultiAgg
 	WireCols   []PipelineWireCol // required (1..65535) for PipelineSinkDirectPGv3
 }
 
 // PipelineCols supplies borrowed columnar buffers for one pipeline execution.
 // ColNulls uses LSB-first 64-bit word masks where bit 1 marks SQL NULL.
 type PipelineCols struct {
-	RowCount  int
-	Cols      [MaxCols][]int64
-	F64Cols   [MaxCols][]float64
-	ColNulls  [MaxCols][]uint64
-	BytesCols [MaxCols][][]byte
+	RowCount      int
+	Cols          [MaxCols][]int64
+	F64Cols       [MaxCols][]float64
+	ColNulls      [MaxCols][]uint64
+	ColNoNullMask uint8
+	ParamsI64     [MaxParams]int64
+	ParamsF64     [MaxParams]float64
+	BytesCols     [MaxCols][][]byte
 }
 
 // PipelineBitsets supplies optional read-only bitmaps probed by OpBitsetLookup
@@ -87,14 +95,19 @@ type PipelineBitsets struct {
 // PipelineScratch holds caller-owned reusable working storage across ExecInto
 // calls so warm pipeline execution performs 0 heap allocations.
 type PipelineScratch struct {
-	Indices    []uint32
-	HashKeys   []int64
-	HashSums   []int64
-	HashCounts []uint64
-	TopKIdx    []int32
-	TopKScore  []float64
-	EvalIn     EvalInput
-	EvalRes    EvalResult
+	Indices          []uint32
+	HashKeys         []int64
+	HashSums         []int64
+	HashCounts       []uint64
+	HashMins         []int64
+	HashMaxs         []int64
+	HashTouched      []uint32
+	hashTouchedValid bool
+	hashTouchedLen   int
+	TopKIdx          []int32
+	TopKScore        []float64
+	EvalIn           EvalInput
+	EvalRes          EvalResult
 }
 
 // NewPipelineScratch allocates reusable scratch buffers sized for morsel wire
@@ -109,6 +122,9 @@ func NewPipelineScratch(maxGroups, topK int) *PipelineScratch {
 		s.HashKeys = make([]int64, capPow2)
 		s.HashSums = make([]int64, capPow2)
 		s.HashCounts = make([]uint64, capPow2)
+		s.HashMins = make([]int64, capPow2)
+		s.HashMaxs = make([]int64, capPow2)
+		s.HashTouched = make([]uint32, capPow2)
 	}
 	if topK > 0 {
 		s.TopKIdx = make([]int32, topK)
@@ -136,6 +152,7 @@ type PipelineResult struct {
 	Count        uint64
 	SumI64       int64
 	HashGroups   int
+	AggResults   [MaxAggs]AggResult
 	TopKLen      int
 	Wire         []byte
 	WireBytes    int
@@ -173,6 +190,10 @@ func CompilePipeline(cache *CodeCache, spec PipelineSpec) (*CompiledPipeline, er
 		irSink = SinkTopKF64
 	case PipelineSinkDirectPGv3:
 		irSink = SinkFilterIndices
+	case PipelineSinkHashGroupMinMaxSumCount:
+		irSink = SinkHashGroupMinMaxSumCount
+	case PipelineSinkMultiAgg:
+		irSink = SinkMultiAgg
 	default:
 		return nil, fmt.Errorf("%w: invalid pipeline sink %d", ErrInvalidIR, spec.Sink)
 	}
@@ -217,30 +238,25 @@ func CompilePipeline(cache *CodeCache, spec PipelineSpec) (*CompiledPipeline, er
 		GroupCol:   spec.GroupCol,
 		MaxGroups:  spec.MaxGroups,
 		Sink:       irSink,
+		Aggs:       spec.Aggs,
 	}
 
 	return cache.compilePipeline(&prog, &spec, wireCols)
 }
 
+// Single VerifyIR pass shared by pipeline metadata and CodeCache compilation.
 // A nil cache selects the interpreter.
 func (cache *CodeCache) compilePipeline(prog *Program, spec *PipelineSpec, wireCols []PipelineWireCol) (*CompiledPipeline, error) {
-	var (
-		vp       *VerifiedProgram
-		compiled *CompiledProgram
-		err      error
-	)
+	vp, err := VerifyIR(prog)
+	if err != nil {
+		return nil, err
+	}
+	var compiled *CompiledProgram
 	if cache != nil {
-		compiled, err = cache.Compile(prog)
+		compiled, err = cache.compileVerified(vp)
 		if err != nil {
 			return nil, err
 		}
-	}
-	vp, err = VerifyIR(prog)
-	if err != nil {
-		if compiled != nil {
-			compiled.Release()
-		}
-		return nil, err
 	}
 
 	return &CompiledPipeline{
@@ -252,6 +268,24 @@ func (cache *CodeCache) compilePipeline(prog *Program, spec *PipelineSpec, wireC
 		wireCols: wireCols,
 		hasWire:  spec.Sink == PipelineSinkDirectPGv3,
 	}, nil
+}
+
+// Info returns compile-time backend selection and SIMD diagnostic metadata.
+func (cp *CompiledPipeline) Info() CompileInfo {
+	if cp == nil {
+		return baseCompileInfo(nil)
+	}
+	if cp.compiled != nil {
+		return cp.compiled.Info()
+	}
+	info := baseCompileInfo(cp.vp)
+	info.SIMDRejectReason = "pipeline compiled without CodeCache (interpreted)"
+	return info
+}
+
+// Explain returns a formatted multi-line summary of the selected pipeline plan.
+func (cp *CompiledPipeline) Explain() string {
+	return cp.Info().Format()
 }
 
 // IsNative reports whether cp executes verified native machine code for its
@@ -272,10 +306,10 @@ func (cp *CompiledPipeline) evalStage(in *EvalInput, res *EvalResult) error {
 	if cp.compiled != nil {
 		return cp.compiled.Eval(in, res)
 	}
-	p := &cp.vp.Program
-	if err := p.CheckBounds(in); err != nil {
+	if err := cp.vp.CheckBounds(in); err != nil {
 		return err
 	}
+	p := &cp.vp.Program
 	if p.Sink == SinkTopKF64 {
 		return p.evalTopKF64Fast(in, res)
 	}
@@ -323,10 +357,13 @@ func (cp *CompiledPipeline) ExecInto(scratch *PipelineScratch, cols *PipelineCol
 
 	in := &scratch.EvalIn
 	*in = EvalInput{
-		RowCount: rowCount,
-		Cols:     cols.Cols,
-		F64Cols:  cols.F64Cols,
-		ColNulls: cols.ColNulls,
+		RowCount:      rowCount,
+		Cols:          cols.Cols,
+		F64Cols:       cols.F64Cols,
+		ColNulls:      cols.ColNulls,
+		ColNoNullMask: cols.ColNoNullMask,
+		ParamsI64:     cols.ParamsI64,
+		ParamsF64:     cols.ParamsF64,
 	}
 	cp.bindBitsets(in, bitsets)
 
@@ -334,18 +371,38 @@ func (cp *CompiledPipeline) ExecInto(scratch *PipelineScratch, cols *PipelineCol
 	*evRes = EvalResult{}
 
 	switch cp.sink {
-	case PipelineSinkHashGroupSum:
+	case PipelineSinkHashGroupSum, PipelineSinkHashGroupMinMaxSumCount:
 		hc := len(scratch.HashKeys)
 		if hc == 0 || (hc&(hc-1)) != 0 || len(scratch.HashSums) < hc || len(scratch.HashCounts) < hc {
+			return res, ErrBounds
+		}
+		if cp.sink == PipelineSinkHashGroupMinMaxSumCount && (len(scratch.HashMins) < hc || len(scratch.HashMaxs) < hc) {
 			return res, ErrBounds
 		}
 		if cp.minGroup > 0 && hc < cp.minGroup {
 			return res, ErrBounds
 		}
-		clear(scratch.HashCounts[:hc])
+		if scratch.hashTouchedValid && scratch.hashTouchedLen <= len(scratch.HashTouched) && scratch.hashTouchedLen*2 < hc {
+			for _, slot := range scratch.HashTouched[:scratch.hashTouchedLen] {
+				scratch.HashCounts[slot] = 0
+			}
+		} else {
+			clear(scratch.HashCounts[:hc])
+		}
+		scratch.hashTouchedValid = false
+		scratch.hashTouchedLen = 0
 		in.HashKeys = scratch.HashKeys[:hc]
 		in.HashSums = scratch.HashSums[:hc]
 		in.HashCounts = scratch.HashCounts[:hc]
+		if cp.sink == PipelineSinkHashGroupMinMaxSumCount {
+			in.HashMins = scratch.HashMins[:hc]
+			in.HashMaxs = scratch.HashMaxs[:hc]
+		}
+		if len(scratch.HashTouched) >= hc {
+			in.HashTouched = scratch.HashTouched[:hc]
+		} else if len(scratch.HashTouched) > 0 {
+			in.HashTouched = scratch.HashTouched
+		}
 	case PipelineSinkTopKF64:
 		if cp.topK <= 0 || len(scratch.TopKIdx) < cp.topK || len(scratch.TopKScore) < cp.topK {
 			return res, ErrBounds
@@ -367,14 +424,14 @@ func (cp *CompiledPipeline) ExecInto(scratch *PipelineScratch, cols *PipelineCol
 	res.HashOverflow = evRes.HashOverflow
 
 	switch cp.sink {
-	case PipelineSinkHashGroupSum:
-		groups := 0
-		for _, c := range scratch.HashCounts[:len(scratch.HashKeys)] {
-			if c != 0 {
-				groups++
-			}
+	case PipelineSinkHashGroupSum, PipelineSinkHashGroupMinMaxSumCount:
+		res.HashGroups = int(evRes.HashGroups)
+		if !evRes.HashOverflow && int(evRes.HashTouchedLen) <= len(in.HashTouched) {
+			scratch.hashTouchedValid = true
+			scratch.hashTouchedLen = int(evRes.HashTouchedLen)
 		}
-		res.HashGroups = groups
+	case PipelineSinkMultiAgg:
+		res.AggResults = evRes.AggResults
 	case PipelineSinkTopKF64:
 		n := int(evRes.Count)
 		if n > cp.topK {
@@ -416,7 +473,11 @@ func (cp *CompiledPipeline) execWireInto(scratch *PipelineScratch, cols *Pipelin
 	}
 
 	in := &scratch.EvalIn
-	*in = EvalInput{}
+	*in = EvalInput{
+		ColNoNullMask: cols.ColNoNullMask,
+		ParamsI64:     cols.ParamsI64,
+		ParamsF64:     cols.ParamsF64,
+	}
 	cp.bindBitsets(in, bitsets)
 	evRes := &scratch.EvalRes
 

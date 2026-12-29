@@ -150,6 +150,9 @@ func (cp *CompiledProgram) VerifyAgainstOracle(vp *VerifiedProgram) error {
 		hashKeys    []int64
 		hashSums    []int64
 		hashCounts  []uint64
+		hashMins    []int64
+		hashMaxs    []int64
+		hashTouched []uint32
 		outI64      []int64
 		outF64      []float64
 		outNulls    []uint64
@@ -175,6 +178,14 @@ func (cp *CompiledProgram) VerifyAgainstOracle(vp *VerifiedProgram) error {
 			s.hashKeys = make([]int64, selfHashCap)
 			s.hashSums = make([]int64, selfHashCap)
 			s.hashCounts = make([]uint64, selfHashCap)
+			s.hashTouched = make([]uint32, selfHashCap)
+		case SinkHashGroupMinMaxSumCount:
+			s.hashKeys = make([]int64, selfHashCap)
+			s.hashSums = make([]int64, selfHashCap)
+			s.hashCounts = make([]uint64, selfHashCap)
+			s.hashMins = make([]int64, selfHashCap)
+			s.hashMaxs = make([]int64, selfHashCap)
+			s.hashTouched = make([]uint32, selfHashCap)
 		case SinkProjectI64:
 			s.outI64 = make([]int64, maxLen)
 			s.outNulls = make([]uint64, nullWords)
@@ -192,17 +203,30 @@ func (cp *CompiledProgram) VerifyAgainstOracle(vp *VerifiedProgram) error {
 	gotBuf := newScratch()
 	wantBuf := newScratch()
 
-	runCase := func(mode, rowCount int, nulls [MaxCols][]uint64) error {
+	runCase := func(mode, rowCount, paramSet int, nulls [MaxCols][]uint64) error {
 		caseName := func() string {
 			if mode == 0 {
-				return fmt.Sprintf("nonull_n%d", rowCount)
+				return fmt.Sprintf("nonull_n%d_p%d", rowCount, paramSet)
 			}
-			return fmt.Sprintf("nullmode%d_n%d", mode, rowCount)
+			return fmt.Sprintf("nullmode%d_n%d_p%d", mode, rowCount, paramSet)
+		}
+		var paramsI64 [MaxParams]int64
+		var paramsF64 [MaxParams]float64
+		for s := range MaxParams {
+			if paramSet == 0 {
+				paramsI64[s] = cornerVals[(s*3+2)%len(cornerVals)]
+				paramsF64[s] = f64Edges[(s*2+2)%len(f64Edges)]
+			} else {
+				paramsI64[s] = cornerVals[(s*5+7)%len(cornerVals)]
+				paramsF64[s] = f64Edges[(s*3+5)%len(f64Edges)]
+			}
 		}
 		makeInput := func(s *oracleScratch) EvalInput {
 			in := EvalInput{
 				RowCount:        rowCount,
 				RowBase:         17,
+				ParamsI64:       paramsI64,
+				ParamsF64:       paramsF64,
 				Bitset:          bitset,
 				BitsetBits:      bitsetBits,
 				Bitsets:         bitsets,
@@ -235,13 +259,21 @@ func (cp *CompiledProgram) VerifyAgainstOracle(vp *VerifiedProgram) error {
 				in.GroupMins = s.groupMins
 				in.GroupMaxs = s.groupMaxs
 			}
-			if p.Sink == SinkHashGroupSum {
+			if p.Sink == SinkHashGroupSum || p.Sink == SinkHashGroupMinMaxSumCount {
 				clear(s.hashKeys)
 				clear(s.hashSums)
 				clear(s.hashCounts)
+				clear(s.hashTouched)
 				in.HashKeys = s.hashKeys
 				in.HashSums = s.hashSums
 				in.HashCounts = s.hashCounts
+				in.HashTouched = s.hashTouched
+			}
+			if p.Sink == SinkHashGroupMinMaxSumCount {
+				clear(s.hashMins)
+				clear(s.hashMaxs)
+				in.HashMins = s.hashMins
+				in.HashMaxs = s.hashMaxs
 			}
 			if p.Sink == SinkProjectI64 && rowCount > 0 {
 				nw := (rowCount + 63) >> 6
@@ -288,12 +320,55 @@ func (cp *CompiledProgram) VerifyAgainstOracle(vp *VerifiedProgram) error {
 			!f64Match(got.MaxF64, want.MaxF64, false) {
 			return fmt.Errorf("selfcheck %s: result mismatch got=%+v want=%+v", caseName(), got, want)
 		}
-		if p.Sink == SinkHashGroupSum {
+		if p.Sink == SinkHashGroupSum || p.Sink == SinkHashGroupMinMaxSumCount {
+			if got.HashGroups != want.HashGroups {
+				return fmt.Errorf("selfcheck %s: HashGroups got=%d want=%d", caseName(), got.HashGroups, want.HashGroups)
+			}
 			for s := range selfHashCap {
 				if inGot.HashCounts[s] != inWant.HashCounts[s] || inGot.HashKeys[s] != inWant.HashKeys[s] || inGot.HashSums[s] != inWant.HashSums[s] {
 					return fmt.Errorf("selfcheck %s: hash slot %d got=(k=%d c=%d s=%d) want=(k=%d c=%d s=%d)",
 						caseName(), s, inGot.HashKeys[s], inGot.HashCounts[s], inGot.HashSums[s],
 						inWant.HashKeys[s], inWant.HashCounts[s], inWant.HashSums[s])
+				}
+				if p.Sink == SinkHashGroupMinMaxSumCount && inWant.HashCounts[s] != 0 {
+					if inGot.HashMins[s] != inWant.HashMins[s] || inGot.HashMaxs[s] != inWant.HashMaxs[s] {
+						return fmt.Errorf("selfcheck %s: hash slot %d minmax got=(%d,%d) want=(%d,%d)",
+							caseName(), s, inGot.HashMins[s], inGot.HashMaxs[s], inWant.HashMins[s], inWant.HashMaxs[s])
+					}
+				}
+			}
+		}
+		if p.Sink == SinkMultiAgg {
+			for ai, a := range p.Aggs {
+				ga, wa := got.AggResults[ai], want.AggResults[ai]
+				if ga.Count != wa.Count || ga.HasVal != wa.HasVal {
+					return fmt.Errorf("selfcheck %s: agg[%d] op=%d count/hasVal got=(%d,%t) want=(%d,%t)", caseName(), ai, a.Op, ga.Count, ga.HasVal, wa.Count, wa.HasVal)
+				}
+				switch a.Op {
+				case AggSumI64:
+					if ga.SumI64 != wa.SumI64 {
+						return fmt.Errorf("selfcheck %s: agg[%d] SumI64 got=%d want=%d", caseName(), ai, ga.SumI64, wa.SumI64)
+					}
+				case AggMinI64:
+					if wa.HasVal && ga.MinI64 != wa.MinI64 {
+						return fmt.Errorf("selfcheck %s: agg[%d] MinI64 got=%d want=%d", caseName(), ai, ga.MinI64, wa.MinI64)
+					}
+				case AggMaxI64:
+					if wa.HasVal && ga.MaxI64 != wa.MaxI64 {
+						return fmt.Errorf("selfcheck %s: agg[%d] MaxI64 got=%d want=%d", caseName(), ai, ga.MaxI64, wa.MaxI64)
+					}
+				case AggSumF64:
+					if !f64Match(ga.SumF64, wa.SumF64, true) {
+						return fmt.Errorf("selfcheck %s: agg[%d] SumF64 got=%g want=%g", caseName(), ai, ga.SumF64, wa.SumF64)
+					}
+				case AggMinF64:
+					if wa.HasVal && !f64Match(ga.MinF64, wa.MinF64, false) {
+						return fmt.Errorf("selfcheck %s: agg[%d] MinF64 got=%g want=%g", caseName(), ai, ga.MinF64, wa.MinF64)
+					}
+				case AggMaxF64:
+					if wa.HasVal && !f64Match(ga.MaxF64, wa.MaxF64, false) {
+						return fmt.Errorf("selfcheck %s: agg[%d] MaxF64 got=%g want=%g", caseName(), ai, ga.MaxF64, wa.MaxF64)
+					}
 				}
 			}
 		}
@@ -371,16 +446,29 @@ func (cp *CompiledProgram) VerifyAgainstOracle(vp *VerifiedProgram) error {
 	// Test every tail length with no nulls (hits SIMD / unrolled fast paths).
 	noNulls := buildNulls(0)
 	for _, n := range tailLens {
-		if err := runCase(0, n, noNulls); err != nil {
+		if err := runCase(0, n, 0, noNulls); err != nil {
 			return err
+		}
+	}
+	// If the program uses runtime parameters, prove parameter slot loading with a second distinct param set.
+	if vp.ParamMask != 0 {
+		for _, n := range []int{0, 1, 7, 17, 65} {
+			if err := runCase(0, n, 1, noNulls); err != nil {
+				return err
+			}
 		}
 	}
 	// Test 3VL null combos at full 65-row word boundary plus 17-row tail.
 	for mode := 1; mode <= 3; mode++ {
 		ns := buildNulls(mode)
 		for _, n := range []int{17, 65} {
-			if err := runCase(mode, n, ns); err != nil {
+			if err := runCase(mode, n, 0, ns); err != nil {
 				return err
+			}
+			if vp.ParamMask != 0 && n == 65 {
+				if err := runCase(mode, n, 1, ns); err != nil {
+					return err
+				}
 			}
 		}
 	}
