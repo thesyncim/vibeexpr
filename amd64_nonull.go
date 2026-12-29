@@ -17,7 +17,8 @@ func (vp *VerifiedProgram) EmitAMD64NoNull() ([]byte, error) {
 	}
 	p := &vp.Program
 	if p.Sink == SinkProjectI64 || p.Sink == SinkProjectF64 || p.Sink == SinkFilterBitmask ||
-		p.Sink == SinkHashGroupSum || p.Sink == SinkHashGroupMinMaxSumCount || p.Sink == SinkMultiAgg {
+		p.Sink == SinkHashGroupSum || p.Sink == SinkHashGroupMinMaxSumCount || p.Sink == SinkMultiAgg ||
+		p.Sink == SinkHashGroupMultiAgg || p.Sink == SinkGroupMultiAgg {
 		return nil, ErrUnsupported
 	}
 	for i := range p.Nodes {

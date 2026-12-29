@@ -516,9 +516,119 @@ func (p *Program) applyRowSink(in *EvalInput, res *EvalResult, r, wordIdx int, b
 			}
 		}
 		res.Count++
+	case SinkHashGroupMultiAgg:
+		if evalColNull(in.ColNulls[grpCol], wordIdx, bitMask) {
+			return
+		}
+		if p.HasGroupCol2 && evalColNull(in.ColNulls[p.GroupCol2], wordIdx, bitMask) {
+			return
+		}
+		key := in.Cols[grpCol][r]
+		var key2 int64
+		hCap := uint64(len(in.HashKeys))
+		hMask := hCap - 1
+		var slot uint64
+		if p.HasGroupCol2 {
+			key2 = in.Cols[p.GroupCol2][r]
+			slot = HashMix64(uint64(key)^HashMix64(uint64(key2))) & hMask
+		} else {
+			slot = HashMix64(uint64(key)) & hMask
+		}
+		for range hCap {
+			if in.HashCounts[slot] == 0 {
+				in.HashKeys[slot] = key
+				if p.HasGroupCol2 {
+					in.HashKeys2[slot] = key2
+				}
+				in.HashCounts[slot] = 1
+				res.HashGroups++
+				if int(res.HashTouchedLen) < len(in.HashTouched) {
+					in.HashTouched[res.HashTouchedLen] = uint32(slot)
+				}
+				res.HashTouchedLen++
+				applyGroupedMultiAgg(p.Aggs, in, int(slot), vals, nulls)
+				res.Count++
+				return
+			}
+			if in.HashKeys[slot] == key && (!p.HasGroupCol2 || in.HashKeys2[slot] == key2) {
+				in.HashCounts[slot]++
+				applyGroupedMultiAgg(p.Aggs, in, int(slot), vals, nulls)
+				res.Count++
+				return
+			}
+			slot = (slot + 1) & hMask
+		}
+		res.HashOverflow = true
+	case SinkGroupMultiAgg:
+		if evalColNull(in.ColNulls[grpCol], wordIdx, bitMask) {
+			return
+		}
+		g := in.Cols[grpCol][r]
+		if g < 0 || g >= int64(p.MaxGroups) {
+			return
+		}
+		applyGroupedMultiAgg(p.Aggs, in, int(g), vals, nulls)
+		res.Count++
 	case SinkTopKF64:
 		if !nulls[valIdx] && in.TopK > 0 {
 			in.topKF64Insert(res, int32(rowBase+uint32(r)), f64bits(vals[valIdx]))
+		}
+	}
+}
+
+func applyGroupedMultiAgg(aggs []AggSpec, in *EvalInput, slot int, vals *[MaxOps]int64, nulls *[MaxOps]bool) {
+	for ai, a := range aggs {
+		switch a.Op {
+		case AggCount:
+			if a.ValueNode < 0 || !nulls[a.ValueNode] {
+				in.HashAggCounts[ai][slot]++
+			}
+		case AggSumI64:
+			if !nulls[a.ValueNode] {
+				in.HashAggVals[ai][slot] += vals[a.ValueNode]
+				in.HashAggCounts[ai][slot]++
+			}
+		case AggMinI64:
+			if !nulls[a.ValueNode] {
+				v := vals[a.ValueNode]
+				if in.HashAggCounts[ai][slot] == 0 || v < in.HashAggVals[ai][slot] {
+					in.HashAggVals[ai][slot] = v
+				}
+				in.HashAggCounts[ai][slot]++
+			}
+		case AggMaxI64:
+			if !nulls[a.ValueNode] {
+				v := vals[a.ValueNode]
+				if in.HashAggCounts[ai][slot] == 0 || v > in.HashAggVals[ai][slot] {
+					in.HashAggVals[ai][slot] = v
+				}
+				in.HashAggCounts[ai][slot]++
+			}
+		case AggSumF64:
+			if !nulls[a.ValueNode] {
+				cur := math.Float64frombits(uint64(in.HashAggVals[ai][slot]))
+				if in.HashAggCounts[ai][slot] == 0 {
+					cur = 0
+				}
+				in.HashAggVals[ai][slot] = int64(math.Float64bits(cur + f64bits(vals[a.ValueNode])))
+				in.HashAggCounts[ai][slot]++
+			}
+		case AggMinF64:
+			if !nulls[a.ValueNode] {
+				v := f64bits(vals[a.ValueNode])
+				if in.HashAggCounts[ai][slot] == 0 || v < math.Float64frombits(uint64(in.HashAggVals[ai][slot])) {
+					in.HashAggVals[ai][slot] = int64(math.Float64bits(v))
+				}
+				in.HashAggCounts[ai][slot]++
+			}
+		case AggMaxF64:
+			if !nulls[a.ValueNode] {
+				v := f64bits(vals[a.ValueNode])
+				if in.HashAggCounts[ai][slot] == 0 || v > math.Float64frombits(uint64(in.HashAggVals[ai][slot])) {
+					in.HashAggVals[ai][slot] = int64(math.Float64bits(v))
+				}
+				in.HashAggCounts[ai][slot]++
+			}
 		}
 	}
 }

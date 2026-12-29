@@ -1,105 +1,17 @@
 package exprjit
 
-import (
-	"runtime"
-	"strings"
-	"sync/atomic"
-)
+import "github.com/thesyncim/vibekit/cpufeatures"
 
 // CPUFeatures describes runtime-detected SIMD/vector ISA capabilities and the
 // detection source ("simd/archsimd", "x/sys/cpu", "override", or "portable").
-type CPUFeatures struct {
-	Arch   string
-	AVX    bool
-	AVX2   bool
-	AVX512 bool
-	FMA    bool
-	ASIMD  bool
-	PMULL  bool
-	Source string
-}
-
-// String formats detected ISA capabilities in a compact single-line summary.
-func (f CPUFeatures) String() string {
-	var flags [6]string
-	n := 0
-	if f.AVX {
-		flags[n] = "AVX"
-		n++
-	}
-	if f.AVX2 {
-		flags[n] = "AVX2"
-		n++
-	}
-	if f.AVX512 {
-		flags[n] = "AVX512"
-		n++
-	}
-	if f.FMA {
-		flags[n] = "FMA"
-		n++
-	}
-	if f.ASIMD {
-		flags[n] = "ASIMD"
-		n++
-	}
-	if f.PMULL {
-		flags[n] = "PMULL"
-		n++
-	}
-	if n == 0 {
-		return f.Arch + " [none] (" + f.Source + ")"
-	}
-	return f.Arch + " [" + strings.Join(flags[:n], ",") + "] (" + f.Source + ")"
-}
-
-var (
-	detectedCPUFeatures = detectHostCPUFeatures()
-	cpuFeatureOverride  atomic.Pointer[CPUFeatures]
-)
+type CPUFeatures = cpufeatures.Features
 
 // HostCPUFeatures returns the active CPU feature snapshot (honoring any
 // test-installed override).
-func HostCPUFeatures() CPUFeatures {
-	if ov := cpuFeatureOverride.Load(); ov != nil {
-		return *ov
-	}
-	return detectedCPUFeatures
-}
+func HostCPUFeatures() CPUFeatures { return cpufeatures.Host() }
 
-// setCPUFeatureOverride installs an override for deterministic fallback-tier
-// testing and returns a restore function. Passing nil clears the override.
-func setCPUFeatureOverride(f *CPUFeatures) func() {
-	prev := cpuFeatureOverride.Swap(f)
-	return func() { cpuFeatureOverride.Store(prev) }
-}
-
-func hostHasAVX() bool {
-	if ov := cpuFeatureOverride.Load(); ov != nil {
-		return ov.AVX
-	}
-	return detectedCPUFeatures.AVX
-}
-
-func hostHasAVX2() bool {
-	if ov := cpuFeatureOverride.Load(); ov != nil {
-		return ov.AVX2
-	}
-	return detectedCPUFeatures.AVX2
-}
-
-func hostHasAVX512() bool {
-	if ov := cpuFeatureOverride.Load(); ov != nil {
-		return ov.AVX512
-	}
-	return detectedCPUFeatures.AVX512
-}
-
-func hostHasASIMD() bool {
-	if ov := cpuFeatureOverride.Load(); ov != nil {
-		return ov.ASIMD
-	}
-	return detectedCPUFeatures.ASIMD
-}
-
-var _ = runtime.GOARCH
+func setCPUFeatureOverride(f *CPUFeatures) func() { return cpufeatures.OverrideForTest(f) }
+func hostHasAVX() bool                            { return cpufeatures.HasAVX() }
+func hostHasAVX2() bool                           { return cpufeatures.HasAVX2() }
+func hostHasAVX512() bool                         { return cpufeatures.HasAVX512() }
+func hostHasASIMD() bool                          { return cpufeatures.HasASIMD() }

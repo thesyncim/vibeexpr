@@ -394,8 +394,8 @@ func TestFormalOptimizerAndZoneMapSoundness(t *testing.T) {
 		}
 	}
 
-	// 5,000 zone-map PartialEval soundness checks: zero false BlockSkip / BlockAllMatch.
-	for iter := range 5000 {
+	// 5,000 zone-map PartialEval soundness checks (scaled under -race): zero false BlockSkip / BlockAllMatch.
+	for iter := range scaleRaceIters(5000) {
 		lo := rng.Int64N(200) - 100
 		hi := lo + rng.Int64N(60)
 		hasNulls := rng.IntN(2) == 0
@@ -772,7 +772,7 @@ func TestFormalCPUFeatureFallbackMatrix(t *testing.T) {
 		feat CPUFeatures
 	}{
 		{"no_avx_no_avx2_no_asimd", CPUFeatures{Arch: HostCPUFeatures().Arch, Source: "override"}},
-		{"avx_only", CPUFeatures{Arch: HostCPUFeatures().Arch, AVX: true, Source: "override"}},
+		{"avx_only", CPUFeatures{Arch: HostCPUFeatures().Arch, HasAVX: true, Source: "override"}},
 		{"default", HostCPUFeatures()},
 	}
 	for _, m := range modes {

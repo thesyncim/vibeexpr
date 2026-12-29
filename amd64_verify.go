@@ -21,7 +21,8 @@ func isArgsPtrOffset(off uint32) bool {
 		off == offOutI64Ptr || off == offOutF64Ptr || off == offOutNullsPtr || off == offOutBitmaskPtr ||
 		(off >= offBitsetSlotsPtr && off < offBitsetSlotsBits && off%8 == 0) ||
 		off == offHashTouchedPtr || off == offHashMinsPtr || off == offHashMaxsPtr ||
-		off == offMultiAggOutPtr || off == offHashKeys2Ptr
+		off == offMultiAggOutPtr || off == offHashKeys2Ptr ||
+		(off >= offHashAggValsPtr && off < batchArgsSize && off%8 == 0)
 }
 
 type x64InstKind uint8
@@ -633,22 +634,28 @@ func decodeX64VEX3(code []byte, pos int) (x64Inst, int, error) {
 			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d invalid VPBROADCASTQ dst=%d src=%d", ErrVerifyRejected, start, reg, rm)
 		}
 
-	// VPADDQ, VPSUBQ, VPAND, VPANDN, VPOR, VPXOR
+	// VPADDQ, VPSUBQ, VPAND, VPANDN, VPOR, VPXOR, VPMULUDQ
 	case mmmmm == vexMap0F && w == 0 && l == 1 && pp == vexPP66 &&
-		(op == 0xD4 || op == 0xFB || op == 0xDB || op == 0xDF || op == 0xEB || op == 0xEF):
+		(op == 0xD4 || op == 0xFB || op == 0xDB || op == 0xDF || op == 0xEB || op == 0xEF || op == 0xF4):
 		if mod != 3 || reg > 7 || vvvv > 7 || rm > 7 {
 			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d AVX2 ALU uses forbidden YMM (d=%d v=%d m=%d)", ErrVerifyRejected, start, reg, vvvv, rm)
 		}
 
-	// VPSLLQ yd(vvvv), ym(rm), imm8 (modrm.reg must be 6, imm8 <= 63)
+	// VPSRLVQ yd, yn, ym (VEX3 66 0F38 W=1 L=1 45)
+	case mmmmm == vexMap0F38 && w == 1 && l == 1 && pp == vexPP66 && op == 0x45:
+		if mod != 3 || reg > 7 || vvvv > 7 || rm > 7 {
+			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d invalid VPSRLVQ (d=%d v=%d m=%d)", ErrVerifyRejected, start, reg, vvvv, rm)
+		}
+
+	// VPSRLQ/VPSLLQ yd(vvvv), ym(rm), imm8 (modrm.reg must be 2 or 6, imm8 <= 63)
 	case mmmmm == vexMap0F && w == 0 && l == 1 && pp == vexPP66 && op == 0x73:
 		if pos+6 > len(code)-1 {
-			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d truncated VPSLLQ", ErrVerifyRejected, start)
+			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d truncated VPSRLQ/VPSLLQ", ErrVerifyRejected, start)
 		}
 		imm := code[pos+5]
 		end = pos + 6
-		if mod != 3 || reg != 6 || vvvv > 7 || rm > 7 || imm > 63 {
-			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d invalid VPSLLQ (dst=%d src=%d ext=%d imm=%d)", ErrVerifyRejected, start, vvvv, rm, reg, imm)
+		if mod != 3 || (reg != 2 && reg != 6) || vvvv > 7 || rm > 7 || imm > 63 {
+			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d invalid VPSRLQ/VPSLLQ (dst=%d src=%d ext=%d imm=%d)", ErrVerifyRejected, start, vvvv, rm, reg, imm)
 		}
 
 	// VPCMPEQQ, VPCMPGTQ
@@ -657,8 +664,8 @@ func decodeX64VEX3(code []byte, pos int) (x64Inst, int, error) {
 			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d AVX2 CMP uses forbidden YMM (d=%d v=%d m=%d)", ErrVerifyRejected, start, reg, vvvv, rm)
 		}
 
-	// VPBLENDVB yd, yn, ym, imm8[7:4]
-	case mmmmm == vexMap0F3A && w == 0 && l == 1 && pp == vexPP66 && op == 0x4C:
+	// VPBLENDVB / VBLENDVPD yd, yn, ym, imm8[7:4]
+	case mmmmm == vexMap0F3A && w == 0 && l == 1 && pp == vexPP66 && (op == 0x4C || op == 0x4B):
 		if pos+6 > len(code)-1 {
 			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d truncated VPBLENDVB", ErrVerifyRejected, start)
 		}

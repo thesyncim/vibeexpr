@@ -125,7 +125,8 @@ func (vp *VerifiedProgram) EmitARM64NoNull() ([]uint32, []byte, error) {
 		return nil, nil, ErrInvalidIR
 	}
 	p := &vp.Program
-	if p.Sink == SinkProjectF64 || p.Sink == SinkHashGroupSum || p.Sink == SinkHashGroupMinMaxSumCount || p.Sink == SinkMultiAgg {
+	if p.Sink == SinkProjectF64 || p.Sink == SinkHashGroupSum || p.Sink == SinkHashGroupMinMaxSumCount || p.Sink == SinkMultiAgg ||
+		p.Sink == SinkHashGroupMultiAgg || p.Sink == SinkGroupMultiAgg {
 		return nil, nil, ErrUnsupported
 	}
 	for i := range p.Nodes {

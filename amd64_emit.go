@@ -202,7 +202,8 @@ func (vp *VerifiedProgram) EmitAMD64() ([]byte, error) {
 		return nil, ErrInvalidIR
 	}
 	p := &vp.Program
-	if p.Sink == SinkHashGroupSum || p.Sink == SinkHashGroupMinMaxSumCount || p.Sink == SinkMultiAgg {
+	if p.Sink == SinkHashGroupSum || p.Sink == SinkHashGroupMinMaxSumCount || p.Sink == SinkMultiAgg ||
+		p.Sink == SinkHashGroupMultiAgg || p.Sink == SinkGroupMultiAgg {
 		return nil, ErrUnsupported
 	}
 	var a x64Asm

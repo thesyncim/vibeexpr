@@ -210,7 +210,7 @@ func TestFloat64AndSemijoinDifferential50K(t *testing.T) {
 			fColsClean[c][r] = fFinite[rng.IntN(len(fFinite))]
 		}
 	}
-	for iter := range 6000 {
+	for iter := range scaleRaceIters(6000) {
 		p := genF64Program(rng, true)
 		vp, err := VerifyIR(p)
 		if err != nil {
@@ -292,7 +292,7 @@ func TestFloat64AndSemijoinDifferential50K(t *testing.T) {
 
 	// Phase 2: 7,000 full mixed int64 + float64 (NaN, -0.0, ±Inf, subnormals) + OpBitsetLookup + 3VL nulls
 	// x 3 backends (ARM64 live + ARM64 emu + AMD64 emu).
-	for iter := range 7000 {
+	for iter := range scaleRaceIters(7000) {
 		p := genF64Program(rng, false)
 		vp, err := VerifyIR(p)
 		if err != nil {

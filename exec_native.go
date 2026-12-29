@@ -534,6 +534,10 @@ func (c *CodeCache) buildEntry(vp *VerifiedProgram) (*execEntry, *CompiledProgra
 // Only optional no-null variants can fall back to the verified scalar stream.
 func (vp *VerifiedProgram) emitAndVerifyHost() ([]byte, []byte, CompileInfo, error) {
 	info := baseCompileInfo(vp)
+	if vp.Program.Sink == SinkHashGroupMultiAgg || vp.Program.Sink == SinkGroupMultiAgg {
+		info.SIMDRejectReason = "grouped multi-aggregate native emitter wired in integration"
+		return nil, nil, info, ErrUnsupported
+	}
 	switch runtime.GOARCH {
 	case "arm64":
 		if vp.Program.Sink == SinkHashGroupSum || vp.Program.Sink == SinkHashGroupMinMaxSumCount {

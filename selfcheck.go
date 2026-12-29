@@ -142,29 +142,45 @@ func (cp *CompiledProgram) VerifyAgainstOracle(vp *VerifiedProgram) error {
 	}
 
 	type oracleScratch struct {
-		outIndices  []uint32
-		groupSums   []int64
-		groupCounts []uint64
-		groupMins   []int64
-		groupMaxs   []int64
-		hashKeys    []int64
-		hashKeys2   []int64
-		hashSums    []int64
-		hashCounts  []uint64
-		hashMins    []int64
-		hashMaxs    []int64
-		hashTouched []uint32
-		outI64      []int64
-		outF64      []float64
-		outNulls    []uint64
-		outBitmask  []uint64
-		topKIdx     []int32
-		topKScore   []float64
+		outIndices    []uint32
+		groupSums     []int64
+		groupCounts   []uint64
+		groupMins     []int64
+		groupMaxs     []int64
+		hashKeys      []int64
+		hashKeys2     []int64
+		hashSums      []int64
+		hashCounts    []uint64
+		hashMins      []int64
+		hashMaxs      []int64
+		hashTouched   []uint32
+		outI64        []int64
+		outF64        []float64
+		outNulls      []uint64
+		outBitmask    []uint64
+		topKIdx       []int32
+		topKScore     []float64
+		hashAggVals   [MaxAggs][]int64
+		hashAggCounts [MaxAggs][]uint64
 	}
 	const selfHashCap = 128 // power of 2 covering 65 rows with collisions
 	newScratch := func() oracleScratch {
 		var s oracleScratch
 		switch p.Sink {
+		case SinkHashGroupMultiAgg:
+			s.hashKeys = make([]int64, selfHashCap)
+			s.hashKeys2 = make([]int64, selfHashCap)
+			s.hashCounts = make([]uint64, selfHashCap)
+			s.hashTouched = make([]uint32, selfHashCap)
+			for ai := range p.Aggs {
+				s.hashAggVals[ai] = make([]int64, selfHashCap)
+				s.hashAggCounts[ai] = make([]uint64, selfHashCap)
+			}
+		case SinkGroupMultiAgg:
+			for ai := range p.Aggs {
+				s.hashAggVals[ai] = make([]int64, p.MaxGroups)
+				s.hashAggCounts[ai] = make([]uint64, p.MaxGroups)
+			}
 		case SinkFilterIndices:
 			s.outIndices = make([]uint32, maxLen)
 		case SinkGroupCodeSum, SinkGroupCodeSumF64:
@@ -262,10 +278,12 @@ func (cp *CompiledProgram) VerifyAgainstOracle(vp *VerifiedProgram) error {
 				in.GroupMins = s.groupMins
 				in.GroupMaxs = s.groupMaxs
 			}
-			if p.Sink == SinkHashGroupSum || p.Sink == SinkHashGroupMinMaxSumCount {
+			if p.Sink == SinkHashGroupSum || p.Sink == SinkHashGroupMinMaxSumCount || p.Sink == SinkHashGroupMultiAgg {
 				clear(s.hashKeys)
 				clear(s.hashKeys2)
-				clear(s.hashSums)
+				if len(s.hashSums) > 0 {
+					clear(s.hashSums)
+				}
 				clear(s.hashCounts)
 				clear(s.hashTouched)
 				in.HashKeys = s.hashKeys
@@ -275,6 +293,14 @@ func (cp *CompiledProgram) VerifyAgainstOracle(vp *VerifiedProgram) error {
 				in.HashSums = s.hashSums
 				in.HashCounts = s.hashCounts
 				in.HashTouched = s.hashTouched
+			}
+			if p.Sink == SinkHashGroupMultiAgg || p.Sink == SinkGroupMultiAgg {
+				for ai := range p.Aggs {
+					clear(s.hashAggVals[ai])
+					clear(s.hashAggCounts[ai])
+					in.HashAggVals[ai] = s.hashAggVals[ai]
+					in.HashAggCounts[ai] = s.hashAggCounts[ai]
+				}
 			}
 			if p.Sink == SinkHashGroupMinMaxSumCount {
 				clear(s.hashMins)
@@ -327,21 +353,49 @@ func (cp *CompiledProgram) VerifyAgainstOracle(vp *VerifiedProgram) error {
 			!f64Match(got.MaxF64, want.MaxF64, false) {
 			return fmt.Errorf("selfcheck %s: result mismatch got=%+v want=%+v", caseName(), got, want)
 		}
-		if p.Sink == SinkHashGroupSum || p.Sink == SinkHashGroupMinMaxSumCount {
+		if p.Sink == SinkHashGroupSum || p.Sink == SinkHashGroupMinMaxSumCount || p.Sink == SinkHashGroupMultiAgg {
 			if got.HashGroups != want.HashGroups {
 				return fmt.Errorf("selfcheck %s: HashGroups got=%d want=%d", caseName(), got.HashGroups, want.HashGroups)
 			}
 			for s := range selfHashCap {
-				if inGot.HashCounts[s] != inWant.HashCounts[s] || inGot.HashKeys[s] != inWant.HashKeys[s] || inGot.HashSums[s] != inWant.HashSums[s] ||
+				if inGot.HashCounts[s] != inWant.HashCounts[s] || inGot.HashKeys[s] != inWant.HashKeys[s] ||
+					(p.Sink != SinkHashGroupMultiAgg && inGot.HashSums[s] != inWant.HashSums[s]) ||
 					(p.HasGroupCol2 && inGot.HashKeys2[s] != inWant.HashKeys2[s]) {
-					return fmt.Errorf("selfcheck %s: hash slot %d got=(k=%d c=%d s=%d) want=(k=%d c=%d s=%d)",
-						caseName(), s, inGot.HashKeys[s], inGot.HashCounts[s], inGot.HashSums[s],
-						inWant.HashKeys[s], inWant.HashCounts[s], inWant.HashSums[s])
+					return fmt.Errorf("selfcheck %s: hash slot %d got=(k=%d c=%d) want=(k=%d c=%d)",
+						caseName(), s, inGot.HashKeys[s], inGot.HashCounts[s],
+						inWant.HashKeys[s], inWant.HashCounts[s])
 				}
 				if p.Sink == SinkHashGroupMinMaxSumCount && inWant.HashCounts[s] != 0 {
 					if inGot.HashMins[s] != inWant.HashMins[s] || inGot.HashMaxs[s] != inWant.HashMaxs[s] {
 						return fmt.Errorf("selfcheck %s: hash slot %d minmax got=(%d,%d) want=(%d,%d)",
 							caseName(), s, inGot.HashMins[s], inGot.HashMaxs[s], inWant.HashMins[s], inWant.HashMaxs[s])
+					}
+				}
+			}
+		}
+		if p.Sink == SinkHashGroupMultiAgg || p.Sink == SinkGroupMultiAgg {
+			slots := selfHashCap
+			if p.Sink == SinkGroupMultiAgg {
+				slots = p.MaxGroups
+			}
+			for ai, a := range p.Aggs {
+				for s := range slots {
+					if inGot.HashAggCounts[ai][s] != inWant.HashAggCounts[ai][s] {
+						return fmt.Errorf("selfcheck %s: grouped agg[%d] slot %d count got=%d want=%d", caseName(), ai, s, inGot.HashAggCounts[ai][s], inWant.HashAggCounts[ai][s])
+					}
+					if a.Op == AggCount || inWant.HashAggCounts[ai][s] == 0 {
+						continue
+					}
+					gv, wv := inGot.HashAggVals[ai][s], inWant.HashAggVals[ai][s]
+					switch a.Op {
+					case AggSumF64, AggMinF64, AggMaxF64:
+						if !f64Match(math.Float64frombits(uint64(gv)), math.Float64frombits(uint64(wv)), a.Op == AggSumF64) {
+							return fmt.Errorf("selfcheck %s: grouped agg[%d] slot %d f64 got=%v want=%v", caseName(), ai, s, math.Float64frombits(uint64(gv)), math.Float64frombits(uint64(wv)))
+						}
+					default:
+						if gv != wv {
+							return fmt.Errorf("selfcheck %s: grouped agg[%d] slot %d val got=%d want=%d", caseName(), ai, s, gv, wv)
+						}
 					}
 				}
 			}

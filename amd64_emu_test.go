@@ -37,6 +37,8 @@ const (
 	emuHashTouchedBase uint64 = 0x9900_0000
 	emuMultiAggBase    uint64 = 0x9A00_0000
 	emuHashKeys2Base   uint64 = 0x9C00_0000
+	emuHashAggValsBase uint64 = 0xA000_0000
+	emuHashAggCntsBase uint64 = 0xB000_0000
 	emuStride          uint64 = 0x0010_0000 // 1 MiB per column slot
 )
 
@@ -116,6 +118,20 @@ func (m *emuMem) readU64(addr uint64) (uint64, error) {
 		return m.in.OutNulls[(addr-emuOutNullsBase)/8], nil
 	case addr >= emuOutBitmaskBase && addr < emuOutBitmaskBase+uint64(len(m.in.OutBitmask))*8:
 		return m.in.OutBitmask[(addr-emuOutBitmaskBase)/8], nil
+	case addr >= emuHashAggValsBase && addr < emuHashAggValsBase+MaxAggs*emuStride:
+		ai := (addr - emuHashAggValsBase) / emuStride
+		off := (addr - emuHashAggValsBase) % emuStride
+		if off%8 != 0 || int(off/8) >= len(m.in.HashAggVals[ai]) {
+			return 0, fmt.Errorf("OOB hashAggVals read ai=%d off=%d", ai, off)
+		}
+		return uint64(m.in.HashAggVals[ai][off/8]), nil
+	case addr >= emuHashAggCntsBase && addr < emuHashAggCntsBase+MaxAggs*emuStride:
+		ai := (addr - emuHashAggCntsBase) / emuStride
+		off := (addr - emuHashAggCntsBase) % emuStride
+		if off%8 != 0 || int(off/8) >= len(m.in.HashAggCounts[ai]) {
+			return 0, fmt.Errorf("OOB hashAggCounts read ai=%d off=%d", ai, off)
+		}
+		return m.in.HashAggCounts[ai][off/8], nil
 	}
 	return 0, fmt.Errorf("OOB read64 addr=%#x", addr)
 }
@@ -177,6 +193,22 @@ func (m *emuMem) writeU64(addr, val uint64) error {
 		return nil
 	case addr >= emuOutBitmaskBase && addr < emuOutBitmaskBase+uint64(len(m.in.OutBitmask))*8:
 		m.in.OutBitmask[(addr-emuOutBitmaskBase)/8] = val
+		return nil
+	case addr >= emuHashAggValsBase && addr < emuHashAggValsBase+MaxAggs*emuStride:
+		ai := (addr - emuHashAggValsBase) / emuStride
+		off := (addr - emuHashAggValsBase) % emuStride
+		if off%8 != 0 || int(off/8) >= len(m.in.HashAggVals[ai]) {
+			return fmt.Errorf("OOB hashAggVals write ai=%d off=%d", ai, off)
+		}
+		m.in.HashAggVals[ai][off/8] = int64(val)
+		return nil
+	case addr >= emuHashAggCntsBase && addr < emuHashAggCntsBase+MaxAggs*emuStride:
+		ai := (addr - emuHashAggCntsBase) / emuStride
+		off := (addr - emuHashAggCntsBase) % emuStride
+		if off%8 != 0 || int(off/8) >= len(m.in.HashAggCounts[ai]) {
+			return fmt.Errorf("OOB hashAggCounts write ai=%d off=%d", ai, off)
+		}
+		m.in.HashAggCounts[ai][off/8] = val
 		return nil
 	}
 	return fmt.Errorf("OOB/forbidden write64 addr=%#x", addr)
@@ -256,12 +288,14 @@ func newEmuMem(p *Program, in *EvalInput, res *EvalResult) *emuMem {
 			put(offParams+s*8, uint64(in.ParamsI64[s]))
 		}
 	}
-	if (p.Sink == SinkHashGroupSum || p.Sink == SinkHashGroupMinMaxSumCount) && len(in.HashKeys) > 0 {
+	if (p.Sink == SinkHashGroupSum || p.Sink == SinkHashGroupMinMaxSumCount || p.Sink == SinkHashGroupMultiAgg) && len(in.HashKeys) > 0 {
 		put(offHashKeysPtr, emuHashKeysBase)
 		if p.HasGroupCol2 && len(in.HashKeys2) > 0 {
 			put(offHashKeys2Ptr, emuHashKeys2Base)
 		}
-		put(offHashSumsPtr, emuHashSumsBase)
+		if len(in.HashSums) > 0 {
+			put(offHashSumsPtr, emuHashSumsBase)
+		}
 		put(offHashCountsPtr, emuHashCntsBase)
 		put(offHashCap, uint64(len(in.HashKeys)))
 		put(offHashGroups, res.HashGroups)
@@ -273,6 +307,16 @@ func newEmuMem(p *Program, in *EvalInput, res *EvalResult) *emuMem {
 		if p.Sink == SinkHashGroupMinMaxSumCount {
 			put(offHashMinsPtr, emuHashMinsBase)
 			put(offHashMaxsPtr, emuHashMaxsBase)
+		}
+	}
+	if p.Sink == SinkHashGroupMultiAgg || p.Sink == SinkGroupMultiAgg {
+		for ai := range p.Aggs {
+			if len(in.HashAggVals[ai]) > 0 {
+				put(offHashAggValsPtr+ai*8, emuHashAggValsBase+uint64(ai)*emuStride)
+			}
+			if len(in.HashAggCounts[ai]) > 0 {
+				put(offHashAggCountsPtr+ai*8, emuHashAggCntsBase+uint64(ai)*emuStride)
+			}
 		}
 	}
 	if p.Sink == SinkMultiAgg {
@@ -690,11 +734,31 @@ func runAMD64Emu(code []byte, m *emuMem) error {
 				val := ymms[rm][0]
 				ymms[reg] = [4]uint64{val, val, val, val}
 				ymmDirty = true
-			case mmmmm == vexMap0F && w == 0 && l == 1 && pp == vexPP66 && op == 0x73: // VPSLLQ yd(vvvv), ym(rm), imm8
+			case mmmmm == vexMap0F && w == 0 && l == 1 && pp == vexPP66 && op == 0x73: // VPSRLQ/VPSLLQ yd(vvvv), ym(rm), imm8
 				imm := code[pc+5]
 				nextPC = pc + 6
-				if reg != 6 || imm > 63 {
-					return fmt.Errorf("sandbox trap: invalid VPSLLQ ext=%d imm=%d at pc=%d", reg, imm, pc)
+				if (reg != 2 && reg != 6) || imm > 63 {
+					return fmt.Errorf("sandbox trap: invalid VPSRLQ/VPSLLQ ext=%d imm=%d at pc=%d", reg, imm, pc)
+				}
+				if err := checkYMM(vvvv); err != nil {
+					return err
+				}
+				if err := checkYMM(rm); err != nil {
+					return err
+				}
+				if reg == 2 {
+					for lane := range 4 {
+						ymms[vvvv][lane] = ymms[rm][lane] >> imm
+					}
+				} else {
+					for lane := range 4 {
+						ymms[vvvv][lane] = ymms[rm][lane] << imm
+					}
+				}
+				ymmDirty = true
+			case mmmmm == vexMap0F38 && w == 1 && l == 1 && pp == vexPP66 && op == 0x45: // VPSRLVQ yd, yn, ym
+				if err := checkYMM(reg); err != nil {
+					return err
 				}
 				if err := checkYMM(vvvv); err != nil {
 					return err
@@ -703,10 +767,15 @@ func runAMD64Emu(code []byte, m *emuMem) error {
 					return err
 				}
 				for lane := range 4 {
-					ymms[vvvv][lane] = ymms[rm][lane] << imm
+					sh := ymms[rm][lane]
+					if sh >= 64 {
+						ymms[reg][lane] = 0
+					} else {
+						ymms[reg][lane] = ymms[vvvv][lane] >> sh
+					}
 				}
 				ymmDirty = true
-			case mmmmm == vexMap0F && w == 0 && l == 1 && pp == vexPP66: // VPADDQ/VPSUBQ/VPAND/VPANDN/VPOR/VPXOR
+			case mmmmm == vexMap0F && w == 0 && l == 1 && pp == vexPP66: // VPADDQ/VPSUBQ/VPAND/VPANDN/VPOR/VPXOR/VPMULUDQ
 				if err := checkYMM(reg); err != nil {
 					return err
 				}
@@ -731,6 +800,8 @@ func runAMD64Emu(code []byte, m *emuMem) error {
 						ymms[reg][lane] = a | b
 					case 0xEF:
 						ymms[reg][lane] = a ^ b
+					case 0xF4:
+						ymms[reg][lane] = uint64(uint32(a)) * uint64(uint32(b))
 					default:
 						return fmt.Errorf("unsupported AVX2 0F op %#x", op)
 					}
@@ -761,7 +832,7 @@ func runAMD64Emu(code []byte, m *emuMem) error {
 					}
 				}
 				ymmDirty = true
-			case mmmmm == vexMap0F3A && w == 0 && l == 1 && pp == vexPP66 && op == 0x4C: // VPBLENDVB
+			case mmmmm == vexMap0F3A && w == 0 && l == 1 && pp == vexPP66 && (op == 0x4C || op == 0x4B): // VPBLENDVB / VBLENDVPD
 				imm := code[pc+5]
 				nextPC = pc + 6
 				maskReg := imm >> 4
@@ -777,18 +848,28 @@ func runAMD64Emu(code []byte, m *emuMem) error {
 				if err := checkYMM(maskReg); err != nil {
 					return err
 				}
-				for lane := range 4 {
-					var out uint64
-					a, b, mk := ymms[vvvv][lane], ymms[rm][lane], ymms[maskReg][lane]
-					for bi := range 8 {
-						sh := uint(bi * 8)
-						if ((mk >> sh) & 0x80) != 0 {
-							out |= ((b >> sh) & 0xFF) << sh
+				if op == 0x4B {
+					for lane := range 4 {
+						if (ymms[maskReg][lane] >> 63) != 0 {
+							ymms[reg][lane] = ymms[rm][lane]
 						} else {
-							out |= ((a >> sh) & 0xFF) << sh
+							ymms[reg][lane] = ymms[vvvv][lane]
 						}
 					}
-					ymms[reg][lane] = out
+				} else {
+					for lane := range 4 {
+						var out uint64
+						a, b, mk := ymms[vvvv][lane], ymms[rm][lane], ymms[maskReg][lane]
+						for bi := range 8 {
+							sh := uint(bi * 8)
+							if ((mk >> sh) & 0x80) != 0 {
+								out |= ((b >> sh) & 0xFF) << sh
+							} else {
+								out |= ((a >> sh) & 0xFF) << sh
+							}
+						}
+						ymms[reg][lane] = out
+					}
 				}
 				ymmDirty = true
 			case mmmmm == vexMap0F3A && w == 0 && l == 1 && pp == vexPP66 && op == 0x39: // VEXTRACTI128
@@ -1091,7 +1172,7 @@ func TestAMD64EmulatorDifferentialFuzz20000(t *testing.T) {
 	gMinA, gMaxA := make([]int64, 64), make([]int64, 64)
 	gMinB, gMaxB := make([]int64, 64), make([]int64, 64)
 
-	for iter := range 10000 {
+	for iter := range scaleRaceIters(10000) {
 		p := genRandomProgram(rng)
 		vp, err := VerifyIR(p)
 		if err != nil {

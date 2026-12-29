@@ -189,7 +189,7 @@ func TestDifferentialFuzz10000Programs(t *testing.T) {
 	gMaxB := make([]int64, 64)
 
 	nativeCount := 0
-	for iter := range 10000 {
+	for iter := range scaleRaceIters(10000) {
 		p := genRandomProgram(rng)
 		vp, err := VerifyIR(p)
 		if err != nil {

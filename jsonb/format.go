@@ -1,5 +1,5 @@
-// Package jsonb is vibedb's binary jsonb value format: PostgreSQL 16 jsonb
-// semantics in a compact representation that is read in place.
+// Package jsonb implements the PostgreSQL 16 binary jsonb value format
+// in a compact representation that is read in place.
 //
 // A value is a tag byte and its payload. The tag's high nibble is the kind
 // and the low nibble an inline argument:

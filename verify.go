@@ -236,12 +236,12 @@ func (p *Program) verify(vp *VerifiedProgram, detailed bool) error {
 		return fmt.Errorf("%w: sink %s value root invalid: %v", ErrInvalidIR, sm.Name, badRef(p.ValueNode, len(p.Nodes), sm.ValueType))
 	}
 
-	if p.Sink == SinkMultiAgg {
+	if p.Sink == SinkMultiAgg || p.Sink == SinkHashGroupMultiAgg || p.Sink == SinkGroupMultiAgg {
 		if len(p.Aggs) == 0 || len(p.Aggs) > MaxAggs {
 			if !detailed {
 				return ErrInvalidIR
 			}
-			return fmt.Errorf("%w: SinkMultiAgg requires 1..%d Aggs, got %d", ErrInvalidIR, MaxAggs, len(p.Aggs))
+			return fmt.Errorf("%w: %s requires 1..%d Aggs, got %d", ErrInvalidIR, sm.Name, MaxAggs, len(p.Aggs))
 		}
 		for ai, a := range p.Aggs {
 			switch a.Op {
@@ -283,7 +283,7 @@ func (p *Program) verify(vp *VerifiedProgram, detailed bool) error {
 			}
 			return fmt.Errorf("%w: GroupCol %d out of [0,%d)", ErrInvalidIR, p.GroupCol, p.NumCols)
 		}
-		if p.Sink != SinkHashGroupSum && p.Sink != SinkHashGroupMinMaxSumCount && (p.MaxGroups <= 0 || p.MaxGroups > MaxGroups) {
+		if p.Sink != SinkHashGroupSum && p.Sink != SinkHashGroupMinMaxSumCount && p.Sink != SinkHashGroupMultiAgg && (p.MaxGroups <= 0 || p.MaxGroups > MaxGroups) {
 			if !detailed {
 				return ErrInvalidIR
 			}
@@ -297,7 +297,7 @@ func (p *Program) verify(vp *VerifiedProgram, detailed bool) error {
 		}
 		usedCols |= uint32(1) << uint(p.GroupCol)
 		if p.HasGroupCol2 {
-			if p.Sink != SinkHashGroupSum && p.Sink != SinkHashGroupMinMaxSumCount {
+			if p.Sink != SinkHashGroupSum && p.Sink != SinkHashGroupMinMaxSumCount && p.Sink != SinkHashGroupMultiAgg {
 				if !detailed {
 					return ErrInvalidIR
 				}

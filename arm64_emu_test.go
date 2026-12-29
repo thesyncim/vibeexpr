@@ -58,12 +58,14 @@ func newARM64EmuMem(p *Program, in *EvalInput, res *EvalResult) *a64EmuMem {
 			}
 		}
 	}
-	if (p.Sink == SinkHashGroupSum || p.Sink == SinkHashGroupMinMaxSumCount) && len(in.HashKeys) > 0 {
+	if (p.Sink == SinkHashGroupSum || p.Sink == SinkHashGroupMinMaxSumCount || p.Sink == SinkHashGroupMultiAgg) && len(in.HashKeys) > 0 {
 		put(offHashKeysPtr, emuHashKeysBase)
 		if p.HasGroupCol2 && len(in.HashKeys2) > 0 {
 			put(offHashKeys2Ptr, emuHashKeys2Base)
 		}
-		put(offHashSumsPtr, emuHashSumsBase)
+		if len(in.HashSums) > 0 {
+			put(offHashSumsPtr, emuHashSumsBase)
+		}
 		put(offHashCountsPtr, emuHashCntsBase)
 		put(offHashCap, uint64(len(in.HashKeys)))
 		put(offHashGroups, res.HashGroups)
@@ -75,6 +77,16 @@ func newARM64EmuMem(p *Program, in *EvalInput, res *EvalResult) *a64EmuMem {
 		if p.Sink == SinkHashGroupMinMaxSumCount {
 			put(offHashMinsPtr, a64EmuHashMinsBase)
 			put(offHashMaxsPtr, a64EmuHashMaxsBase)
+		}
+	}
+	if p.Sink == SinkHashGroupMultiAgg || p.Sink == SinkGroupMultiAgg {
+		for ai := range p.Aggs {
+			if len(in.HashAggVals[ai]) > 0 {
+				put(offHashAggValsPtr+ai*8, emuHashAggValsBase+uint64(ai)*emuStride)
+			}
+			if len(in.HashAggCounts[ai]) > 0 {
+				put(offHashAggCountsPtr+ai*8, emuHashAggCntsBase+uint64(ai)*emuStride)
+			}
 		}
 	}
 	if p.Sink == SinkMultiAgg {
@@ -1010,6 +1022,114 @@ func runARM64EmuMem(words []uint32, m a64EmuMemIF) error {
 			sh := 64 - immb
 			v[rd][0] = uint64(int64(v[rn][0]) >> sh)
 			v[rd][1] = uint64(int64(v[rn][1]) >> sh)
+		case (w & 0xFFC0FC00) == 0x6F400400: // USHR.2D #imm
+			if err := checkV(rd); err != nil {
+				return err
+			}
+			if err := checkV(rn); err != nil {
+				return err
+			}
+			immb := (w >> 16) & 63
+			if immb == 0 {
+				return fmt.Errorf("sandbox trap: USHR.2D invalid immb==0 at pc=%d", pc)
+			}
+			sh := 64 - immb
+			v[rd][0] = v[rn][0] >> sh
+			v[rd][1] = v[rn][1] >> sh
+		case (w & 0xFFE0FC00) == 0x6EE04400: // USHL.2D
+			if err := checkV(rd); err != nil {
+				return err
+			}
+			if err := checkV(rn); err != nil {
+				return err
+			}
+			if err := checkV(rm); err != nil {
+				return err
+			}
+			for l := range 2 {
+				sh := int8(v[rm][l])
+				switch {
+				case sh >= 64 || sh <= -64:
+					v[rd][l] = 0
+				case sh >= 0:
+					v[rd][l] = v[rn][l] << uint(sh)
+				default:
+					v[rd][l] = v[rn][l] >> uint(-sh)
+				}
+			}
+		case (w & 0xFFE0FC00) == 0x6EE03400: // CMHI.2D
+			if err := checkV(rd); err != nil {
+				return err
+			}
+			if err := checkV(rn); err != nil {
+				return err
+			}
+			if err := checkV(rm); err != nil {
+				return err
+			}
+			for l := range 2 {
+				if v[rn][l] > v[rm][l] {
+					v[rd][l] = ^uint64(0)
+				} else {
+					v[rd][l] = 0
+				}
+			}
+		case (w & 0xFFE0FC00) == 0x4E801800: // UZP1.4S
+			if err := checkV(rd); err != nil {
+				return err
+			}
+			if err := checkV(rn); err != nil {
+				return err
+			}
+			if err := checkV(rm); err != nil {
+				return err
+			}
+			s0, s1 := uint64(uint32(v[rn][0])), uint64(uint32(v[rn][1]))
+			s2, s3 := uint64(uint32(v[rm][0])), uint64(uint32(v[rm][1]))
+			v[rd][0] = s0 | (s1 << 32)
+			v[rd][1] = s2 | (s3 << 32)
+		case (w & 0xFFE0FC00) == 0x4E805800: // UZP2.4S
+			if err := checkV(rd); err != nil {
+				return err
+			}
+			if err := checkV(rn); err != nil {
+				return err
+			}
+			if err := checkV(rm); err != nil {
+				return err
+			}
+			s0, s1 := uint64(uint32(v[rn][0]>>32)), uint64(uint32(v[rn][1]>>32))
+			s2, s3 := uint64(uint32(v[rm][0]>>32)), uint64(uint32(v[rm][1]>>32))
+			v[rd][0] = s0 | (s1 << 32)
+			v[rd][1] = s2 | (s3 << 32)
+		case (w & 0xFFE0FC00) == 0x2EA0C000: // UMULL.2D Vd, Vn.2S, Vm.2S
+			if err := checkV(rd); err != nil {
+				return err
+			}
+			if err := checkV(rn); err != nil {
+				return err
+			}
+			if err := checkV(rm); err != nil {
+				return err
+			}
+			a0, a1 := uint64(uint32(v[rn][0])), uint64(uint32(v[rn][0]>>32))
+			b0, b1 := uint64(uint32(v[rm][0])), uint64(uint32(v[rm][0]>>32))
+			v[rd][0] = a0 * b0
+			v[rd][1] = a1 * b1
+		case (w & 0xFFE0FC00) == 0x2EA08000: // UMLAL.2D Vd, Vn.2S, Vm.2S
+			if err := checkV(rd); err != nil {
+				return err
+			}
+			if err := checkV(rn); err != nil {
+				return err
+			}
+			if err := checkV(rm); err != nil {
+				return err
+			}
+			a0, a1 := uint64(uint32(v[rn][0])), uint64(uint32(v[rn][0]>>32))
+			b0, b1 := uint64(uint32(v[rm][0])), uint64(uint32(v[rm][0]>>32))
+			v[rd][0] += a0 * b0
+			v[rd][1] += a1 * b1
 		case (w & 0xFFE0FC00) == 0x4EA01C00: // ORR.16B
 			if err := checkV(rd); err != nil {
 				return err

@@ -84,6 +84,15 @@ func TestAllBackendsCoverAllOpsAndSinks(t *testing.T) {
 			if _, err := vp.EmitAMD64MultiAgg(); err != nil {
 				t.Fatalf("sink %s EmitAMD64MultiAgg failed: %v", sm.Name, err)
 			}
+		case s == SinkHashGroupMultiAgg || s == SinkGroupMultiAgg:
+			// Native emitters for grouped multi-agg are added in Phase 1 (Lanes S2 & S4)
+			// and wired in Phase 2; Phase 0 verifies full IR/oracle/wire/ABI coverage.
+			if _, _, err := vp.EmitARM64(); err == nil {
+				t.Fatalf("sink %s EmitARM64 unexpectedly succeeded in scalar emitter", sm.Name)
+			}
+			if _, err := vp.EmitAMD64(); err == nil {
+				t.Fatalf("sink %s EmitAMD64 unexpectedly succeeded in scalar emitter", sm.Name)
+			}
 		case s == SinkTopKF64:
 			// SinkTopKF64 executes via verified inline-heap evalTopKF64Fast / EvalInterpreted
 			// across all platforms; confirm native F64 emitters fail closed rather than
@@ -225,6 +234,12 @@ func buildCanonicalSinkProgram(s SinkKind) *Program {
 	}
 	sm := sinkMeta[s]
 	switch {
+	case s == SinkHashGroupMultiAgg || s == SinkGroupMultiAgg:
+		return &Program{
+			NumCols: 2, FilterNode: -1, ValueNode: -1, GroupCol: 1, MaxGroups: 8, Sink: s,
+			Nodes: []Node{ColRef(0)},
+			Aggs:  []AggSpec{{Op: AggCount, ValueNode: -1}, {Op: AggSumI64, ValueNode: 0}},
+		}
 	case !sm.NeedsValue:
 		return &Program{
 			NumCols: 1, FilterNode: 2, ValueNode: -1, Sink: s,
@@ -295,6 +310,19 @@ func buildCanonicalInput(vp *VerifiedProgram, rows int) EvalInput {
 		in.HashMins = make([]int64, 32)
 		in.HashMaxs = make([]int64, 32)
 		in.HashTouched = make([]uint32, 32)
+	case SinkHashGroupMultiAgg:
+		in.HashKeys = make([]int64, 32)
+		in.HashCounts = make([]uint64, 32)
+		in.HashTouched = make([]uint32, 32)
+		for ai := range vp.Program.Aggs {
+			in.HashAggVals[ai] = make([]int64, 32)
+			in.HashAggCounts[ai] = make([]uint64, 32)
+		}
+	case SinkGroupMultiAgg:
+		for ai := range vp.Program.Aggs {
+			in.HashAggVals[ai] = make([]int64, vp.Program.MaxGroups)
+			in.HashAggCounts[ai] = make([]uint64, vp.Program.MaxGroups)
+		}
 	case SinkProjectI64:
 		in.OutI64 = make([]int64, rows)
 		in.OutNulls = make([]uint64, nw)

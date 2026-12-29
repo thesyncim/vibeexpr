@@ -322,8 +322,8 @@ func TestCrossArchFormalDifferentialFuzz100K(t *testing.T) {
 		}
 	}
 
-	if totalExecs < 80_000 {
-		t.Fatalf("expected >= 80,000 cross-arch checks, got %d", totalExecs)
+	if minChecks := scaleRaceIters(80_000); totalExecs < minChecks {
+		t.Fatalf("expected >= %d cross-arch checks, got %d", minChecks, totalExecs)
 	}
 	t.Logf("%d cross-arch differential checks passed 100%% (avx2=%d, neon=%d)", totalExecs, avx2Execs, neonExecs)
 }

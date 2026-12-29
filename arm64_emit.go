@@ -373,6 +373,9 @@ func (vp *VerifiedProgram) EmitARM64() ([]uint32, []byte, error) {
 		words, raw, _, err := vp.EmitARM64MultiAgg()
 		return words, raw, err
 	}
+	if p.Sink == SinkHashGroupMultiAgg || p.Sink == SinkGroupMultiAgg {
+		return nil, nil, ErrUnsupported
+	}
 	var a a64Scalar
 	a.allocate(p)
 	// Prologue: load rowCount; if rowCount == 0 return immediately.

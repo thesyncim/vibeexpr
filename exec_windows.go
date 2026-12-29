@@ -253,6 +253,8 @@ func init() {
 		unsafe.Offsetof(a.HashMaxsPtr) != offHashMaxsPtr ||
 		unsafe.Offsetof(a.MultiAggOutPtr) != offMultiAggOutPtr ||
 		unsafe.Offsetof(a.HashKeys2Ptr) != offHashKeys2Ptr ||
+		unsafe.Offsetof(a.HashAggValsPtr) != offHashAggValsPtr ||
+		unsafe.Offsetof(a.HashAggCountsPtr) != offHashAggCountsPtr ||
 		unsafe.Sizeof(a) != batchArgsSize {
 		panic("exprjit: batchArgs ABI offset mismatch")
 	}
@@ -361,12 +363,14 @@ func evalNativeCore(entry *execEntry, vp *VerifiedProgram, in *EvalInput, res *E
 		args.GroupMins = uintptr(unsafe.Pointer(&in.GroupMins[0]))
 		args.GroupMaxs = uintptr(unsafe.Pointer(&in.GroupMaxs[0]))
 	}
-	if (p.Sink == SinkHashGroupSum || p.Sink == SinkHashGroupMinMaxSumCount) && len(in.HashKeys) > 0 {
+	if (p.Sink == SinkHashGroupSum || p.Sink == SinkHashGroupMinMaxSumCount || p.Sink == SinkHashGroupMultiAgg) && len(in.HashKeys) > 0 {
 		args.HashKeysPtr = uintptr(unsafe.Pointer(&in.HashKeys[0]))
 		if p.HasGroupCol2 && len(in.HashKeys2) > 0 {
 			args.HashKeys2Ptr = uintptr(unsafe.Pointer(&in.HashKeys2[0]))
 		}
-		args.HashSumsPtr = uintptr(unsafe.Pointer(&in.HashSums[0]))
+		if len(in.HashSums) > 0 {
+			args.HashSumsPtr = uintptr(unsafe.Pointer(&in.HashSums[0]))
+		}
 		args.HashCountsPtr = uintptr(unsafe.Pointer(&in.HashCounts[0]))
 		args.HashCap = uint64(len(in.HashKeys))
 		args.HashGroups = res.HashGroups
@@ -378,6 +382,16 @@ func evalNativeCore(entry *execEntry, vp *VerifiedProgram, in *EvalInput, res *E
 		if p.Sink == SinkHashGroupMinMaxSumCount {
 			args.HashMinsPtr = uintptr(unsafe.Pointer(&in.HashMins[0]))
 			args.HashMaxsPtr = uintptr(unsafe.Pointer(&in.HashMaxs[0]))
+		}
+	}
+	if p.Sink == SinkHashGroupMultiAgg || p.Sink == SinkGroupMultiAgg {
+		for ai := range p.Aggs {
+			if len(in.HashAggVals[ai]) > 0 {
+				args.HashAggValsPtr[ai] = uintptr(unsafe.Pointer(&in.HashAggVals[ai][0]))
+			}
+			if len(in.HashAggCounts[ai]) > 0 {
+				args.HashAggCountsPtr[ai] = uintptr(unsafe.Pointer(&in.HashAggCounts[ai][0]))
+			}
 		}
 	}
 	if res.HashOverflow {

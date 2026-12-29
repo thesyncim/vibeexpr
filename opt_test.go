@@ -145,7 +145,7 @@ func TestOptAndPartialEvalDifferential50K(t *testing.T) {
 	allMatches := 0
 	inSetCollapsed := 0
 
-	for iter := range 10000 {
+	for iter := range scaleRaceIters(10000) {
 		p := genProgramWithInSet(rng)
 		vp, err := VerifyIR(p)
 		if err != nil {
