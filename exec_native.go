@@ -774,17 +774,39 @@ func (vp *VerifiedProgram) emitAndVerifyHost() ([]byte, []byte, CompileInfo, err
 		var raw []byte
 		var err error
 		if vp.CompressedColMask != 0 && hostHasASIMD() {
-			if _, compRaw, cerr := vp.EmitARM64CompressedNEON(); cerr == nil {
+			_, compRaw, cerr := vp.EmitARM64CompressedNEON()
+			_, fastRaw, ferr := vp.EmitARM64CompressedNEONNoNull()
+			if cerr == nil {
 				raw = compRaw
 				info.Native = true
 				info.PrimaryKernel = KernelARM64NEONNullable
 				info.FastKernel = KernelARM64NEON
 				info.HasFastKernel = true
 				info.CodeBytes = len(compRaw)
-				info.NoNullCodeBytes = len(compRaw)
 				info.VectorWidth = 2
 				info.Unroll = 2
+				if ferr == nil {
+					info.NoNullCodeBytes = len(fastRaw)
+					return raw, fastRaw, info, nil
+				}
+				info.NoNullCodeBytes = len(compRaw)
 				return raw, compRaw, info, nil
+			}
+			if ferr == nil {
+				// Nullable compressed NEON spilled, but no-null compressed NEON fits.
+				_, raw, err = vp.EmitARM64()
+				if err != nil {
+					return nil, nil, info, err
+				}
+				info.Native = true
+				info.PrimaryKernel = KernelARM64Scalar
+				info.FastKernel = KernelARM64NEON
+				info.HasFastKernel = true
+				info.CodeBytes = len(raw)
+				info.NoNullCodeBytes = len(fastRaw)
+				info.VectorWidth = 2
+				info.Unroll = 2
+				return raw, fastRaw, info, nil
 			}
 		}
 		if hostHasASIMD() {
