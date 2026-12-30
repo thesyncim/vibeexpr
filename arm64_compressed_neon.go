@@ -1000,10 +1000,6 @@ func tryPlanARM64CompressedNEON(p *Program, pinWidths, noNull bool) (*compNEONPl
 					return nil, err
 				}
 			}
-		} else if n.Op == OpColRefFOR {
-			if pl.forBase[i], err = allocVec(); err != nil {
-				return nil, err
-			}
 		}
 	}
 
@@ -1033,6 +1029,7 @@ func tryPlanARM64CompressedNEON(p *Program, pinWidths, noNull bool) (*compNEONPl
 	for r := range dynCount {
 		owner[r] = -1
 	}
+	maxDynUsed := int8(0)
 	takeDyn := func(nodeIdx int) (int8, error) {
 		for r := range dynCount {
 			if owner[r] >= 0 && lastUse[owner[r]] < nodeIdx {
@@ -1042,6 +1039,9 @@ func tryPlanARM64CompressedNEON(p *Program, pinWidths, noNull bool) (*compNEONPl
 		for r := range dynCount {
 			if owner[r] < 0 {
 				owner[r] = nodeIdx
+				if int8(r+1) > maxDynUsed {
+					maxDynUsed = int8(r + 1)
+				}
 				return nextVec + int8(r), nil
 			}
 		}
@@ -1063,6 +1063,16 @@ func tryPlanARM64CompressedNEON(p *Program, pinWidths, noNull bool) (*compNEONPl
 				return nil, err
 			}
 			pl.vNull[i] = nv
+		}
+	}
+
+	// Pin FOR base vectors only in genuinely spare registers so we never evict
+	// pinned width constants or cause dynamic register exhaustion.
+	spareVec := nextVec + maxDynUsed
+	for i, n := range p.Nodes {
+		if n.Op == OpColRefFOR && int(spareVec) < len(a64VecPool) {
+			pl.forBase[i] = spareVec
+			spareVec++
 		}
 	}
 
