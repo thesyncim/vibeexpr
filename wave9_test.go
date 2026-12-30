@@ -477,7 +477,7 @@ func TestStrView16ComposableParity(t *testing.T) {
 			if err != nil {
 				t.Fatalf("Compile op=%s tgt=%q: %v", op, tgt, err)
 			}
-			if !cp.IsNative() {
+			if NativeJITSupported() && !cp.IsNative() {
 				cp.Release()
 				t.Fatalf("expected native code for op=%s tgt=%q", op, tgt)
 			}
@@ -569,7 +569,7 @@ func TestStrView16ComposableParity(t *testing.T) {
 				t.Fatalf("Compile: %v", err)
 			}
 			defer cp.Release()
-			if !cp.IsNative() {
+			if NativeJITSupported() && !cp.IsNative() {
 				t.Fatalf("expected native execution, got %s", cp.Explain())
 			}
 
