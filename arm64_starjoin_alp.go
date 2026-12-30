@@ -7,16 +7,16 @@ import (
 // emitStarJoinOrALPNode emits ARM64 scalar code for the Phase 0-B star-join
 // and ALP opcodes: OpHashProbeSlotExists, OpHashProbeSlotI64, OpBloomProbe,
 // and OpColRefALP. Returns (false, nil) for any other opcode.
-func (a *a64Scalar) emitStarJoinOrALPNode(i int, n Node) (bool, error) {
+func (a *a64Scalar) emitStarJoinOrALPNode(i int, n Node, earlyExit *[]int) (bool, error) {
 	dst := a64TmpA
 	if a.loc[i] >= 0 {
 		dst = a64ValBase + uint32(a.loc[i])
 	}
 	switch n.Op {
 	case OpHashProbeSlotExists, OpHashProbeSlotI64:
-		return true, a.emitHashProbeSlot(i, n, dst)
+		return true, a.emitHashProbeSlot(i, n, dst, earlyExit)
 	case OpBloomProbe:
-		return true, a.emitBloomProbe(i, n, dst)
+		return true, a.emitBloomProbe(i, n, dst, earlyExit)
 	case OpColRefALP:
 		return true, a.emitALPColumn(i, n, dst)
 	default:
@@ -24,7 +24,7 @@ func (a *a64Scalar) emitStarJoinOrALPNode(i int, n Node) (bool, error) {
 	}
 }
 
-func (a *a64Scalar) emitHashProbeSlot(i int, n Node, dst uint32) error {
+func (a *a64Scalar) emitHashProbeSlot(i int, n Node, dst uint32, earlyExit *[]int) error {
 	slot := int(n.Imm)
 	if slot < 0 || slot >= MaxProbeTables {
 		return ErrInvalidIR
@@ -98,20 +98,27 @@ func (a *a64Scalar) emitHashProbeSlot(i int, n Node, dst uint32) error {
 
 	// Probe miss (empty occupancy slot or full-table exhaustion).
 	probeMiss := a.pos()
-	a.patchCBZ(missOccupied, a64TmpA, probeMiss)
-	a.ldrOff(a64TmpC, a64Args, offSpill)
-	a.ldrOff(a64NullLo, a64TmpC, saveNullLoOff)
-	a.ldrOff(a64NullHi, a64TmpC, saveNullHiOff)
-	a.movZ(dst, 0, 0)
-	a.spill(a.loc[i], dst)
-	if n.Op == OpHashProbeSlotI64 {
-		a.movZ(a64TmpA, 1, 0)
+	doneFromMiss := -1
+	if earlyExit != nil && n.Op == OpHashProbeSlotExists {
+		// Short-circuit: NULL/empty/miss/exhausted jump straight to nextRow (loopHead clears X6/X7).
+		*earlyExit = append(*earlyExit, isKeyNull, emptyTab, missOccupied, probeMiss)
+		a.b(0)
 	} else {
-		a.movZ(a64TmpA, 0, 0)
+		a.patchCBZ(missOccupied, a64TmpA, probeMiss)
+		a.ldrOff(a64TmpC, a64Args, offSpill)
+		a.ldrOff(a64NullLo, a64TmpC, saveNullLoOff)
+		a.ldrOff(a64NullHi, a64TmpC, saveNullHiOff)
+		a.movZ(dst, 0, 0)
+		a.spill(a.loc[i], dst)
+		if n.Op == OpHashProbeSlotI64 {
+			a.movZ(a64TmpA, 1, 0)
+		} else {
+			a.movZ(a64TmpA, 0, 0)
+		}
+		a.setNull(i, a64TmpA)
+		doneFromMiss = a.pos()
+		a.b(0)
 	}
-	a.setNull(i, a64TmpA)
-	doneFromMiss := a.pos()
-	a.b(0)
 
 	// Probe hit.
 	probeHit := a.pos()
@@ -128,6 +135,9 @@ func (a *a64Scalar) emitHashProbeSlot(i int, n Node, dst uint32) error {
 	a.ldrOff(a64NullHi, a64TmpC, saveNullHiOff)
 	a.movZ(a64TmpA, 0, 0)
 	a.setNull(i, a64TmpA)
+	if earlyExit != nil && n.Op == OpHashProbeSlotExists {
+		return nil
+	}
 	doneFromHit := a.pos()
 	a.b(0)
 
@@ -154,13 +164,15 @@ func (a *a64Scalar) emitHashProbeSlot(i int, n Node, dst uint32) error {
 	a.setNull(i, a64TmpA)
 
 	probeDone := a.pos()
-	a.patchB(doneFromMiss, probeDone)
+	if doneFromMiss >= 0 {
+		a.patchB(doneFromMiss, probeDone)
+	}
 	a.patchB(doneFromHit, probeDone)
 	a.patchB(doneFromEmpty, probeDone)
 	return nil
 }
 
-func (a *a64Scalar) emitBloomProbe(i int, n Node, dst uint32) error {
+func (a *a64Scalar) emitBloomProbe(i int, n Node, dst uint32, earlyExit *[]int) error {
 	slot := int(n.Imm)
 	if slot < 0 || slot >= MaxBlooms {
 		return ErrInvalidIR
@@ -237,6 +249,19 @@ func (a *a64Scalar) emitBloomProbe(i int, n Node, dst uint32) error {
 	a.setNull(i, a64TmpA)
 	doneFromHit := a.pos()
 	a.b(0)
+
+	if earlyExit != nil {
+		// Short-circuit: NULL key or any Bloom miss jumps directly to nextRow.
+		*earlyExit = append(*earlyExit, isKeyNull, missBranches[0], missBranches[1], missBranches[2], missBranches[3])
+		emptyPos := a.pos()
+		a.patchCBZ(emptyBloom, a64TmpB, emptyPos)
+		a.movZ(dst, 1, 0)
+		a.spill(a.loc[i], dst)
+		a.movZ(a64TmpA, 0, 0)
+		a.setNull(i, a64TmpA)
+		a.patchB(doneFromHit, a.pos())
+		return nil
+	}
 
 	// Miss.
 	missPos := a.pos()
@@ -366,8 +391,8 @@ func (a *a64Scalar) emitALPColumn(i int, n Node, dst uint32) error {
 // emitStarJoinNode emits one SSA node for EmitARM64StarJoin (handling the 4
 // Phase 0-B opcodes, float64 scalar ops, and delegating all int64/probe ops
 // to a64Scalar.emitNode).
-func (a *a64Scalar) emitStarJoinNode(i int, n Node) error {
-	if handled, err := a.emitStarJoinOrALPNode(i, n); handled || err != nil {
+func (a *a64Scalar) emitStarJoinNode(i int, n Node, earlyExit *[]int) error {
+	if handled, err := a.emitStarJoinOrALPNode(i, n, earlyExit); handled || err != nil {
 		return err
 	}
 	dst := a64TmpA
@@ -665,12 +690,18 @@ func (vp *VerifiedProgram) EmitARM64StarJoin() ([]uint32, []byte, error) {
 	a.cbz(a64Count, 0)
 	a.movZ(a64Row, 0, 0)
 
+	early := filterAndProbeEarlyExit(p)
+	var earlyExitJumps []int
 	loopHead := a.pos()
 	a.movZ(a64NullLo, 0, 0)
 	a.movZ(a64NullHi, 0, 0)
 
 	for i, n := range p.Nodes {
-		if err := a.emitStarJoinNode(i, n); err != nil {
+		var ee *[]int
+		if early[i] {
+			ee = &earlyExitJumps
+		}
+		if err := a.emitStarJoinNode(i, n, ee); err != nil {
 			return nil, nil, err
 		}
 	}
@@ -678,6 +709,19 @@ func (vp *VerifiedProgram) EmitARM64StarJoin() ([]uint32, []byte, error) {
 		return nil, nil, err
 	}
 
+	nextRow := a.pos()
+	for _, pc := range earlyExitJumps {
+		w := a.words[pc]
+		off := int32(nextRow - pc)
+		switch {
+		case w>>26 == 0b000101:
+			a.words[pc] = (w & 0xFC000000) | (uint32(off) & 0x03FFFFFF)
+		case (w>>24)&0x7F == 0b0110100 || (w>>24)&0x7F == 0b0110101:
+			a.words[pc] = (w & 0xFF00001F) | ((uint32(off) & 0x7FFFF) << 5)
+		default:
+			return nil, nil, ErrInvalidIR
+		}
+	}
 	a.addImm(a64Row, a64Row, 1)
 	a.cmp(a64Row, a64Count)
 	a.bCond(a64CondLT, loopHead-a.pos())
@@ -1058,7 +1102,7 @@ func (vp *VerifiedProgram) EmitARM64ALPNEON() ([]uint32, []byte, error) {
 	a.movZ(a64NullLo, 0, 0)
 	a.movZ(a64NullHi, 0, 0)
 	for i, n := range p.Nodes {
-		if err := a.emitStarJoinNode(i, n); err != nil {
+		if err := a.emitStarJoinNode(i, n, nil); err != nil {
 			return nil, nil, err
 		}
 	}
