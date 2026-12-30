@@ -99,6 +99,49 @@ func TestParseTimeMatchesPostgreSQL(t *testing.T) {
 		{"10:11:12+15:59", true, "10:11:12+15:59", nil},
 		{"10:11:12 Z", true, "10:11:12+00", nil},
 		{"10:11 UTC", true, "10:11:00+00", nil},
+		{"10:11 GMT", true, "10:11:00+00", nil},
+		{"10:11 UT", true, "10:11:00+00", nil},
+		{"10:11 UCT", true, "10:11:00+00", nil},
+		{"04:05:06 PST", true, "04:05:06-08", nil},
+		{"04:05:06 PDT", true, "04:05:06-07", nil},
+		{"04:05:06 pst", true, "04:05:06-08", nil},
+		{"04:05:06 PST", false, "04:05:06", nil},
+		{"00:01 PDT", true, "00:01:00-07", nil},
+		{"08:08 EDT", true, "08:08:00-04", nil},
+		{"08:08 EST", true, "08:08:00-05", nil},
+		{"08:08 CDT", true, "08:08:00-05", nil},
+		{"08:08 CST", true, "08:08:00-06", nil},
+		{"08:08 MDT", true, "08:08:00-06", nil},
+		{"08:08 MST", true, "08:08:00-07", nil},
+		{"08:08 AKST", true, "08:08:00-09", nil},
+		{"08:08 AKDT", true, "08:08:00-08", nil},
+		{"08:08 HST", true, "08:08:00-10", nil},
+		{"08:08 AST", true, "08:08:00-04", nil},
+		{"08:08 ADT", true, "08:08:00-03", nil},
+		{"08:08 NST", true, "08:08:00-03:30", nil},
+		{"08:08 NDT", true, "08:08:00-02:30", nil},
+		{"08:08 CET", true, "08:08:00+01", nil},
+		{"08:08 CEST", true, "08:08:00+02", nil},
+		{"08:08 EET", true, "08:08:00+02", nil},
+		{"08:08 EEST", true, "08:08:00+03", nil},
+		{"08:08 WET", true, "08:08:00+00", nil},
+		{"08:08 BST", true, "08:08:00+01", nil},
+		{"08:08 IST", true, "08:08:00+02", nil},
+		{"08:08 JST", true, "08:08:00+09", nil},
+		{"08:08 KST", true, "08:08:00+09", nil},
+		{"08:08 AEST", true, "08:08:00+10", nil},
+		{"08:08 AEDT", true, "08:08:00+11", nil},
+		{"08:08 ACST", true, "08:08:00+09:30", nil},
+		{"08:08 ACDT", true, "08:08:00+10:30", nil},
+		{"08:08 AWST", true, "08:08:00+08", nil},
+		{"08:08 NZST", true, "08:08:00+12", nil},
+		{"08:08 NZDT", true, "08:08:00+13", nil},
+		{"08:08 MET", true, "08:08:00+01", nil},
+		{"08:08 MEST", true, "08:08:00+02", nil},
+		{"11:59:59.99 PM PDT", true, "23:59:59.99-07", nil},
+		{"04:05:06 PST UTC", true, "", ErrDateTimeSyntax},
+		{"15:36:39 MSK", true, "", ErrDateTimeSyntax},
+		{"15:36:39 WEST", true, "", ErrDateTimeSyntax},
 		{"10:11:12+0530", true, "10:11:12+05:30", nil},
 		{"10:11:12-08:30:15", true, "10:11:12-08:30:15", nil},
 		{"10:11:12.5", true, "10:11:12.5+00", nil},
@@ -124,6 +167,13 @@ func TestParseTimeMatchesPostgreSQL(t *testing.T) {
 		if got := string(AppendTime(nil, us, zone, tc.withZone)); got != tc.want {
 			t.Errorf("ParseTime(%q) = %s, want %s", tc.in, got, tc.want)
 		}
+	}
+	if got := testing.AllocsPerRun(100, func() {
+		if _, _, err := ParseTime("04:05:06 PST", true, time.Time{}); err != nil {
+			t.Fatal(err)
+		}
+	}); got != 0 {
+		t.Errorf("ParseTime(tz abbrev) allocs = %v, want 0", got)
 	}
 }
 

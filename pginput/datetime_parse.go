@@ -148,7 +148,11 @@ func decodeDateTime(text string, preferTime bool) (dateTime, error) {
 			case equalFoldASCII(field, "yesterday"):
 				dt.relative, dt.relativeDays = true, -1
 			default:
-				return dt, ErrDateTimeSyntax
+				z, ok := lookupDefaultZoneOffset(field)
+				if !ok || dt.hasZone {
+					return dt, ErrDateTimeSyntax
+				}
+				dt.hasZone, dt.zone = true, z
 			}
 		default:
 			return dt, ErrDateTimeSyntax
@@ -495,6 +499,146 @@ func parseZoneOffset(s string) (int, error) {
 		z = -z
 	}
 	return z, nil
+}
+
+// lookupDefaultZoneOffset returns the fixed offset in seconds east of UTC for
+// standard abbreviations from PostgreSQL's src/timezone/tznames/Default.
+// Dynamic entries such as MSK (Europe/Moscow) and abbreviations absent from
+// Default such as WEST are intentionally omitted.
+func lookupDefaultZoneOffset(s string) (int, bool) {
+	switch len(s) {
+	case 2:
+		if equalFoldASCII(s, "ut") {
+			return 0, true
+		}
+	case 3:
+		switch s[0] | 0x20 {
+		case 'a':
+			if equalFoldASCII(s, "ast") {
+				return -14400, true
+			}
+			if equalFoldASCII(s, "adt") {
+				return -10800, true
+			}
+		case 'b':
+			if equalFoldASCII(s, "bst") {
+				return 3600, true
+			}
+		case 'c':
+			if equalFoldASCII(s, "cst") {
+				return -21600, true
+			}
+			if equalFoldASCII(s, "cdt") {
+				return -18000, true
+			}
+			if equalFoldASCII(s, "cet") {
+				return 3600, true
+			}
+		case 'e':
+			if equalFoldASCII(s, "est") {
+				return -18000, true
+			}
+			if equalFoldASCII(s, "edt") {
+				return -14400, true
+			}
+			if equalFoldASCII(s, "eet") {
+				return 7200, true
+			}
+		case 'h':
+			if equalFoldASCII(s, "hst") {
+				return -36000, true
+			}
+		case 'i':
+			if equalFoldASCII(s, "ist") {
+				return 7200, true // Israel Standard Time in PG Default
+			}
+		case 'j':
+			if equalFoldASCII(s, "jst") {
+				return 32400, true
+			}
+		case 'k':
+			if equalFoldASCII(s, "kst") {
+				return 32400, true
+			}
+		case 'm':
+			if equalFoldASCII(s, "mst") {
+				return -25200, true
+			}
+			if equalFoldASCII(s, "mdt") {
+				return -21600, true
+			}
+			if equalFoldASCII(s, "met") {
+				return 3600, true
+			}
+		case 'n':
+			if equalFoldASCII(s, "nst") {
+				return -12600, true
+			}
+			if equalFoldASCII(s, "ndt") {
+				return -9000, true
+			}
+		case 'p':
+			if equalFoldASCII(s, "pst") {
+				return -28800, true
+			}
+			if equalFoldASCII(s, "pdt") {
+				return -25200, true
+			}
+		case 'u':
+			if equalFoldASCII(s, "uct") {
+				return 0, true
+			}
+		case 'w':
+			if equalFoldASCII(s, "wet") {
+				return 0, true
+			}
+		}
+	case 4:
+		switch s[0] | 0x20 {
+		case 'a':
+			if equalFoldASCII(s, "akst") {
+				return -32400, true
+			}
+			if equalFoldASCII(s, "akdt") {
+				return -28800, true
+			}
+			if equalFoldASCII(s, "aest") {
+				return 36000, true
+			}
+			if equalFoldASCII(s, "aedt") {
+				return 39600, true
+			}
+			if equalFoldASCII(s, "acst") {
+				return 34200, true
+			}
+			if equalFoldASCII(s, "acdt") {
+				return 37800, true
+			}
+			if equalFoldASCII(s, "awst") {
+				return 28800, true
+			}
+		case 'c':
+			if equalFoldASCII(s, "cest") {
+				return 7200, true
+			}
+		case 'e':
+			if equalFoldASCII(s, "eest") {
+				return 10800, true
+			}
+		case 'm':
+			if equalFoldASCII(s, "mest") {
+				return 7200, true
+			}
+		case 'n':
+			if equalFoldASCII(s, "nzst") {
+				return 43200, true
+			}
+			if equalFoldASCII(s, "nzdt") {
+				return 46800, true
+			}
+		}
+	}
+	return 0, false
 }
 
 // monthNumber recognizes a full month name, its three-letter abbreviation,
