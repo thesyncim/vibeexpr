@@ -312,7 +312,7 @@ func (p *Program) verifyOpts(vp *VerifiedProgram, detailed, keepTypes bool, type
 				return fmt.Errorf("%w: node %d StrView16 target slot %d out of [0,%d)", ErrInvalidIR, i, n.Imm, MaxStrViewCols)
 			}
 			op := StrView16Op(n.Mask)
-			if op < StrOpEq || op > StrOpIsNotNull {
+			if op < StrOpEq || op > StrOpIContains {
 				if !detailed {
 					return ErrInvalidIR
 				}

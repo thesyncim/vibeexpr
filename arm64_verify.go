@@ -68,6 +68,8 @@ func VerifyARM64Code(words []uint32) error {
 	backBranches := 0
 	probeBackBranches := 0
 	probeCapSeen := false
+	strViewLenMask := uint16(0)
+	strViewBoundX4Valid := false
 	checkDst := func(pc int, rd uint32, allowXZRFlags bool) error {
 		if allowXZRFlags && rd == 31 {
 			return nil
@@ -191,6 +193,10 @@ func VerifyARM64Code(words []uint32) error {
 				ef.isMovPtr = true
 				ef.dst, ef.rn = rd, rm
 			} else {
+				if (w&0xFFE0FC00) == 0x9B007C00 && rd == a64TmpB &&
+					(((strViewLenMask & (1 << rn)) != 0) || ((strViewLenMask & (1 << rm)) != 0)) {
+					strViewBoundX4Valid = true
+				}
 				ef.clobMask = 1 << rd
 			}
 
@@ -263,6 +269,14 @@ func VerifyARM64Code(words []uint32) error {
 				} else {
 					if (off == offProbeCap || (off >= offProbeSlotCap && off < offBloomBlocksPtr && off%8 == 0)) && rd == a64TmpB {
 						probeCapSeen = true
+					}
+					if isStrViewTargetLenOffset(off) {
+						strViewLenMask |= 1 << rd
+					} else {
+						strViewLenMask &^= 1 << rd
+					}
+					if rd == a64TmpB {
+						strViewBoundX4Valid = false
 					}
 					ef.clobMask = 1 << rd
 				}
@@ -519,7 +533,21 @@ func VerifyARM64Code(words []uint32) error {
 				isUnrollLoop := pc >= 3 && words[pc-3] == 0x91001021 && words[pc-2] == 0x91000C23 && words[pc-1] == 0xEB02007F && (w&15) == a64CondLT
 				isProbeLoop := probeCapSeen && pc >= 2 && words[pc-2] == 0x910004A5 && words[pc-1] == 0xEB0400BF && (w&15) == a64CondLT
 				isStrViewLoop := pc >= 3 && isARM64StrViewLenLoad(words[pc-3]) && words[pc-2] == 0x910004A5 && words[pc-1] == 0xEB0400BF && (w&15) == a64CondLT
-				if isProbeLoop || isStrViewLoop {
+				isStrViewBoundLoop := strViewBoundX4Valid && pc >= 2 && target < pc-2 && words[pc-2] == 0x910004A5 && words[pc-1] == 0xEB0400BF && (w&15) == a64CondLT
+				if isStrViewBoundLoop {
+					for p := target; p < pc-2; p++ {
+						pe := effects[p]
+						wm := pe.clobMask
+						if pe.isPtrLoad || pe.isMovPtr || pe.isAddPtr {
+							wm |= 1 << pe.dst
+						}
+						if (wm & ((1 << a64TmpB) | (1 << a64TmpC))) != 0 {
+							isStrViewBoundLoop = false
+							break
+						}
+					}
+				}
+				if isProbeLoop || isStrViewLoop || isStrViewBoundLoop {
 					probeBackBranches++
 					if probeBackBranches > 32 {
 						return fmt.Errorf("%w: pc=%d too many probe backward branches", ErrVerifyRejected, pc)
@@ -549,6 +577,21 @@ func VerifyARM64Code(words []uint32) error {
 
 		default:
 			return fmt.Errorf("%w: pc=%d unrecognized ARM64 instruction %#08x", ErrVerifyRejected, pc, w)
+		}
+		if ef.isPtrLoad || ef.isMovPtr || ef.isAddPtr {
+			strViewLenMask &^= 1 << ef.dst
+			if ef.dst == a64TmpB {
+				strViewBoundX4Valid = false
+			}
+		} else if ef.clobMask != 0 {
+			isStrViewLenLoadInst := (w&0xFFC00000) == 0xF9400000 && rn == a64Args && isStrViewTargetLenOffset(((w>>10)&0xFFF)<<3)
+			isStrViewMulBound := (w&0xFFE0FC00) == 0x9B007C00 && rd == a64TmpB
+			if !isStrViewLenLoadInst {
+				strViewLenMask &^= ef.clobMask
+			}
+			if (ef.clobMask&(1<<a64TmpB)) != 0 && !isStrViewMulBound {
+				strViewBoundX4Valid = false
+			}
 		}
 		effects[pc] = ef
 	}

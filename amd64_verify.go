@@ -92,6 +92,8 @@ func VerifyAMD64Code(code []byte) error {
 	prevLoopAdd3 := -1
 	prevIncR10 := -1
 	rdxIsCap := false
+	rdxIsStrViewLen := false
+	rdxIsStrViewBound := false
 	var loopCmpsInline [4]int
 	validLoopCmps := loopCmpsInline[:0]
 	var probeCmpsInline [4]int
@@ -188,6 +190,8 @@ func VerifyAMD64Code(code []byte) error {
 			}
 			if rd == x64RDX {
 				rdxIsCap = false
+				rdxIsStrViewLen = false
+				rdxIsStrViewBound = false
 			}
 			insts = append(insts, x64Inst{pc: start, next: pos + 8, kind: x64KindClobberReg, dst: rd, clobMask: 1 << rd})
 			pos += 8
@@ -210,6 +214,8 @@ func VerifyAMD64Code(code []byte) error {
 				insts = append(insts, x64Inst{pc: start, next: pos, kind: x64KindClobberReg, dst: rd, clobMask: 1 << rd})
 				if rd == x64RDX {
 					rdxIsCap = false
+					rdxIsStrViewLen = false
+					rdxIsStrViewBound = false
 				}
 				continue
 			}
@@ -256,6 +262,8 @@ func VerifyAMD64Code(code []byte) error {
 				insts = append(insts, x64Inst{pc: start, next: pos, kind: x64KindDerefSIB, src: base, dst: reg, clobMask: 1 << reg})
 				if reg == x64RDX {
 					rdxIsCap = false
+					rdxIsStrViewLen = false
+					rdxIsStrViewBound = false
 				}
 				continue
 			}
@@ -278,6 +286,13 @@ func VerifyAMD64Code(code []byte) error {
 				return fmt.Errorf("%w: pc=%d forbidden 0F opcode %#02x", ErrVerifyRejected, start, op2)
 			}
 			if (clob & (1 << x64RDX)) != 0 {
+				if op2 == 0xAF && reg == x64RDX && rdxIsStrViewLen {
+					rdxIsStrViewBound = true
+					rdxIsStrViewLen = false
+				} else {
+					rdxIsStrViewLen = false
+					rdxIsStrViewBound = false
+				}
 				rdxIsCap = false
 			}
 			insts = append(insts, x64Inst{pc: start, next: pos, kind: x64KindClobberReg, clobMask: clob})
@@ -316,7 +331,7 @@ func VerifyAMD64Code(code []byte) error {
 			if op == 0x39 && rm == x64R9 && reg == x64R8 && prevLoopAdd3 == start-4 && prevLoopCopy == start-7 && prevLoopInc4 == start-11 {
 				validLoopCmps = append(validLoopCmps, start)
 			}
-			if op == 0x39 && rm == x64R10 && reg == x64RDX && prevIncR10 == start-4 && rdxIsCap {
+			if op == 0x39 && rm == x64R10 && reg == x64RDX && prevIncR10 == start-4 && (rdxIsCap || rdxIsStrViewBound) {
 				validProbeCmps = append(validProbeCmps, start)
 			}
 		case 0x83: // ADD rm, imm8 (1x or 4x loop step, +3 bound check, or R10 probe step)
@@ -455,11 +470,15 @@ func VerifyAMD64Code(code []byte) error {
 		}
 		if (inst.clobMask&(1<<x64RDX)) != 0 || (inst.kind == x64KindMovRR && inst.dst == x64RDX) || (inst.kind == x64KindAddRR && inst.dst == x64RDX) {
 			rdxIsCap = false
+			rdxIsStrViewLen = false
+			rdxIsStrViewBound = false
 		} else if inst.kind == x64KindLoadArgs && inst.dst == x64RDX {
 			disp := binary.LittleEndian.Uint32(code[pos-4 : pos])
+			rdxIsStrViewLen = isStrViewTargetLenOffset(disp)
+			rdxIsStrViewBound = false
 			rdxIsCap = disp == offProbeCap ||
 				(disp >= offProbeSlotCap && disp < offBloomBlocksPtr && disp%8 == 0) ||
-				isStrViewTargetLenOffset(disp)
+				rdxIsStrViewLen
 		}
 		inst.next = pos
 		insts = append(insts, inst)

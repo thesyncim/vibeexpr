@@ -16,6 +16,13 @@ type DynamicTopKConfig struct {
 	// MinMode selects ASC bottom-K (smallest scores) when true, or DESC
 	// top-K (largest scores) when false.
 	MinMode bool
+	// NullsFirst selects SQL NULLS FIRST when true, or SQL NULLS LAST (default)
+	// when false, matching both MinMode=true (ASC) and MinMode=false (DESC).
+	NullsFirst bool
+	// TieBreak is an optional secondary comparator invoked only when two rows
+	// tie on their primary score (or are both NULL). Returns <0 if rowA should
+	// rank ahead of rowB, >0 if behind, 0 if tied (lowest rowID wins).
+	TieBreak func(rowA, rowB int32) int
 	// MorselRows sets the number of rows scanned per morsel. Defaults to
 	// MorselRows (16384) when <= 0.
 	MorselRows int
@@ -38,6 +45,8 @@ type DynamicTopKStats struct {
 
 type topKScratch struct {
 	candIdx      []uint32
+	nullFlags    []bool
+	nullIdxs     []int32
 	pruneSrc     [MaxOps]Node
 	pruneNodes   [MaxOps]Node
 	shiftNull    [MaxCols][]uint64
@@ -67,8 +76,9 @@ func (sc *topKScratch) close() {
 }
 
 type topKPlanKey struct {
-	fp    uint64
-	isF64 bool
+	fp       uint64
+	isF64    bool
+	tieBreak bool
 }
 
 type topKSubPlan struct {
@@ -143,6 +153,7 @@ func NewDynamicTopKExecutor(cfg DynamicTopKConfig) (*DynamicTopKExecutor, error)
 		}
 	}
 	morselRows := cfg.MorselRows
+	k := cfg.K
 	e := &DynamicTopKExecutor{
 		cfg:       cfg,
 		cache:     cache,
@@ -152,7 +163,11 @@ func NewDynamicTopKExecutor(cfg DynamicTopKConfig) (*DynamicTopKExecutor, error)
 	}
 	e.pool = memlife.NewPool(
 		func() *topKScratch {
-			return &topKScratch{candIdx: make([]uint32, morselRows)}
+			return &topKScratch{
+				candIdx:   make([]uint32, morselRows),
+				nullFlags: make([]bool, k),
+				nullIdxs:  make([]int32, k),
+			}
 		},
 		func(s *topKScratch) bool { return s != nil },
 	)
@@ -212,10 +227,20 @@ func (e *DynamicTopKExecutor) zoneMapFor(mIdx int) (ZoneMap, bool) {
 func (e *DynamicTopKExecutor) acquireScratch(morselRows int) *topKScratch {
 	sc := e.pool.Get()
 	if sc == nil {
-		sc = &topKScratch{candIdx: make([]uint32, morselRows)}
+		sc = &topKScratch{
+			candIdx:   make([]uint32, morselRows),
+			nullFlags: make([]bool, e.cfg.K),
+			nullIdxs:  make([]int32, e.cfg.K),
+		}
 	}
 	if len(sc.candIdx) < morselRows {
 		sc.candIdx = make([]uint32, morselRows)
+	}
+	if len(sc.nullFlags) < e.cfg.K {
+		sc.nullFlags = make([]bool, e.cfg.K)
+	}
+	if len(sc.nullIdxs) < e.cfg.K {
+		sc.nullIdxs = make([]int32, e.cfg.K)
 	}
 	return sc
 }
@@ -242,7 +267,7 @@ func findFreeParamSlot(paramMask uint16) (int, bool) {
 //   - constIdx: index of the constant cutoff node inside pruneProg.Nodes
 //
 // Returns ok=false if adding the synthetic nodes would exceed MaxOps.
-func buildTopKSubProgs(scoreProg *Program, isF64, minMode bool, paramSlot int) (filtProg, pruneProg Program, constIdx int, ok bool) {
+func buildTopKSubProgs(scoreProg *Program, isF64, minMode, tieBreak bool, paramSlot int) (filtProg, pruneProg Program, constIdx int, ok bool) {
 	extra := 2
 	if scoreProg.FilterNode >= 0 {
 		extra = 3
@@ -258,16 +283,36 @@ func buildTopKSubProgs(scoreProg *Program, isF64, minMode bool, paramSlot int) (
 	if isF64 {
 		paramOp = OpParamF64
 		if minMode {
-			filtCmpOp, pruneCmpOp = OpF64Le, OpF64Lt
+			filtCmpOp = OpF64Le
+			if tieBreak {
+				pruneCmpOp = OpF64Le
+			} else {
+				pruneCmpOp = OpF64Lt
+			}
 		} else {
-			filtCmpOp, pruneCmpOp = OpF64Ge, OpF64Gt
+			filtCmpOp = OpF64Ge
+			if tieBreak {
+				pruneCmpOp = OpF64Ge
+			} else {
+				pruneCmpOp = OpF64Gt
+			}
 		}
 	} else {
 		paramOp = OpParamI64
 		if minMode {
-			filtCmpOp, pruneCmpOp = OpLe, OpLt
+			filtCmpOp = OpLe
+			if tieBreak {
+				pruneCmpOp = OpLe
+			} else {
+				pruneCmpOp = OpLt
+			}
 		} else {
-			filtCmpOp, pruneCmpOp = OpGe, OpGt
+			filtCmpOp = OpGe
+			if tieBreak {
+				pruneCmpOp = OpGe
+			} else {
+				pruneCmpOp = OpGt
+			}
 		}
 	}
 
@@ -556,18 +601,252 @@ func topKF64InsertMode(idxs []int32, scores []float64, k int, count *uint64, row
 }
 
 func evalSingleRowScore(nodes []Node, valIdx, filtIdx, r int, in *EvalInput, bitsetBits uint64, slotBits *[MaxBitsets]uint64, vals *[MaxOps]int64, nulls *[MaxOps]bool) (score int64, valid bool) {
+	score, isNull, pass := evalSingleRowScoreOrNull(nodes, valIdx, filtIdx, r, in, bitsetBits, slotBits, vals, nulls)
+	if !pass || isNull {
+		return 0, false
+	}
+	return score, true
+}
+
+func evalSingleRowScoreOrNull(nodes []Node, valIdx, filtIdx, r int, in *EvalInput, bitsetBits uint64, slotBits *[MaxBitsets]uint64, vals *[MaxOps]int64, nulls *[MaxOps]bool) (score int64, isNull, passFilter bool) {
 	wordIdx := r >> 6
 	bitMask := uint64(1) << (uint(r) & 63)
 	for i := range nodes {
 		evalNode(&nodes[i], i, r, wordIdx, bitMask, in, bitsetBits, slotBits, vals, nulls)
 	}
 	if filtIdx >= 0 && (nulls[filtIdx] || vals[filtIdx] == 0) {
-		return 0, false
+		return 0, false, false
 	}
 	if nulls[valIdx] {
-		return 0, false
+		return 0, true, true
 	}
-	return vals[valIdx], true
+	return vals[valIdx], false, true
+}
+
+func nullRowBetter(rowA, rowB int32, tieBreak func(int32, int32) int) bool {
+	if tieBreak != nil {
+		if cmp := tieBreak(rowA, rowB); cmp != 0 {
+			return cmp < 0
+		}
+	}
+	return rowA < rowB
+}
+
+func topKNullInsert(nullIdxs []int32, k int, count *int, rowID int32, tieBreak func(int32, int32) int) {
+	if k <= 0 {
+		return
+	}
+	worse := func(i, j int) bool {
+		return nullRowBetter(nullIdxs[j], nullIdxs[i], tieBreak)
+	}
+	n := *count
+	if n < k {
+		nullIdxs[n] = rowID
+		idx := n
+		for idx > 0 {
+			parent := (idx - 1) >> 1
+			if !worse(idx, parent) {
+				break
+			}
+			nullIdxs[idx], nullIdxs[parent] = nullIdxs[parent], nullIdxs[idx]
+			idx = parent
+		}
+		*count = n + 1
+		return
+	}
+	if !nullRowBetter(rowID, nullIdxs[0], tieBreak) {
+		return
+	}
+	nullIdxs[0] = rowID
+	idx := 0
+	for {
+		l := (idx << 1) + 1
+		if l >= k {
+			break
+		}
+		best := l
+		if r := l + 1; r < k && worse(r, l) {
+			best = r
+		}
+		if !worse(best, idx) {
+			break
+		}
+		nullIdxs[idx], nullIdxs[best] = nullIdxs[best], nullIdxs[idx]
+		idx = best
+	}
+}
+
+func rankBetterI64(rowA int32, scoreA int64, nullA bool, rowB int32, scoreB int64, nullB bool, minMode, nullsFirst bool, tieBreak func(int32, int32) int) bool {
+	if nullA != nullB {
+		if nullsFirst {
+			return nullA
+		}
+		return !nullA
+	}
+	if !nullA {
+		if minMode {
+			if scoreA != scoreB {
+				return scoreA < scoreB
+			}
+		} else if scoreA != scoreB {
+			return scoreA > scoreB
+		}
+	}
+	if tieBreak != nil {
+		if cmp := tieBreak(rowA, rowB); cmp != 0 {
+			return cmp < 0
+		}
+	}
+	return rowA < rowB
+}
+
+func rankBetterF64(rowA int32, scoreA float64, nullA bool, rowB int32, scoreB float64, nullB bool, minMode, nullsFirst bool, tieBreak func(int32, int32) int) bool {
+	if nullA != nullB {
+		if nullsFirst {
+			return nullA
+		}
+		return !nullA
+	}
+	if !nullA {
+		if minMode {
+			if scoreA != scoreB {
+				return scoreA < scoreB
+			}
+		} else if scoreA != scoreB {
+			return scoreA > scoreB
+		}
+	}
+	if tieBreak != nil {
+		if cmp := tieBreak(rowA, rowB); cmp != 0 {
+			return cmp < 0
+		}
+	}
+	return rowA < rowB
+}
+
+// topKI64InsertFull maintains an inline binary heap of Top-K int64 scores with
+// SQL NULLS FIRST / NULLS LAST ordering, optional secondary TieBreak comparator,
+// and deterministic lowest-rowID tie breaking.
+// Returns (cutoffChanged, newRootScore, newRootNull).
+func topKI64InsertFull(idxs []int32, scores []int64, nullFlags []bool, k int, count *uint64, rowID int32, score int64, isNull, minMode, nullsFirst bool, tieBreak func(int32, int32) int) (bool, int64, bool) {
+	if k <= 0 {
+		return false, 0, false
+	}
+	worse := func(i, j int) bool {
+		return rankBetterI64(idxs[j], scores[j], nullFlags[j], idxs[i], scores[i], nullFlags[i], minMode, nullsFirst, tieBreak)
+	}
+	n := int(*count)
+	if n < k {
+		idxs[n] = rowID
+		scores[n] = score
+		nullFlags[n] = isNull
+		idx := n
+		for idx > 0 {
+			parent := (idx - 1) >> 1
+			if !worse(idx, parent) {
+				break
+			}
+			idxs[idx], idxs[parent] = idxs[parent], idxs[idx]
+			scores[idx], scores[parent] = scores[parent], scores[idx]
+			nullFlags[idx], nullFlags[parent] = nullFlags[parent], nullFlags[idx]
+			idx = parent
+		}
+		*count = uint64(n + 1)
+		if n+1 == k {
+			return !nullFlags[0], scores[0], nullFlags[0]
+		}
+		return false, 0, false
+	}
+	if !rankBetterI64(rowID, score, isNull, idxs[0], scores[0], nullFlags[0], minMode, nullsFirst, tieBreak) {
+		return false, scores[0], nullFlags[0]
+	}
+	oldRootScore := scores[0]
+	oldRootNull := nullFlags[0]
+	idxs[0] = rowID
+	scores[0] = score
+	nullFlags[0] = isNull
+	idx := 0
+	for {
+		l := (idx << 1) + 1
+		if l >= k {
+			break
+		}
+		best := l
+		if r := l + 1; r < k && worse(r, l) {
+			best = r
+		}
+		if !worse(best, idx) {
+			break
+		}
+		idxs[idx], idxs[best] = idxs[best], idxs[idx]
+		scores[idx], scores[best] = scores[best], scores[idx]
+		nullFlags[idx], nullFlags[best] = nullFlags[best], nullFlags[idx]
+		idx = best
+	}
+	changed := nullFlags[0] != oldRootNull || (!nullFlags[0] && scores[0] != oldRootScore)
+	return changed, scores[0], nullFlags[0]
+}
+
+// topKF64InsertFull maintains an inline binary heap of Top-K float64 scores
+// (ignoring NaN) with SQL NULLS FIRST / NULLS LAST ordering, optional secondary
+// TieBreak comparator, and deterministic lowest-rowID tie breaking.
+func topKF64InsertFull(idxs []int32, scores []float64, nullFlags []bool, k int, count *uint64, rowID int32, score float64, isNull, minMode, nullsFirst bool, tieBreak func(int32, int32) int) (bool, float64, bool) {
+	if k <= 0 || (!isNull && math.IsNaN(score)) {
+		return false, 0, false
+	}
+	worse := func(i, j int) bool {
+		return rankBetterF64(idxs[j], scores[j], nullFlags[j], idxs[i], scores[i], nullFlags[i], minMode, nullsFirst, tieBreak)
+	}
+	n := int(*count)
+	if n < k {
+		idxs[n] = rowID
+		scores[n] = score
+		nullFlags[n] = isNull
+		idx := n
+		for idx > 0 {
+			parent := (idx - 1) >> 1
+			if !worse(idx, parent) {
+				break
+			}
+			idxs[idx], idxs[parent] = idxs[parent], idxs[idx]
+			scores[idx], scores[parent] = scores[parent], scores[idx]
+			nullFlags[idx], nullFlags[parent] = nullFlags[parent], nullFlags[idx]
+			idx = parent
+		}
+		*count = uint64(n + 1)
+		if n+1 == k {
+			return !nullFlags[0], scores[0], nullFlags[0]
+		}
+		return false, 0, false
+	}
+	if !rankBetterF64(rowID, score, isNull, idxs[0], scores[0], nullFlags[0], minMode, nullsFirst, tieBreak) {
+		return false, scores[0], nullFlags[0]
+	}
+	oldRootScore := scores[0]
+	oldRootNull := nullFlags[0]
+	idxs[0] = rowID
+	scores[0] = score
+	nullFlags[0] = isNull
+	idx := 0
+	for {
+		l := (idx << 1) + 1
+		if l >= k {
+			break
+		}
+		best := l
+		if r := l + 1; r < k && worse(r, l) {
+			best = r
+		}
+		if !worse(best, idx) {
+			break
+		}
+		idxs[idx], idxs[best] = idxs[best], idxs[idx]
+		scores[idx], scores[best] = scores[best], scores[idx]
+		nullFlags[idx], nullFlags[best] = nullFlags[best], nullFlags[idx]
+		idx = best
+	}
+	changed := nullFlags[0] != oldRootNull || (!nullFlags[0] && scores[0] != oldRootScore)
+	return changed, scores[0], nullFlags[0]
 }
 
 func initBitsetBounds(in *EvalInput) (uint64, [MaxBitsets]uint64) {
@@ -669,7 +948,7 @@ func (e *DynamicTopKExecutor) getOrBuildPlan(scoreProg *Program, isF64 bool) (to
 	if scoreProg.ValueNode < 0 || scoreProg.ValueNode >= len(scoreProg.Nodes) {
 		return topKSubPlan{}, ErrInvalidIR
 	}
-	key := topKPlanKey{fp: scoreProg.Fingerprint(), isF64: isF64}
+	key := topKPlanKey{fp: scoreProg.Fingerprint(), isF64: isF64, tieBreak: e.cfg.TieBreak != nil}
 	e.planMu.RLock()
 	plan, ok := e.plans[key]
 	e.planMu.RUnlock()
@@ -698,7 +977,7 @@ func (e *DynamicTopKExecutor) getOrBuildPlan(scoreProg *Program, isF64 bool) (to
 		}
 	}
 	if paramSlot, hasParamSlot := findFreeParamSlot(vpScore.ParamMask); hasParamSlot && e.cache != nil {
-		filtProg, pruneProg, cIdx, built := buildTopKSubProgs(scoreProg, isF64, e.cfg.MinMode, paramSlot)
+		filtProg, pruneProg, cIdx, built := buildTopKSubProgs(scoreProg, isF64, e.cfg.MinMode, e.cfg.TieBreak != nil, paramSlot)
 		if built {
 			if fvp, ferr := VerifyIR(&filtProg); ferr == nil {
 				if _, perr := VerifyIR(&pruneProg); perr == nil {
@@ -760,14 +1039,19 @@ func (e *DynamicTopKExecutor) EvalTopKI64(scoreProg *Program, in *EvalInput, out
 	}
 
 	minMode := e.cfg.MinMode
+	nullsFirst := e.cfg.NullsFirst
+	tieBreak := e.cfg.TieBreak
 	idxs := outIdx[:k]
 	scores := outScore[:k]
+	nullFlags := sc.nullFlags[:k]
+	nullIdxs := sc.nullIdxs[:k]
 	valIsBareCol := plan.valNode.Op == OpColRef
 	valColIdx := int(plan.valNode.Col)
 	hasFilter := scoreProg.FilterNode >= 0
 	bitsetBits, slotBits := initBitsetBounds(in)
 
 	var count uint64
+	var nullCount int
 	var cutoff int64
 	var hasCutoff bool
 	var morselsTotal, morselsSkipped, rowsScanned, rowsPassed, cutoffUpdates uint64
@@ -775,12 +1059,59 @@ func (e *DynamicTopKExecutor) EvalTopKI64(scoreProg *Program, in *EvalInput, out
 	var vals [MaxOps]int64
 	var nulls [MaxOps]bool
 
+	insertI64 := func(rowID int32, v int64, isNull bool) {
+		if isNull {
+			if !nullsFirst && int(count) == k {
+				return
+			}
+			rowsPassed++
+			topKNullInsert(nullIdxs, k, &nullCount, rowID, tieBreak)
+			return
+		}
+		if nullsFirst && nullCount == k {
+			return
+		}
+		rowsPassed++
+		var upd bool
+		var nc int64
+		if tieBreak == nil {
+			upd, nc = topKI64InsertMode(idxs, scores, k, &count, rowID, v, minMode)
+		} else {
+			// When inserting non-NULLs only into the primary heap, keep nullFlags zeroed.
+			nullFlags[0] = false
+			upd, nc, _ = topKI64InsertFull(idxs, scores, nullFlags, k, &count, rowID, v, false, minMode, false, tieBreak)
+		}
+		if int(count) == k {
+			if !nullsFirst {
+				nullCount = 0
+			}
+			if !hasCutoff || upd {
+				cutoff = nc
+				hasCutoff = true
+				cutoffUpdates++
+			}
+		}
+	}
+
+	// Ensure nullFlags is cleared when tieBreak != nil (primary heap holds only non-NULLs).
+	if tieBreak != nil {
+		clear(nullFlags)
+	}
+
 	for mStart, mIdx := 0, 0; mStart < in.RowCount; mStart, mIdx = mStart+morselRows, mIdx+1 {
 		mLen := min(morselRows, in.RowCount-mStart)
 		morselsTotal++
+		mRowBase := int32(in.RowBase + mStart)
 
-		// ZoneMap pruning via PartialEvalInto once heap is full.
-		if hasCutoff && plan.canFilter {
+		// Under NULLS FIRST with no TieBreak, once K NULLs are retained and all
+		// remaining rowIDs are higher than the worst retained NULL rowID, nothing can enter.
+		if nullsFirst && tieBreak == nil && nullCount == k && mRowBase >= nullIdxs[0] {
+			continue
+		}
+
+		// ZoneMap pruning via PartialEvalInto once heap holds K non-NULL entries.
+		// Disabled under NULLS FIRST because ZoneMaps do not prove zero NULLs.
+		if !nullsFirst && hasCutoff && plan.canFilter {
 			if zm, ok := e.zoneMapFor(mIdx); ok && len(zm.Cols) > 0 {
 				pruneVP.Program.Nodes[plan.pruneConstIdx].Imm = cutoff
 				_, status := PartialEvalInto(&pruneVP, zm.Cols, sc.pruneNodes[:0])
@@ -792,14 +1123,13 @@ func (e *DynamicTopKExecutor) EvalTopKI64(scoreProg *Program, in *EvalInput, out
 		}
 
 		rowsScanned += uint64(mLen)
-		mRowBase := int32(in.RowBase + mStart)
 		if err := sliceEvalMorsel(in, &mIn, mStart, mLen, scoreProg.NumCols, sc); err != nil {
 			return 0, 0, err
 		}
 
-		// Warmup morsel: fill the heap and tighten the initial cutoff across the
-		// full morsel before switching subsequent morsels to SIMD cutoff filtering.
-		if !hasCutoff {
+		// Warmup or NULLS-FIRST path: evaluate only origFilter via native warmupFiltVP
+		// (never drop NULL-score rows during native cutoff filtering).
+		if !hasCutoff || nullsFirst {
 			if hasFilter && plan.warmupFiltVP != nil {
 				var fRes EvalResult
 				if err := e.cache.EvalVerified(plan.warmupFiltVP, &mIn, &fRes); err != nil {
@@ -809,105 +1139,100 @@ func (e *DynamicTopKExecutor) EvalTopKI64(scoreProg *Program, in *EvalInput, out
 				if valIsBareCol {
 					col := mIn.Cols[valColIdx]
 					cNull := mIn.ColNulls[valColIdx]
-					hasNull := len(cNull) > 0
+					hasNull := (mIn.ColNoNullMask&(uint32(1)<<uint(valColIdx))) == 0 && len(cNull) > 0
 					for _, ci := range cands {
 						idx := int(ci)
-						if hasNull && (cNull[idx>>6]&(uint64(1)<<(uint(idx)&63))) != 0 {
-							continue
-						}
-						v := col[idx]
-						if hasCutoff {
-							if minMode {
-								if v > cutoff {
+						isNull := hasNull && (cNull[idx>>6]&(uint64(1)<<(uint(idx)&63))) != 0
+						var v int64
+						if !isNull {
+							v = col[idx]
+							if hasCutoff {
+								if nullsFirst && nullCount == k {
 									continue
 								}
-							} else if v < cutoff {
-								continue
+								if minMode {
+									if v > cutoff || (tieBreak == nil && v == cutoff && mRowBase+int32(idx) >= idxs[0]) {
+										continue
+									}
+								} else if v < cutoff || (tieBreak == nil && v == cutoff && mRowBase+int32(idx) >= idxs[0]) {
+									continue
+								}
 							}
 						}
-						rowsPassed++
-						if upd, nc := topKI64InsertMode(idxs, scores, k, &count, mRowBase+int32(idx), v, minMode); upd {
-							cutoff = nc
-							hasCutoff = true
-							cutoffUpdates++
-						}
+						insertI64(mRowBase+int32(idx), v, isNull)
 					}
 				} else {
 					for _, ci := range cands {
 						idx := int(ci)
-						s, ok := evalSingleRowScore(plan.valNodes, plan.valRoot, -1, idx, &mIn, bitsetBits, &slotBits, &vals, &nulls)
-						if !ok {
+						s, isNull, pass := evalSingleRowScoreOrNull(plan.valNodes, plan.valRoot, -1, idx, &mIn, bitsetBits, &slotBits, &vals, &nulls)
+						if !pass {
 							continue
 						}
-						if hasCutoff {
+						if !isNull && hasCutoff {
+							if nullsFirst && nullCount == k {
+								continue
+							}
 							if minMode {
-								if s > cutoff {
+								if s > cutoff || (tieBreak == nil && s == cutoff && mRowBase+int32(idx) >= idxs[0]) {
 									continue
 								}
-							} else if s < cutoff {
+							} else if s < cutoff || (tieBreak == nil && s == cutoff && mRowBase+int32(idx) >= idxs[0]) {
 								continue
 							}
 						}
-						rowsPassed++
-						if upd, nc := topKI64InsertMode(idxs, scores, k, &count, mRowBase+int32(idx), s, minMode); upd {
-							cutoff = nc
-							hasCutoff = true
-							cutoffUpdates++
-						}
+						insertI64(mRowBase+int32(idx), s, isNull)
 					}
 				}
 			} else if !hasFilter && valIsBareCol {
 				col := mIn.Cols[valColIdx]
 				cNull := mIn.ColNulls[valColIdx]
-				hasNull := len(cNull) > 0
+				hasNull := (mIn.ColNoNullMask&(uint32(1)<<uint(valColIdx))) == 0 && len(cNull) > 0
 				for r := range mLen {
-					if hasNull && (cNull[r>>6]&(uint64(1)<<(uint(r)&63))) != 0 {
-						continue
-					}
-					v := col[r]
-					if hasCutoff {
-						if minMode {
-							if v > cutoff {
+					isNull := hasNull && (cNull[r>>6]&(uint64(1)<<(uint(r)&63))) != 0
+					var v int64
+					if !isNull {
+						v = col[r]
+						if hasCutoff {
+							if nullsFirst && nullCount == k {
 								continue
 							}
-						} else if v < cutoff {
-							continue
+							if minMode {
+								if v > cutoff || (tieBreak == nil && v == cutoff && mRowBase+int32(r) >= idxs[0]) {
+									continue
+								}
+							} else if v < cutoff || (tieBreak == nil && v == cutoff && mRowBase+int32(r) >= idxs[0]) {
+								continue
+							}
 						}
 					}
-					rowsPassed++
-					if upd, nc := topKI64InsertMode(idxs, scores, k, &count, mRowBase+int32(r), v, minMode); upd {
-						cutoff = nc
-						hasCutoff = true
-						cutoffUpdates++
-					}
+					insertI64(mRowBase+int32(r), v, isNull)
 				}
 			} else {
 				for r := range mLen {
-					s, ok := evalSingleRowScore(scoreProg.Nodes, scoreProg.ValueNode, scoreProg.FilterNode, r, &mIn, bitsetBits, &slotBits, &vals, &nulls)
-					if !ok {
+					s, isNull, pass := evalSingleRowScoreOrNull(scoreProg.Nodes, scoreProg.ValueNode, scoreProg.FilterNode, r, &mIn, bitsetBits, &slotBits, &vals, &nulls)
+					if !pass {
 						continue
 					}
-					if hasCutoff {
+					if !isNull && hasCutoff {
+						if nullsFirst && nullCount == k {
+							continue
+						}
 						if minMode {
-							if s > cutoff {
+							if s > cutoff || (tieBreak == nil && s == cutoff && mRowBase+int32(r) >= idxs[0]) {
 								continue
 							}
-						} else if s < cutoff {
+						} else if s < cutoff || (tieBreak == nil && s == cutoff && mRowBase+int32(r) >= idxs[0]) {
 							continue
 						}
 					}
-					rowsPassed++
-					if upd, nc := topKI64InsertMode(idxs, scores, k, &count, mRowBase+int32(r), s, minMode); upd {
-						cutoff = nc
-						hasCutoff = true
-						cutoffUpdates++
-					}
+					insertI64(mRowBase+int32(r), s, isNull)
 				}
 			}
 			continue
 		}
 
-		// Fast path: filter morsel against live $cutoff via cached native kernel.
+		// Fast path (!nullsFirst && hasCutoff): heap holds K non-NULL entries, so
+		// native inclusive cutoff filter safely drops NULL and strictly-worse rows.
 		if plan.canFilter {
 			mIn.ParamsI64[plan.paramSlot] = cutoff
 			var fRes EvalResult
@@ -919,15 +1244,22 @@ func (e *DynamicTopKExecutor) EvalTopKI64(scoreProg *Program, in *EvalInput, out
 			if valIsBareCol {
 				col := mIn.Cols[valColIdx]
 				cNull := mIn.ColNulls[valColIdx]
-				hasNull := len(cNull) > 0
+				hasNull := (mIn.ColNoNullMask&(uint32(1)<<uint(valColIdx))) == 0 && len(cNull) > 0
 				for _, ci := range cands {
 					idx := int(ci)
 					if hasNull && (cNull[idx>>6]&(uint64(1)<<(uint(idx)&63))) != 0 {
 						continue
 					}
-					if upd, nc := topKI64InsertMode(idxs, scores, k, &count, mRowBase+int32(idx), col[idx], minMode); upd {
-						cutoff = nc
-						cutoffUpdates++
+					if tieBreak == nil {
+						if upd, nc := topKI64InsertMode(idxs, scores, k, &count, mRowBase+int32(idx), col[idx], minMode); upd {
+							cutoff = nc
+							cutoffUpdates++
+						}
+					} else {
+						if upd, nc, _ := topKI64InsertFull(idxs, scores, nullFlags, k, &count, mRowBase+int32(idx), col[idx], false, minMode, false, tieBreak); upd {
+							cutoff = nc
+							cutoffUpdates++
+						}
 					}
 				}
 			} else {
@@ -937,9 +1269,16 @@ func (e *DynamicTopKExecutor) EvalTopKI64(scoreProg *Program, in *EvalInput, out
 					if !ok {
 						continue
 					}
-					if upd, nc := topKI64InsertMode(idxs, scores, k, &count, mRowBase+int32(idx), s, minMode); upd {
-						cutoff = nc
-						cutoffUpdates++
+					if tieBreak == nil {
+						if upd, nc := topKI64InsertMode(idxs, scores, k, &count, mRowBase+int32(idx), s, minMode); upd {
+							cutoff = nc
+							cutoffUpdates++
+						}
+					} else {
+						if upd, nc, _ := topKI64InsertFull(idxs, scores, nullFlags, k, &count, mRowBase+int32(idx), s, false, minMode, false, tieBreak); upd {
+							cutoff = nc
+							cutoffUpdates++
+						}
 					}
 				}
 			}
@@ -950,7 +1289,7 @@ func (e *DynamicTopKExecutor) EvalTopKI64(scoreProg *Program, in *EvalInput, out
 		if !hasFilter && valIsBareCol {
 			col := mIn.Cols[valColIdx]
 			cNull := mIn.ColNulls[valColIdx]
-			hasNull := len(cNull) > 0
+			hasNull := (mIn.ColNoNullMask&(uint32(1)<<uint(valColIdx))) == 0 && len(cNull) > 0
 			for r := range mLen {
 				if hasNull && (cNull[r>>6]&(uint64(1)<<(uint(r)&63))) != 0 {
 					continue
@@ -964,9 +1303,16 @@ func (e *DynamicTopKExecutor) EvalTopKI64(scoreProg *Program, in *EvalInput, out
 					continue
 				}
 				rowsPassed++
-				if upd, nc := topKI64InsertMode(idxs, scores, k, &count, mRowBase+int32(r), v, minMode); upd {
-					cutoff = nc
-					cutoffUpdates++
+				if tieBreak == nil {
+					if upd, nc := topKI64InsertMode(idxs, scores, k, &count, mRowBase+int32(r), v, minMode); upd {
+						cutoff = nc
+						cutoffUpdates++
+					}
+				} else {
+					if upd, nc, _ := topKI64InsertFull(idxs, scores, nullFlags, k, &count, mRowBase+int32(r), v, false, minMode, false, tieBreak); upd {
+						cutoff = nc
+						cutoffUpdates++
+					}
 				}
 			}
 		} else {
@@ -983,11 +1329,35 @@ func (e *DynamicTopKExecutor) EvalTopKI64(scoreProg *Program, in *EvalInput, out
 					continue
 				}
 				rowsPassed++
-				if upd, nc := topKI64InsertMode(idxs, scores, k, &count, mRowBase+int32(r), s, minMode); upd {
-					cutoff = nc
-					cutoffUpdates++
+				if tieBreak == nil {
+					if upd, nc := topKI64InsertMode(idxs, scores, k, &count, mRowBase+int32(r), s, minMode); upd {
+						cutoff = nc
+						cutoffUpdates++
+					}
+				} else {
+					if upd, nc, _ := topKI64InsertFull(idxs, scores, nullFlags, k, &count, mRowBase+int32(r), s, false, minMode, false, tieBreak); upd {
+						cutoff = nc
+						cutoffUpdates++
+					}
 				}
 			}
+		}
+	}
+
+	// Merge retained NULL rows into the returned inline heap only when needed.
+	// When !nullsFirst and count == K, nullCount is 0 so the heap keeps exact
+	// EvalInterpreted slot order with zero post-processing.
+	if nullCount > 0 {
+		clear(nullFlags[:count])
+		for i := range nullCount {
+			topKI64InsertFull(idxs, scores, nullFlags, k, &count, nullIdxs[i], 0, true, minMode, nullsFirst, tieBreak)
+		}
+		if int(count) == k && !nullFlags[0] {
+			hasCutoff = true
+			cutoff = scores[0]
+		} else {
+			hasCutoff = false
+			cutoff = 0
 		}
 	}
 
@@ -998,6 +1368,8 @@ func (e *DynamicTopKExecutor) EvalTopKI64(scoreProg *Program, in *EvalInput, out
 	e.cutoffUpdates.Add(cutoffUpdates)
 	if hasCutoff {
 		cutoff = scores[0]
+	} else {
+		cutoff = 0
 	}
 	return int(count), cutoff, nil
 }
@@ -1044,14 +1416,19 @@ func (e *DynamicTopKExecutor) EvalTopKF64(scoreProg *Program, in *EvalInput, out
 	}
 
 	minMode := e.cfg.MinMode
+	nullsFirst := e.cfg.NullsFirst
+	tieBreak := e.cfg.TieBreak
 	idxs := outIdx[:k]
 	scores := outScore[:k]
+	nullFlags := sc.nullFlags[:k]
+	nullIdxs := sc.nullIdxs[:k]
 	valIsBareCol := plan.valNode.Op == OpF64ColRef
 	valColIdx := int(plan.valNode.Col)
 	hasFilter := scoreProg.FilterNode >= 0
 	bitsetBits, slotBits := initBitsetBounds(in)
 
 	var count uint64
+	var nullCount int
 	var cutoff float64
 	var hasCutoff bool
 	var morselsTotal, morselsSkipped, rowsScanned, rowsPassed, cutoffUpdates uint64
@@ -1059,12 +1436,54 @@ func (e *DynamicTopKExecutor) EvalTopKF64(scoreProg *Program, in *EvalInput, out
 	var vals [MaxOps]int64
 	var nulls [MaxOps]bool
 
+	insertF64 := func(rowID int32, v float64, isNull bool) {
+		if isNull {
+			if !nullsFirst && int(count) == k {
+				return
+			}
+			rowsPassed++
+			topKNullInsert(nullIdxs, k, &nullCount, rowID, tieBreak)
+			return
+		}
+		if math.IsNaN(v) || (nullsFirst && nullCount == k) {
+			return
+		}
+		rowsPassed++
+		var upd bool
+		var nc float64
+		if tieBreak == nil {
+			upd, nc = topKF64InsertMode(idxs, scores, k, &count, rowID, v, minMode)
+		} else {
+			nullFlags[0] = false
+			upd, nc, _ = topKF64InsertFull(idxs, scores, nullFlags, k, &count, rowID, v, false, minMode, false, tieBreak)
+		}
+		if int(count) == k {
+			if !nullsFirst {
+				nullCount = 0
+			}
+			if !hasCutoff || upd {
+				cutoff = nc
+				hasCutoff = true
+				cutoffUpdates++
+			}
+		}
+	}
+
+	if tieBreak != nil {
+		clear(nullFlags)
+	}
+
 	for mStart, mIdx := 0, 0; mStart < in.RowCount; mStart, mIdx = mStart+morselRows, mIdx+1 {
 		mLen := min(morselRows, in.RowCount-mStart)
 		morselsTotal++
+		mRowBase := int32(in.RowBase + mStart)
 
-		// ZoneMap pruning via PartialEvalInto once heap is full.
-		if hasCutoff && plan.canFilter {
+		if nullsFirst && tieBreak == nil && nullCount == k && mRowBase >= nullIdxs[0] {
+			continue
+		}
+
+		// ZoneMap pruning via PartialEvalInto once heap holds K non-NULL entries.
+		if !nullsFirst && hasCutoff && plan.canFilter {
 			if zm, ok := e.zoneMapFor(mIdx); ok && len(zm.Cols) > 0 {
 				pruneVP.Program.Nodes[plan.pruneConstIdx].Imm = int64(math.Float64bits(cutoff))
 				_, status := PartialEvalInto(&pruneVP, zm.Cols, sc.pruneNodes[:0])
@@ -1076,14 +1495,11 @@ func (e *DynamicTopKExecutor) EvalTopKF64(scoreProg *Program, in *EvalInput, out
 		}
 
 		rowsScanned += uint64(mLen)
-		mRowBase := int32(in.RowBase + mStart)
 		if err := sliceEvalMorsel(in, &mIn, mStart, mLen, scoreProg.NumCols, sc); err != nil {
 			return 0, 0, err
 		}
 
-		// Warmup morsel: fill the heap and tighten the initial cutoff across the
-		// full morsel before switching subsequent morsels to SIMD cutoff filtering.
-		if !hasCutoff {
+		if !hasCutoff || nullsFirst {
 			if hasFilter && plan.warmupFiltVP != nil {
 				var fRes EvalResult
 				if err := e.cache.EvalVerified(plan.warmupFiltVP, &mIn, &fRes); err != nil {
@@ -1093,119 +1509,119 @@ func (e *DynamicTopKExecutor) EvalTopKF64(scoreProg *Program, in *EvalInput, out
 				if valIsBareCol {
 					col := mIn.F64Cols[valColIdx]
 					cNull := mIn.ColNulls[valColIdx]
-					hasNull := len(cNull) > 0
+					hasNull := (mIn.ColNoNullMask&(uint32(1)<<uint(valColIdx))) == 0 && len(cNull) > 0
 					for _, ci := range cands {
 						idx := int(ci)
-						if hasNull && (cNull[idx>>6]&(uint64(1)<<(uint(idx)&63))) != 0 {
-							continue
-						}
-						v := col[idx]
-						if math.IsNaN(v) {
-							continue
-						}
-						if hasCutoff {
-							if minMode {
-								if !(v <= cutoff) {
-									continue
-								}
-							} else if !(v >= cutoff) {
+						isNull := hasNull && (cNull[idx>>6]&(uint64(1)<<(uint(idx)&63))) != 0
+						var v float64
+						if !isNull {
+							v = col[idx]
+							if math.IsNaN(v) {
 								continue
 							}
+							if hasCutoff {
+								if nullsFirst && nullCount == k {
+									continue
+								}
+								if minMode {
+									if !(v <= cutoff) || (tieBreak == nil && v == cutoff && mRowBase+int32(idx) >= idxs[0]) {
+										continue
+									}
+								} else if !(v >= cutoff) || (tieBreak == nil && v == cutoff && mRowBase+int32(idx) >= idxs[0]) {
+									continue
+								}
+							}
 						}
-						rowsPassed++
-						if upd, nc := topKF64InsertMode(idxs, scores, k, &count, mRowBase+int32(idx), v, minMode); upd {
-							cutoff = nc
-							hasCutoff = true
-							cutoffUpdates++
-						}
+						insertF64(mRowBase+int32(idx), v, isNull)
 					}
 				} else {
 					for _, ci := range cands {
 						idx := int(ci)
-						bitsVal, ok := evalSingleRowScore(plan.valNodes, plan.valRoot, -1, idx, &mIn, bitsetBits, &slotBits, &vals, &nulls)
-						if !ok {
+						bitsVal, isNull, pass := evalSingleRowScoreOrNull(plan.valNodes, plan.valRoot, -1, idx, &mIn, bitsetBits, &slotBits, &vals, &nulls)
+						if !pass {
 							continue
 						}
-						v := math.Float64frombits(uint64(bitsVal))
-						if math.IsNaN(v) {
-							continue
-						}
-						if hasCutoff {
-							if minMode {
-								if !(v <= cutoff) {
-									continue
-								}
-							} else if !(v >= cutoff) {
+						var v float64
+						if !isNull {
+							v = math.Float64frombits(uint64(bitsVal))
+							if math.IsNaN(v) {
 								continue
 							}
+							if hasCutoff {
+								if nullsFirst && nullCount == k {
+									continue
+								}
+								if minMode {
+									if !(v <= cutoff) || (tieBreak == nil && v == cutoff && mRowBase+int32(idx) >= idxs[0]) {
+										continue
+									}
+								} else if !(v >= cutoff) || (tieBreak == nil && v == cutoff && mRowBase+int32(idx) >= idxs[0]) {
+									continue
+								}
+							}
 						}
-						rowsPassed++
-						if upd, nc := topKF64InsertMode(idxs, scores, k, &count, mRowBase+int32(idx), v, minMode); upd {
-							cutoff = nc
-							hasCutoff = true
-							cutoffUpdates++
-						}
+						insertF64(mRowBase+int32(idx), v, isNull)
 					}
 				}
 			} else if !hasFilter && valIsBareCol {
 				col := mIn.F64Cols[valColIdx]
 				cNull := mIn.ColNulls[valColIdx]
-				hasNull := len(cNull) > 0
+				hasNull := (mIn.ColNoNullMask&(uint32(1)<<uint(valColIdx))) == 0 && len(cNull) > 0
 				for r := range mLen {
-					if hasNull && (cNull[r>>6]&(uint64(1)<<(uint(r)&63))) != 0 {
-						continue
-					}
-					v := col[r]
-					if math.IsNaN(v) {
-						continue
-					}
-					if hasCutoff {
-						if minMode {
-							if !(v <= cutoff) {
-								continue
-							}
-						} else if !(v >= cutoff) {
+					isNull := hasNull && (cNull[r>>6]&(uint64(1)<<(uint(r)&63))) != 0
+					var v float64
+					if !isNull {
+						v = col[r]
+						if math.IsNaN(v) {
 							continue
 						}
+						if hasCutoff {
+							if nullsFirst && nullCount == k {
+								continue
+							}
+							if minMode {
+								if !(v <= cutoff) || (tieBreak == nil && v == cutoff && mRowBase+int32(r) >= idxs[0]) {
+									continue
+								}
+							} else if !(v >= cutoff) || (tieBreak == nil && v == cutoff && mRowBase+int32(r) >= idxs[0]) {
+								continue
+							}
+						}
 					}
-					rowsPassed++
-					if upd, nc := topKF64InsertMode(idxs, scores, k, &count, mRowBase+int32(r), v, minMode); upd {
-						cutoff = nc
-						hasCutoff = true
-						cutoffUpdates++
-					}
+					insertF64(mRowBase+int32(r), v, isNull)
 				}
 			} else {
 				for r := range mLen {
-					bitsVal, ok := evalSingleRowScore(scoreProg.Nodes, scoreProg.ValueNode, scoreProg.FilterNode, r, &mIn, bitsetBits, &slotBits, &vals, &nulls)
-					if !ok {
+					bitsVal, isNull, pass := evalSingleRowScoreOrNull(scoreProg.Nodes, scoreProg.ValueNode, scoreProg.FilterNode, r, &mIn, bitsetBits, &slotBits, &vals, &nulls)
+					if !pass {
 						continue
 					}
-					v := math.Float64frombits(uint64(bitsVal))
-					if math.IsNaN(v) {
-						continue
-					}
-					if hasCutoff {
-						if minMode {
-							if !(v <= cutoff) {
-								continue
-							}
-						} else if !(v >= cutoff) {
+					var v float64
+					if !isNull {
+						v = math.Float64frombits(uint64(bitsVal))
+						if math.IsNaN(v) {
 							continue
 						}
+						if hasCutoff {
+							if nullsFirst && nullCount == k {
+								continue
+							}
+							if minMode {
+								if !(v <= cutoff) || (tieBreak == nil && v == cutoff && mRowBase+int32(r) >= idxs[0]) {
+									continue
+								}
+							} else if !(v >= cutoff) || (tieBreak == nil && v == cutoff && mRowBase+int32(r) >= idxs[0]) {
+								continue
+							}
+						}
 					}
-					rowsPassed++
-					if upd, nc := topKF64InsertMode(idxs, scores, k, &count, mRowBase+int32(r), v, minMode); upd {
-						cutoff = nc
-						hasCutoff = true
-						cutoffUpdates++
-					}
+					insertF64(mRowBase+int32(r), v, isNull)
 				}
 			}
 			continue
 		}
 
-		// Fast path: filter morsel against live $cutoff via cached native kernel.
+		// Fast path (!nullsFirst && hasCutoff).
 		if plan.canFilter {
 			mIn.ParamsF64[plan.paramSlot] = cutoff
 			var fRes EvalResult
@@ -1217,7 +1633,7 @@ func (e *DynamicTopKExecutor) EvalTopKF64(scoreProg *Program, in *EvalInput, out
 			if valIsBareCol {
 				col := mIn.F64Cols[valColIdx]
 				cNull := mIn.ColNulls[valColIdx]
-				hasNull := len(cNull) > 0
+				hasNull := (mIn.ColNoNullMask&(uint32(1)<<uint(valColIdx))) == 0 && len(cNull) > 0
 				for _, ci := range cands {
 					idx := int(ci)
 					if hasNull && (cNull[idx>>6]&(uint64(1)<<(uint(idx)&63))) != 0 {
@@ -1227,9 +1643,16 @@ func (e *DynamicTopKExecutor) EvalTopKF64(scoreProg *Program, in *EvalInput, out
 					if math.IsNaN(v) {
 						continue
 					}
-					if upd, nc := topKF64InsertMode(idxs, scores, k, &count, mRowBase+int32(idx), v, minMode); upd {
-						cutoff = nc
-						cutoffUpdates++
+					if tieBreak == nil {
+						if upd, nc := topKF64InsertMode(idxs, scores, k, &count, mRowBase+int32(idx), v, minMode); upd {
+							cutoff = nc
+							cutoffUpdates++
+						}
+					} else {
+						if upd, nc, _ := topKF64InsertFull(idxs, scores, nullFlags, k, &count, mRowBase+int32(idx), v, false, minMode, false, tieBreak); upd {
+							cutoff = nc
+							cutoffUpdates++
+						}
 					}
 				}
 			} else {
@@ -1243,9 +1666,16 @@ func (e *DynamicTopKExecutor) EvalTopKF64(scoreProg *Program, in *EvalInput, out
 					if math.IsNaN(v) {
 						continue
 					}
-					if upd, nc := topKF64InsertMode(idxs, scores, k, &count, mRowBase+int32(idx), v, minMode); upd {
-						cutoff = nc
-						cutoffUpdates++
+					if tieBreak == nil {
+						if upd, nc := topKF64InsertMode(idxs, scores, k, &count, mRowBase+int32(idx), v, minMode); upd {
+							cutoff = nc
+							cutoffUpdates++
+						}
+					} else {
+						if upd, nc, _ := topKF64InsertFull(idxs, scores, nullFlags, k, &count, mRowBase+int32(idx), v, false, minMode, false, tieBreak); upd {
+							cutoff = nc
+							cutoffUpdates++
+						}
 					}
 				}
 			}
@@ -1256,7 +1686,7 @@ func (e *DynamicTopKExecutor) EvalTopKF64(scoreProg *Program, in *EvalInput, out
 		if !hasFilter && valIsBareCol {
 			col := mIn.F64Cols[valColIdx]
 			cNull := mIn.ColNulls[valColIdx]
-			hasNull := len(cNull) > 0
+			hasNull := (mIn.ColNoNullMask&(uint32(1)<<uint(valColIdx))) == 0 && len(cNull) > 0
 			for r := range mLen {
 				if hasNull && (cNull[r>>6]&(uint64(1)<<(uint(r)&63))) != 0 {
 					continue
@@ -1273,9 +1703,16 @@ func (e *DynamicTopKExecutor) EvalTopKF64(scoreProg *Program, in *EvalInput, out
 					continue
 				}
 				rowsPassed++
-				if upd, nc := topKF64InsertMode(idxs, scores, k, &count, mRowBase+int32(r), v, minMode); upd {
-					cutoff = nc
-					cutoffUpdates++
+				if tieBreak == nil {
+					if upd, nc := topKF64InsertMode(idxs, scores, k, &count, mRowBase+int32(r), v, minMode); upd {
+						cutoff = nc
+						cutoffUpdates++
+					}
+				} else {
+					if upd, nc, _ := topKF64InsertFull(idxs, scores, nullFlags, k, &count, mRowBase+int32(r), v, false, minMode, false, tieBreak); upd {
+						cutoff = nc
+						cutoffUpdates++
+					}
 				}
 			}
 		} else {
@@ -1296,11 +1733,32 @@ func (e *DynamicTopKExecutor) EvalTopKF64(scoreProg *Program, in *EvalInput, out
 					continue
 				}
 				rowsPassed++
-				if upd, nc := topKF64InsertMode(idxs, scores, k, &count, mRowBase+int32(r), v, minMode); upd {
-					cutoff = nc
-					cutoffUpdates++
+				if tieBreak == nil {
+					if upd, nc := topKF64InsertMode(idxs, scores, k, &count, mRowBase+int32(r), v, minMode); upd {
+						cutoff = nc
+						cutoffUpdates++
+					}
+				} else {
+					if upd, nc, _ := topKF64InsertFull(idxs, scores, nullFlags, k, &count, mRowBase+int32(r), v, false, minMode, false, tieBreak); upd {
+						cutoff = nc
+						cutoffUpdates++
+					}
 				}
 			}
+		}
+	}
+
+	if nullCount > 0 {
+		clear(nullFlags[:count])
+		for i := range nullCount {
+			topKF64InsertFull(idxs, scores, nullFlags, k, &count, nullIdxs[i], 0, true, minMode, nullsFirst, tieBreak)
+		}
+		if int(count) == k && !nullFlags[0] {
+			hasCutoff = true
+			cutoff = scores[0]
+		} else {
+			hasCutoff = false
+			cutoff = 0
 		}
 	}
 
@@ -1311,6 +1769,8 @@ func (e *DynamicTopKExecutor) EvalTopKF64(scoreProg *Program, in *EvalInput, out
 	e.cutoffUpdates.Add(cutoffUpdates)
 	if hasCutoff {
 		cutoff = scores[0]
+	} else {
+		cutoff = 0
 	}
 	return int(count), cutoff, nil
 }

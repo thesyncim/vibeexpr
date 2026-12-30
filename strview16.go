@@ -163,6 +163,10 @@ const (
 	StrOpPrefix
 	StrOpIsNull
 	StrOpIsNotNull
+	StrOpIEq
+	StrOpIPrefix
+	StrOpContains
+	StrOpIContains
 )
 
 // String returns the human-readable name of op.
@@ -188,6 +192,14 @@ func (op StrView16Op) String() string {
 		return "IsNull"
 	case StrOpIsNotNull:
 		return "IsNotNull"
+	case StrOpIEq:
+		return "IEq"
+	case StrOpIPrefix:
+		return "IPrefix"
+	case StrOpContains:
+		return "Contains"
+	case StrOpIContains:
+		return "IContains"
 	default:
 		return fmt.Sprintf("StrView16Op(%d)", op)
 	}
@@ -257,7 +269,7 @@ const (
 // ValidateStrView16Query verifies that q specifies a supported opcode and sink.
 func ValidateStrView16Query(q StrView16Query) error {
 	switch q.Op {
-	case StrOpEq, StrOpNe, StrOpLt, StrOpLe, StrOpGt, StrOpGe, StrOpPrefix, StrOpIsNull, StrOpIsNotNull:
+	case StrOpEq, StrOpNe, StrOpLt, StrOpLe, StrOpGt, StrOpGe, StrOpPrefix, StrOpIsNull, StrOpIsNotNull, StrOpIEq, StrOpIPrefix, StrOpContains, StrOpIContains:
 	default:
 		return fmt.Errorf("%w: unsupported StrView16 op %s", ErrInvalidIR, q.Op)
 	}
@@ -298,6 +310,91 @@ func CheckStrView16Bounds(q StrView16Query, in *StrView16Input) error {
 		}
 	}
 	return nil
+}
+
+// asciiLowerByte folds ASCII 'A'..'Z' to 'a'..'z'; all other bytes (including
+// non-ASCII 0x80..0xFF) are returned unchanged.
+func asciiLowerByte(b byte) byte {
+	if b >= 'A' && b <= 'Z' {
+		return b | 0x20
+	}
+	return b
+}
+
+// inlineByte extracts byte idx (0..11) from an inline StringView16 (Prefix/Tail BE).
+func inlineByte(prefix uint32, tail uint64, idx uint64) byte {
+	if idx < 4 {
+		return byte(prefix >> uint((3-idx)*8))
+	}
+	return byte(tail >> uint((11-idx)*8))
+}
+
+func inlineEqualCI(rPrefix, tPrefix uint32, rTail, tTail, n uint64) bool {
+	for i := range n {
+		if asciiLowerByte(inlineByte(rPrefix, rTail, i)) != asciiLowerByte(inlineByte(tPrefix, tTail, i)) {
+			return false
+		}
+	}
+	return true
+}
+
+func inlineContains(rPrefix uint32, rTail, rLen uint64, target []byte, ci bool) bool {
+	tLen := uint64(len(target))
+	if tLen == 0 {
+		return true
+	}
+	if rLen < tLen {
+		return false
+	}
+	maxStart := rLen - tLen
+	for pos := uint64(0); pos <= maxStart; pos++ {
+		matched := true
+		for j := range tLen {
+			hb := inlineByte(rPrefix, rTail, pos+j)
+			nb := target[j]
+			if ci {
+				hb = asciiLowerByte(hb)
+				nb = asciiLowerByte(nb)
+			}
+			if hb != nb {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
+}
+
+func arenaContains(hay, needle []byte, ci bool) bool {
+	if len(needle) == 0 {
+		return true
+	}
+	if len(hay) < len(needle) {
+		return false
+	}
+	maxStart := len(hay) - len(needle)
+	for pos := 0; pos <= maxStart; pos++ {
+		matched := true
+		for j := range len(needle) {
+			hb := hay[pos+j]
+			nb := needle[j]
+			if ci {
+				hb = asciiLowerByte(hb)
+				nb = asciiLowerByte(nb)
+			}
+			if hb != nb {
+				matched = false
+				break
+			}
+		}
+		if matched {
+			return true
+		}
+	}
+	return false
 }
 
 // EvalStrView16Fallback evaluates q over in in pure Go with zero allocations.
@@ -509,6 +606,72 @@ func EvalStrView16Fallback(q StrView16Query, in *StrView16Input, res *EvalResult
 					}
 				}
 			}
+
+		case StrOpIEq:
+			if rLen == targetLen {
+				if targetLen == 0 {
+					match = 1
+				} else if rLen <= StringView16MaxInline {
+					if inlineEqualCI(v.Prefix, targetPrefixU32, rTail, targetTail, targetLen) {
+						match = 1
+					}
+				} else {
+					if rTail > arenaLen || rLen > arenaLen-rTail {
+						res.Count = outCount
+						return ErrBounds
+					}
+					match = 1
+					for i := range targetLen {
+						if asciiLowerByte(arena[rTail+i]) != asciiLowerByte(target[i]) {
+							match = 0
+							break
+						}
+					}
+				}
+			}
+
+		case StrOpIPrefix:
+			if rLen >= targetLen {
+				if targetLen == 0 {
+					match = 1
+				} else if rLen <= StringView16MaxInline {
+					if inlineEqualCI(v.Prefix, targetPrefixU32, rTail, targetTail, targetLen) {
+						match = 1
+					}
+				} else {
+					if rTail > arenaLen || rLen > arenaLen-rTail {
+						res.Count = outCount
+						return ErrBounds
+					}
+					match = 1
+					for i := range targetLen {
+						if asciiLowerByte(arena[rTail+i]) != asciiLowerByte(target[i]) {
+							match = 0
+							break
+						}
+					}
+				}
+			}
+
+		case StrOpContains, StrOpIContains:
+			ci := q.Op == StrOpIContains
+			if rLen >= targetLen {
+				if targetLen == 0 {
+					match = 1
+				} else if rLen <= StringView16MaxInline {
+					if inlineContains(v.Prefix, rTail, rLen, target, ci) {
+						match = 1
+					}
+				} else {
+					if rTail > arenaLen || rLen > arenaLen-rTail {
+						res.Count = outCount
+						return ErrBounds
+					}
+					if arenaContains(arena[rTail:rTail+rLen], target, ci) {
+						match = 1
+					}
+				}
+			}
 		}
 
 		switch q.Sink {
@@ -655,6 +818,62 @@ func evalStrView16Node(v StringView16, arena, target []byte, op StrView16Op) (ma
 			}
 		}
 		return true, false
+
+	case StrOpIEq:
+		if rLen != targetLen {
+			return false, false
+		}
+		if targetLen == 0 {
+			return true, false
+		}
+		if rLen <= StringView16MaxInline {
+			return inlineEqualCI(v.Prefix, targetPrefixU32, rTail, targetTail, targetLen), false
+		}
+		if rTail > arenaLen || rLen > arenaLen-rTail {
+			return false, true
+		}
+		for i := range targetLen {
+			if asciiLowerByte(arena[rTail+i]) != asciiLowerByte(target[i]) {
+				return false, false
+			}
+		}
+		return true, false
+
+	case StrOpIPrefix:
+		if rLen < targetLen {
+			return false, false
+		}
+		if targetLen == 0 {
+			return true, false
+		}
+		if rLen <= StringView16MaxInline {
+			return inlineEqualCI(v.Prefix, targetPrefixU32, rTail, targetTail, targetLen), false
+		}
+		if rTail > arenaLen || rLen > arenaLen-rTail {
+			return false, true
+		}
+		for i := range targetLen {
+			if asciiLowerByte(arena[rTail+i]) != asciiLowerByte(target[i]) {
+				return false, false
+			}
+		}
+		return true, false
+
+	case StrOpContains, StrOpIContains:
+		ci := op == StrOpIContains
+		if rLen < targetLen {
+			return false, false
+		}
+		if targetLen == 0 {
+			return true, false
+		}
+		if rLen <= StringView16MaxInline {
+			return inlineContains(v.Prefix, rTail, rLen, target, ci), false
+		}
+		if rTail > arenaLen || rLen > arenaLen-rTail {
+			return false, true
+		}
+		return arenaContains(arena[rTail:rTail+rLen], target, ci), false
 	}
 	return false, true
 }

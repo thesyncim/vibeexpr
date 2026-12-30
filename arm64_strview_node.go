@@ -19,7 +19,7 @@ func (a *a64Asm) emitStrView16Cmp(i int, n Node) error {
 	c := uint32(n.Col)
 	t := uint32(n.Imm)
 	op := StrView16Op(n.Mask)
-	if int(c) >= MaxStrViewCols || int(t) >= MaxStrViewCols || op < StrOpEq || op > StrOpIsNotNull {
+	if int(c) >= MaxStrViewCols || int(t) >= MaxStrViewCols || op < StrOpEq || op > StrOpIContains {
 		return ErrInvalidIR
 	}
 
@@ -399,6 +399,292 @@ func (a *a64Asm) emitStrView16Cmp(i int, n Node) error {
 		a.patchBCond(tooShort, a64CondCC, missPos)
 		a.patchBCond(nePfx, a64CondNE, missPos)
 		a.patchBCond(neByte, a64CondNE, missPos)
+		a.movZ(a64TmpA, 0, 0)
+
+	case StrOpIEq:
+		a.ldrOff(a64TmpA, a64Args, tgtLenOff)
+		a.cmp(a64NullLo, a64TmpA)
+		neLen := a.pos()
+		a.bCond(a64CondNE, 0)
+
+		emptyEq := a.pos()
+		a.cbz(a64TmpA, 0)
+
+		a.cmpImm(a64NullLo, StringView16MaxInline)
+		goArena := a.pos()
+		a.bCond(a64CondHI, 0)
+
+		// Inline ASCII case-insensitive equality (1 <= rowLen == tgtLen <= 12).
+		// X4 = rowPrefix, X6 = rowLen, X7 = spill base.
+		a.swarLower64(a64NullLo, a64TmpB, a64TmpA, a64TmpC)
+		a.ldrOff(a64TmpA, a64Args, tgtPfxOff)
+		a.swarLower64(a64TmpB, a64TmpA, a64NullHi, a64TmpC)
+		a.cmp(a64NullLo, a64TmpB)
+		nePfx := a.pos()
+		a.bCond(a64CondNE, 0)
+
+		a.ldrOff(a64TmpA, a64Args, tgtLenOff)
+		a.cmpImm(a64TmpA, 4)
+		eqShort := a.pos()
+		a.bCond(a64CondLS, 0)
+
+		a.ldrOff(a64NullHi, a64Args, offSpill)
+		a.ldrOff(a64TmpC, a64NullHi, saveTailOff)
+		a.swarLower64(a64NullLo, a64TmpC, a64TmpA, a64TmpB)
+		a.ldrOff(a64TmpA, a64Args, tgtTailOff)
+		a.swarLower64(a64TmpC, a64TmpA, a64NullHi, a64TmpB)
+		a.cmp(a64NullLo, a64TmpC)
+		a.cset(a64TmpA, a64CondEQ)
+		doneNonNull = append(doneNonNull, a.pos())
+		a.b(0)
+
+		// Arena ASCII case-insensitive equality (rowLen == tgtLen > 12).
+		a.patchBCond(goArena, a64CondHI, a.pos())
+		a.orr(a64TmpA, a64XZR, a64NullLo)
+		a.ldrOff(a64TmpC, a64NullHi, saveTailOff)
+		checkArenaOOB(&oobJumps)
+		const saveX9Off = uint32((MaxOps - 4) * 8)
+		a.ldrOff(a64TmpC, a64Args, offSpill)
+		a.strOff(9, a64TmpC, saveX9Off)
+		a.ldrOff(a64TmpC, a64NullHi, saveTailOff)
+		setupArenaLoop()
+		a.movZ(a64TmpC, 0, 0)
+		innerHead := a.pos()
+		a.ldrbIdx(a64TmpA, a64NullLo, a64TmpC)
+		a.ldrbIdx(a64TmpB, a64NullHi, a64TmpC)
+		a.asciiLowerByte(a64TmpA, 9)
+		a.asciiLowerByte(a64TmpB, 9)
+		a.cmp(a64TmpA, a64TmpB)
+		neByte := a.pos()
+		a.bCond(a64CondNE, 0)
+		a.ldrOff(a64TmpB, a64Args, tgtLenOff)
+		a.addImm(a64TmpC, a64TmpC, 1)
+		a.cmp(a64TmpC, a64TmpB)
+		a.bCond(a64CondLT, innerHead-a.pos())
+
+		a.ldrOff(a64TmpC, a64Args, offSpill)
+		a.ldrOff(9, a64TmpC, saveX9Off)
+		a.patchCBZ(emptyEq, a64TmpA, a.pos())
+		a.patchBCond(eqShort, a64CondLS, a.pos())
+		a.movZ(a64TmpA, 1, 0)
+		doneNonNull = append(doneNonNull, a.pos())
+		a.b(0)
+
+		// Byte mismatch inside arena loop needs X9 restored.
+		a.patchBCond(neByte, a64CondNE, a.pos())
+		a.ldrOff(a64TmpC, a64Args, offSpill)
+		a.ldrOff(9, a64TmpC, saveX9Off)
+		missPos := a.pos()
+		a.patchBCond(neLen, a64CondNE, missPos)
+		a.patchBCond(nePfx, a64CondNE, missPos)
+		a.movZ(a64TmpA, 0, 0)
+
+	case StrOpIPrefix:
+		a.ldrOff(a64TmpA, a64Args, tgtLenOff)
+		a.cmp(a64NullLo, a64TmpA)
+		tooShort := a.pos()
+		a.bCond(a64CondCC, 0)
+
+		emptyPat := a.pos()
+		a.cbz(a64TmpA, 0)
+
+		a.cmpImm(a64NullLo, StringView16MaxInline)
+		goArena := a.pos()
+		a.bCond(a64CondHI, 0)
+
+		// Inline ASCII case-insensitive prefix (rowLen <= 12, 1 <= tgtLen <= rowLen).
+		a.swarLower64(a64NullLo, a64TmpB, a64TmpA, a64TmpC)
+		a.ldrOff(a64TmpA, a64Args, tgtLenOff)
+		a.movZ(a64TmpC, 4, 0)
+		a.cmp(a64TmpA, a64TmpC)
+		a.csel(a64TmpA, a64TmpA, a64TmpC, a64CondCC)
+		a.lslImm(a64TmpA, a64TmpA, 3)
+		a.movZ(a64TmpC, 32, 0)
+		a.sub(a64TmpA, a64TmpC, a64TmpA)
+		a.movZ(a64TmpC, 0xFFFF, 0)
+		a.movK(a64TmpC, 0xFFFF, 1)
+		a.lslv(a64TmpA, a64TmpC, a64TmpA)
+		a.and(a64TmpA, a64TmpA, a64TmpC)
+		a.and(a64NullLo, a64NullLo, a64TmpA)
+		a.ldrOff(a64TmpA, a64Args, tgtPfxOff)
+		a.swarLower64(a64TmpB, a64TmpA, a64NullHi, a64TmpC)
+		a.cmp(a64NullLo, a64TmpB)
+		nePfx := a.pos()
+		a.bCond(a64CondNE, 0)
+
+		a.ldrOff(a64TmpA, a64Args, tgtLenOff)
+		a.cmpImm(a64TmpA, 4)
+		shortPat := a.pos()
+		a.bCond(a64CondLS, 0)
+
+		a.ldrOff(a64NullHi, a64Args, offSpill)
+		a.ldrOff(a64TmpC, a64NullHi, saveTailOff)
+		a.swarLower64(a64NullLo, a64TmpC, a64TmpA, a64TmpB)
+		a.ldrOff(a64TmpA, a64Args, tgtLenOff)
+		a.subImm(a64TmpA, a64TmpA, 4)
+		a.lslImm(a64TmpA, a64TmpA, 3)
+		a.movZ(a64TmpB, 64, 0)
+		a.sub(a64TmpA, a64TmpB, a64TmpA)
+		a.movN(a64TmpB, 0, 0)
+		a.lslv(a64TmpA, a64TmpB, a64TmpA)
+		a.and(a64NullLo, a64NullLo, a64TmpA)
+		a.ldrOff(a64TmpA, a64Args, tgtTailOff)
+		a.swarLower64(a64TmpC, a64TmpA, a64NullHi, a64TmpB)
+		a.cmp(a64NullLo, a64TmpC)
+		a.cset(a64TmpA, a64CondEQ)
+		doneNonNull = append(doneNonNull, a.pos())
+		a.b(0)
+
+		// Arena ASCII case-insensitive prefix (rowLen > 12, 1 <= tgtLen <= rowLen).
+		a.patchBCond(goArena, a64CondHI, a.pos())
+		a.orr(a64TmpA, a64XZR, a64NullLo)
+		a.ldrOff(a64TmpC, a64NullHi, saveTailOff)
+		checkArenaOOB(&oobJumps)
+		const saveX9IPfxOff = uint32((MaxOps - 4) * 8)
+		a.ldrOff(a64TmpC, a64Args, offSpill)
+		a.strOff(9, a64TmpC, saveX9IPfxOff)
+		a.ldrOff(a64TmpC, a64NullHi, saveTailOff)
+		setupArenaLoop()
+		a.movZ(a64TmpC, 0, 0)
+		innerHead := a.pos()
+		a.ldrbIdx(a64TmpA, a64NullLo, a64TmpC)
+		a.ldrbIdx(a64TmpB, a64NullHi, a64TmpC)
+		a.asciiLowerByte(a64TmpA, 9)
+		a.asciiLowerByte(a64TmpB, 9)
+		a.cmp(a64TmpA, a64TmpB)
+		neByte := a.pos()
+		a.bCond(a64CondNE, 0)
+		a.ldrOff(a64TmpB, a64Args, tgtLenOff)
+		a.addImm(a64TmpC, a64TmpC, 1)
+		a.cmp(a64TmpC, a64TmpB)
+		a.bCond(a64CondLT, innerHead-a.pos())
+
+		a.ldrOff(a64TmpC, a64Args, offSpill)
+		a.ldrOff(9, a64TmpC, saveX9IPfxOff)
+		a.patchCBZ(emptyPat, a64TmpA, a.pos())
+		a.patchBCond(shortPat, a64CondLS, a.pos())
+		a.movZ(a64TmpA, 1, 0)
+		doneNonNull = append(doneNonNull, a.pos())
+		a.b(0)
+
+		a.patchBCond(neByte, a64CondNE, a.pos())
+		a.ldrOff(a64TmpC, a64Args, offSpill)
+		a.ldrOff(9, a64TmpC, saveX9IPfxOff)
+		missPos := a.pos()
+		a.patchBCond(tooShort, a64CondCC, missPos)
+		a.patchBCond(nePfx, a64CondNE, missPos)
+		a.movZ(a64TmpA, 0, 0)
+
+	case StrOpContains, StrOpIContains:
+		ci := op == StrOpIContains
+		a.ldrOff(a64TmpA, a64Args, tgtLenOff)
+		a.cmp(a64NullLo, a64TmpA)
+		tooShort := a.pos()
+		a.bCond(a64CondCC, 0)
+
+		emptyPat := a.pos()
+		a.cbz(a64TmpA, 0)
+
+		a.cmpImm(a64NullLo, StringView16MaxInline)
+		goArena := a.pos()
+		a.bCond(a64CondHI, 0)
+
+		// Inline zero-loop contains check (rowLen <= 12). Save X9..X15 in spill tail via X5
+		// (preserving X8 which may hold MultiAggOutPtr).
+		a.ldrOff(a64TmpC, a64Args, offSpill)
+		for r := uint32(0); r < 7; r++ {
+			a.strOff(9+r, a64TmpC, uint32((MaxOps-4-int(r))*8))
+		}
+		a.orr(a64TmpA, a64XZR, a64NullLo)         // X3 = rowLen
+		a.ldrOff(a64TmpC, a64NullHi, saveTailOff) // X5 = rowTail
+		a.ldrOff(9, a64Args, tgtLenOff)
+		a.ldrOff(10, a64Args, tgtPfxOff)
+		a.ldrOff(11, a64Args, tgtTailOff)
+		// rLen=X3, rPrefix=X4, rTail=X5, rTgtLen=X9, rTgtPfx=X10, rTgtTil=X11,
+		// rMatch=X6, rTmp=X7, t1=X12, t2=X13, t3=X14, t4=X15.
+		a.emitInlineContainsARM64(a64TmpA, a64TmpB, a64TmpC, 9, 10, 11, a64NullLo, a64NullHi, 12, 13, 14, 15, ci)
+		a.orr(a64TmpA, a64XZR, a64NullLo)
+		a.ldrOff(a64TmpC, a64Args, offSpill)
+		for r := uint32(0); r < 7; r++ {
+			a.ldrOff(9+r, a64TmpC, uint32((MaxOps-4-int(r))*8))
+		}
+		doneNonNull = append(doneNonNull, a.pos())
+		a.b(0)
+
+		// Arena single flattened loop (rowLen > 12, 1 <= tgtLen <= rowLen).
+		a.patchBCond(goArena, a64CondHI, a.pos())
+		a.orr(a64TmpA, a64XZR, a64NullLo)
+		a.ldrOff(a64TmpC, a64NullHi, saveTailOff)
+		checkArenaOOB(&oobJumps)
+		// Save X9..X14 in spill tail via X5 BEFORE entering arena loop (X8 preserved).
+		a.ldrOff(a64TmpC, a64Args, offSpill)
+		for r := uint32(0); r < 6; r++ {
+			a.strOff(9+r, a64TmpC, uint32((MaxOps-4-int(r))*8))
+		}
+		a.ldrOff(a64TmpC, a64NullHi, saveTailOff)
+		// Compute maxStart (X11), tgtLen (X12), bound (X4 = (maxStart+1)*tgtLen),
+		// step (X5 = 0), pos (X9 = 0), j (X10 = 0), arenaElem (X6), tgtPtr (X7).
+		a.ldrOff(12, a64Args, tgtLenOff)
+		a.sub(11, a64TmpA, 12) // maxStart = rowLen - tgtLen
+		a.addImm(a64TmpA, 11, 1)
+		a.ldrOff(a64TmpB, a64Args, tgtLenOff)
+		a.mul(a64TmpB, a64TmpA, a64TmpB) // X4 = bound (sets strViewBoundX4Valid!)
+		setupArenaLoop()
+		a.movZ(a64TmpC, 0, 0) // X5 = step = 0
+		a.movZ(9, 0, 0)       // X9 = pos = 0
+		a.movZ(10, 0, 0)      // X10 = j = 0
+
+		innerHead := a.pos()
+		a.add(a64TmpA, 9, 10)
+		a.ldrbIdx(a64TmpA, a64NullLo, a64TmpA) // hb
+		a.ldrbIdx(13, a64NullHi, 10)           // nb
+		if ci {
+			a.asciiLowerByte(a64TmpA, 14)
+			a.asciiLowerByte(13, 14)
+		}
+		a.cmp(a64TmpA, 13)
+		byteNe := a.pos()
+		a.bCond(a64CondNE, 0)
+		a.addImm(10, 10, 1)
+		a.cmp(10, 12)
+		foundHit := a.pos()
+		a.bCond(a64CondEQ, 0)
+		toTail := a.pos()
+		a.b(0)
+		a.patchBCond(byteNe, a64CondNE, a.pos())
+		a.movZ(10, 0, 0)
+		a.addImm(9, 9, 1)
+		a.cmp(9, 11)
+		exhausted := a.pos()
+		a.bCond(a64CondHI, 0)
+
+		a.patchB(toTail, a.pos())
+		a.addImm(a64TmpC, a64TmpC, 1)
+		a.cmp(a64TmpC, a64TmpB)
+		a.bCond(a64CondLT, innerHead-a.pos())
+
+		a.patchBCond(exhausted, a64CondHI, a.pos())
+		a.movZ(a64TmpA, 0, 0)
+		afterArena := a.pos()
+		a.b(0)
+
+		a.patchBCond(foundHit, a64CondEQ, a.pos())
+		a.movZ(a64TmpA, 1, 0)
+		a.patchB(afterArena, a.pos())
+
+		a.ldrOff(a64TmpC, a64Args, offSpill)
+		for r := uint32(0); r < 6; r++ {
+			a.ldrOff(9+r, a64TmpC, uint32((MaxOps-4-int(r))*8))
+		}
+		doneNonNull = append(doneNonNull, a.pos())
+		a.b(0)
+
+		a.patchCBZ(emptyPat, a64TmpA, a.pos())
+		a.movZ(a64TmpA, 1, 0)
+		doneNonNull = append(doneNonNull, a.pos())
+		a.b(0)
+
+		a.patchBCond(tooShort, a64CondCC, a.pos())
 		a.movZ(a64TmpA, 0, 0)
 	}
 
