@@ -555,7 +555,7 @@ func (a *x64Asm) emitIntScalarNode(i int, n Node) (bool, error) {
 		a.patchRel32(doneMiss, done)
 		a.patchRel32(doneNull, done)
 	case OpHashProbeSlotExists, OpHashProbeSlotI64, OpBloomProbe, OpColRefALP:
-		return a.emitStarJoinOrALPNode(i, n)
+		return a.emitStarJoinOrALPNode(i, n, nil)
 	case OpConstI64:
 		a.movImm64(x64RAX, n.Imm)
 		a.storeNode(i, x64RAX)

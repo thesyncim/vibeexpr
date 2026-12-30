@@ -93,7 +93,7 @@ func (a *x64Asm) emitRestoreR10R11() {
 // emitStarJoinOrALPNode emits AMD64 code for the Phase 0-B opcodes:
 // OpHashProbeSlotExists, OpHashProbeSlotI64, OpBloomProbe, and OpColRefALP,
 // matching interp.go bit-for-bit. Returns (false, nil) for all other opcodes.
-func (a *x64Asm) emitStarJoinOrALPNode(i int, n Node) (bool, error) {
+func (a *x64Asm) emitStarJoinOrALPNode(i int, n Node, earlyExit *[]int) (bool, error) {
 	switch n.Op {
 	case OpHashProbeSlotExists, OpHashProbeSlotI64:
 		slot := int(n.Imm)
@@ -110,6 +110,16 @@ func (a *x64Asm) emitStarJoinOrALPNode(i int, n Node) (bool, error) {
 
 		a.loadNode(x64RCX, int(n.A))
 		emptyJmp, matchJmp, fullPos := a.emitAMD64HashProbeSlotLoop(slot)
+
+		if earlyExit != nil && !withPayload {
+			// Short-circuit: NULL/empty/exhausted skip straight to nextRow (loopHead clears R10/R11).
+			*earlyExit = append(*earlyExit, keyNullJmp, emptyJmp, a.jmpRel32())
+			a.patchRel32(matchJmp, len(a.b))
+			a.emitRestoreR10R11()
+			a.movImm64(x64RAX, 1)
+			a.storeNode(i, x64RAX)
+			return true, nil
+		}
 
 		// Miss / cap == 0 / table exhausted: 0 (non-null for Exists, NULL for I64).
 		a.patchRel32(emptyJmp, fullPos)
@@ -205,6 +215,10 @@ func (a *x64Asm) emitStarJoinOrALPNode(i int, n Node) (bool, error) {
 		a.emitRestoreR10R11()
 		a.movImm64(x64RAX, 1)
 		a.storeNode(i, x64RAX)
+		if earlyExit != nil {
+			*earlyExit = append(*earlyExit, keyNullJmp, missJmps[0], missJmps[1], missJmps[2], missJmps[3])
+			return true, nil
+		}
 		doneHit := a.jmpRel32()
 
 		// Miss: return 0 (non-null).
@@ -355,12 +369,18 @@ func (vp *VerifiedProgram) EmitAMD64StarJoin() ([]byte, error) {
 	earlyRet := a.jccRel32(x64CondE)
 	a.xorRR(x64RSI, x64RSI)
 
+	early := filterAndProbeEarlyExit(p)
+	var earlyExitJumps []int
 	loopHead := len(a.b)
 	a.xorRR(x64R10, x64R10)
 	a.xorRR(x64R11, x64R11)
 
 	for i, n := range p.Nodes {
-		ok, err := a.emitStarJoinOrALPNode(i, n)
+		var ee *[]int
+		if early[i] {
+			ee = &earlyExitJumps
+		}
+		ok, err := a.emitStarJoinOrALPNode(i, n, ee)
 		if err != nil {
 			return nil, err
 		}
@@ -463,6 +483,9 @@ func (vp *VerifiedProgram) EmitAMD64StarJoin() ([]byte, error) {
 	}
 
 	nextRow := len(a.b)
+	for _, j := range earlyExitJumps {
+		a.patchRel32(j, nextRow)
+	}
 	for _, j := range []int{skipA, skipB, skipVal, skipGrpN, skipGrpR} {
 		if j >= 0 {
 			a.patchRel32(j, nextRow)
@@ -671,7 +694,7 @@ func (vp *VerifiedProgram) EmitAMD64ALPAVX2() ([]byte, error) {
 	tailHead := len(a.b)
 	a.xorRR(x64R10, x64R10)
 	a.xorRR(x64R11, x64R11)
-	if _, err := a.emitStarJoinOrALPNode(targetIdx, alpNode); err != nil {
+	if _, err := a.emitStarJoinOrALPNode(targetIdx, alpNode, nil); err != nil {
 		return nil, err
 	}
 	skipVal := -1
