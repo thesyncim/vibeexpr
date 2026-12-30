@@ -805,8 +805,8 @@ func VerifyAMD64HashCode(code []byte) error {
 				insts = append(insts, x64Inst{pc: start, next: pos, kind: x64KindDerefSIB, src: base})
 				continue
 			}
-			if op2 == 0xB6 && mod == 0 && (code[pos+1]&7) == 4 {
-				// MOVZX r64, byte [R9 + idx*1] (0F B6 SIB, scale=0)
+			if (op2 == 0xB6 || op2 == 0xB7) && mod == 0 && (code[pos+1]&7) == 4 {
+				// MOVZX r64, byte/word [R9 + idx*scale] (0F B6 / 0F B7 SIB)
 				if pos+3 > len(code)-1 {
 					return fmt.Errorf("%w: pc=%d truncated MOVZX SIB", ErrVerifyRejected, start)
 				}
@@ -815,7 +815,11 @@ func VerifyAMD64HashCode(code []byte) error {
 				base := (rexB << 3) | (sib & 7)
 				idx := (rexX << 3) | ((sib >> 3) & 7)
 				scale := sib >> 6
-				if !x64AllowedReg(reg) || reg == x64RDI || base != x64R9 || !x64AllowedReg(idx) || scale != 0 {
+				wantScale := byte(0)
+				if op2 == 0xB7 {
+					wantScale = 1
+				}
+				if !x64AllowedReg(reg) || reg == x64RDI || base != x64R9 || !x64AllowedReg(idx) || scale != wantScale {
 					return fmt.Errorf("%w: pc=%d invalid MOVZX SIB (reg=R%d base=R%d idx=R%d scale=%d)", ErrVerifyRejected, start, reg, base, idx, scale)
 				}
 				insts = append(insts, x64Inst{pc: start, next: pos, kind: x64KindDerefSIB, src: base, dst: reg, clobMask: 1 << reg})

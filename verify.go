@@ -312,7 +312,7 @@ func (p *Program) verifyOpts(vp *VerifiedProgram, detailed, keepTypes bool, type
 				return fmt.Errorf("%w: node %d StrView16 target slot %d out of [0,%d)", ErrInvalidIR, i, n.Imm, MaxStrViewCols)
 			}
 			op := StrView16Op(n.Mask)
-			if op < StrOpEq || op > StrOpPrefix {
+			if op < StrOpEq || op > StrOpIsNotNull {
 				if !detailed {
 					return ErrInvalidIR
 				}
@@ -320,7 +320,9 @@ func (p *Program) verifyOpts(vp *VerifiedProgram, detailed, keepTypes bool, type
 			}
 			usesStrView = true
 			strViewColMask |= 1 << n.Col
-			strViewTargetMask |= 1 << uint8(n.Imm)
+			if op != StrOpIsNull && op != StrOpIsNotNull {
+				strViewTargetMask |= 1 << uint8(n.Imm)
+			}
 		case OpSelect:
 			if !validRef(int(n.C), i, types[n.B]) {
 				return badRef(int(n.C), i, types[n.B])

@@ -667,7 +667,7 @@ func (vp *VerifiedProgram) emitAndVerifyHost() ([]byte, []byte, CompileInfo, err
 			info.Native = err == nil
 			info.PrimaryKernel = KernelARM64Hash
 			info.CodeBytes = len(raw)
-			if !vp.UsesStrView && hostHasASIMD() && vp.UsesF64 {
+			if !vp.UsesStrView && vp.CompressedColMask == 0 && hostHasASIMD() && vp.UsesF64 {
 				if _, f64NeonRaw, nerr := vp.EmitARM64F64MultiAggNEON(); nerr == nil {
 					noNullRaw = f64NeonRaw
 					info.HasFastKernel = true
@@ -691,7 +691,7 @@ func (vp *VerifiedProgram) emitAndVerifyHost() ([]byte, []byte, CompileInfo, err
 			info.Native = err == nil
 			info.PrimaryKernel = KernelARM64MultiAgg
 			info.CodeBytes = len(raw)
-			if !vp.UsesStrView && hostHasASIMD() {
+			if !vp.UsesStrView && vp.CompressedColMask == 0 && hostHasASIMD() {
 				if _, nullNeonRaw, nerr := vp.EmitARM64NEONNullable(); nerr == nil {
 					raw = nullNeonRaw
 					info.PrimaryKernel = KernelARM64NEONNullable
@@ -700,7 +700,7 @@ func (vp *VerifiedProgram) emitAndVerifyHost() ([]byte, []byte, CompileInfo, err
 					info.Unroll = 1
 				}
 			}
-			if !vp.UsesStrView && hostHasASIMD() && vp.UsesF64 {
+			if !vp.UsesStrView && vp.CompressedColMask == 0 && hostHasASIMD() && vp.UsesF64 {
 				if _, f64NeonRaw, nerr := vp.EmitARM64F64MultiAggNEON(); nerr == nil {
 					noNullRaw = f64NeonRaw
 					info.HasFastKernel = true
@@ -759,7 +759,7 @@ func (vp *VerifiedProgram) emitAndVerifyHost() ([]byte, []byte, CompileInfo, err
 			info.Native = true
 			info.PrimaryKernel = KernelARM64F64Scalar
 			info.CodeBytes = len(raw)
-			if !vp.UsesStrView && hostHasASIMD() {
+			if !vp.UsesStrView && vp.CompressedColMask == 0 && hostHasASIMD() {
 				if _, neonRaw, nerr := vp.EmitARM64F64NEON(); nerr == nil {
 					info.FastKernel = KernelARM64F64NEON
 					info.HasFastKernel = true
@@ -815,7 +815,7 @@ func (vp *VerifiedProgram) emitAndVerifyHost() ([]byte, []byte, CompileInfo, err
 				return raw, fastRaw, info, nil
 			}
 		}
-		if !vp.UsesStrView && hostHasASIMD() {
+		if !vp.UsesStrView && vp.CompressedColMask == 0 && hostHasASIMD() {
 			if _, nullNeonRaw, nerr := vp.EmitARM64NEONNullable(); nerr == nil {
 				raw = nullNeonRaw
 				info.Native = true
@@ -834,7 +834,7 @@ func (vp *VerifiedProgram) emitAndVerifyHost() ([]byte, []byte, CompileInfo, err
 			info.PrimaryKernel = KernelARM64Scalar
 			info.CodeBytes = len(raw)
 		}
-		if !vp.UsesStrView && hostHasASIMD() {
+		if !vp.UsesStrView && vp.CompressedColMask == 0 && hostHasASIMD() {
 			if _, neonRaw, nerr := vp.EmitARM64NEON(); nerr == nil {
 				info.FastKernel = KernelARM64NEON
 				info.HasFastKernel = true

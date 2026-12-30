@@ -37,7 +37,7 @@ func (vp *VerifiedProgram) EmitARM64MultiAgg() ([]uint32, []byte, []byte, error)
 // fused single-pass multi-aggregate kernel with dynamic agg-register packing
 // (len(nodes) + activeAggRegs <= 22, reserving vScr and vCnt).
 func (vp *VerifiedProgram) isNEONMultiAggEligible() bool {
-	if vp == nil || vp.Program.Sink != SinkMultiAgg || vp.UsesF64 {
+	if vp == nil || vp.Program.Sink != SinkMultiAgg || vp.UsesF64 || vp.CompressedColMask != 0 {
 		return false
 	}
 	p := &vp.Program
