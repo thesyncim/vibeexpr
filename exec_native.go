@@ -3,9 +3,12 @@
 package exprjit
 
 import (
+	"math"
+	"math/bits"
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"unsafe"
 
 	"github.com/thesyncim/vibemem/memlife"
 )
@@ -636,6 +639,7 @@ func (c *CodeCache) buildEntry(vp *VerifiedProgram) (*execEntry, *CompiledProgra
 func (vp *VerifiedProgram) emitAndVerifyHost() ([]byte, []byte, CompileInfo, error) {
 	info := baseCompileInfo(vp)
 	switch runtime.GOARCH {
+	// Route OpStrView16Cmp queries to scalar/multiagg/hash emitters (bypassing pure-numeric SIMD).
 	case "arm64":
 		if vp.Program.Sink == SinkHashGroupMultiAgg {
 			_, raw, noNullRaw, err := vp.EmitARM64HashMultiAgg()
@@ -663,7 +667,7 @@ func (vp *VerifiedProgram) emitAndVerifyHost() ([]byte, []byte, CompileInfo, err
 			info.Native = err == nil
 			info.PrimaryKernel = KernelARM64Hash
 			info.CodeBytes = len(raw)
-			if hostHasASIMD() && vp.UsesF64 {
+			if !vp.UsesStrView && hostHasASIMD() && vp.UsesF64 {
 				if _, f64NeonRaw, nerr := vp.EmitARM64F64MultiAggNEON(); nerr == nil {
 					noNullRaw = f64NeonRaw
 					info.HasFastKernel = true
@@ -687,7 +691,7 @@ func (vp *VerifiedProgram) emitAndVerifyHost() ([]byte, []byte, CompileInfo, err
 			info.Native = err == nil
 			info.PrimaryKernel = KernelARM64MultiAgg
 			info.CodeBytes = len(raw)
-			if hostHasASIMD() {
+			if !vp.UsesStrView && hostHasASIMD() {
 				if _, nullNeonRaw, nerr := vp.EmitARM64NEONNullable(); nerr == nil {
 					raw = nullNeonRaw
 					info.PrimaryKernel = KernelARM64NEONNullable
@@ -696,7 +700,7 @@ func (vp *VerifiedProgram) emitAndVerifyHost() ([]byte, []byte, CompileInfo, err
 					info.Unroll = 1
 				}
 			}
-			if hostHasASIMD() && vp.UsesF64 {
+			if !vp.UsesStrView && hostHasASIMD() && vp.UsesF64 {
 				if _, f64NeonRaw, nerr := vp.EmitARM64F64MultiAggNEON(); nerr == nil {
 					noNullRaw = f64NeonRaw
 					info.HasFastKernel = true
@@ -710,7 +714,7 @@ func (vp *VerifiedProgram) emitAndVerifyHost() ([]byte, []byte, CompileInfo, err
 			if len(noNullRaw) > 0 {
 				info.HasFastKernel = true
 				info.NoNullCodeBytes = len(noNullRaw)
-				if hostHasASIMD() && vp.isNEONMultiAggEligible() {
+				if !vp.UsesStrView && hostHasASIMD() && vp.isNEONMultiAggEligible() {
 					info.FastKernel = KernelARM64NEON
 					info.VectorWidth = 2
 					info.Unroll = 1
@@ -736,7 +740,7 @@ func (vp *VerifiedProgram) emitAndVerifyHost() ([]byte, []byte, CompileInfo, err
 				info.Native = true
 				info.PrimaryKernel = KernelARM64F64Scalar
 				info.CodeBytes = len(raw)
-				if hostHasASIMD() {
+				if !vp.UsesStrView && hostHasASIMD() {
 					if _, neonRaw, nerr := vp.EmitARM64ALPNEON(); nerr == nil {
 						info.FastKernel = KernelARM64F64NEON
 						info.HasFastKernel = true
@@ -755,7 +759,7 @@ func (vp *VerifiedProgram) emitAndVerifyHost() ([]byte, []byte, CompileInfo, err
 			info.Native = true
 			info.PrimaryKernel = KernelARM64F64Scalar
 			info.CodeBytes = len(raw)
-			if hostHasASIMD() {
+			if !vp.UsesStrView && hostHasASIMD() {
 				if _, neonRaw, nerr := vp.EmitARM64F64NEON(); nerr == nil {
 					info.FastKernel = KernelARM64F64NEON
 					info.HasFastKernel = true
@@ -766,6 +770,8 @@ func (vp *VerifiedProgram) emitAndVerifyHost() ([]byte, []byte, CompileInfo, err
 				} else {
 					info.SIMDRejectReason = nerr.Error()
 				}
+			} else if vp.UsesStrView {
+				info.SIMDRejectReason = "OpStrView16Cmp uses scalar German-string compare loop"
 			} else {
 				info.SIMDRejectReason = "CPU lacks ASIMD"
 			}
@@ -773,7 +779,7 @@ func (vp *VerifiedProgram) emitAndVerifyHost() ([]byte, []byte, CompileInfo, err
 		}
 		var raw []byte
 		var err error
-		if vp.CompressedColMask != 0 && hostHasASIMD() {
+		if !vp.UsesStrView && vp.CompressedColMask != 0 && hostHasASIMD() {
 			_, compRaw, cerr := vp.EmitARM64CompressedNEON()
 			_, fastRaw, ferr := vp.EmitARM64CompressedNEONNoNull()
 			if cerr == nil {
@@ -809,7 +815,7 @@ func (vp *VerifiedProgram) emitAndVerifyHost() ([]byte, []byte, CompileInfo, err
 				return raw, fastRaw, info, nil
 			}
 		}
-		if hostHasASIMD() {
+		if !vp.UsesStrView && hostHasASIMD() {
 			if _, nullNeonRaw, nerr := vp.EmitARM64NEONNullable(); nerr == nil {
 				raw = nullNeonRaw
 				info.Native = true
@@ -828,7 +834,7 @@ func (vp *VerifiedProgram) emitAndVerifyHost() ([]byte, []byte, CompileInfo, err
 			info.PrimaryKernel = KernelARM64Scalar
 			info.CodeBytes = len(raw)
 		}
-		if hostHasASIMD() {
+		if !vp.UsesStrView && hostHasASIMD() {
 			if _, neonRaw, nerr := vp.EmitARM64NEON(); nerr == nil {
 				info.FastKernel = KernelARM64NEON
 				info.HasFastKernel = true
@@ -839,14 +845,18 @@ func (vp *VerifiedProgram) emitAndVerifyHost() ([]byte, []byte, CompileInfo, err
 			} else {
 				info.SIMDRejectReason = nerr.Error()
 			}
+		} else if vp.UsesStrView {
+			info.SIMDRejectReason = "OpStrView16Cmp uses scalar German-string compare loop"
 		} else {
 			info.SIMDRejectReason = "CPU lacks ASIMD"
 		}
-		if _, noNullRaw, nerr := vp.EmitARM64NoNull(); nerr == nil {
-			info.FastKernel = KernelARM64NoNull
-			info.HasFastKernel = true
-			info.NoNullCodeBytes = len(noNullRaw)
-			return raw, noNullRaw, info, nil
+		if !vp.UsesStrView {
+			if _, noNullRaw, nerr := vp.EmitARM64NoNull(); nerr == nil {
+				info.FastKernel = KernelARM64NoNull
+				info.HasFastKernel = true
+				info.NoNullCodeBytes = len(noNullRaw)
+				return raw, noNullRaw, info, nil
+			}
 		}
 		return raw, nil, info, nil
 	case "amd64":
@@ -895,7 +905,7 @@ func (vp *VerifiedProgram) emitAndVerifyHost() ([]byte, []byte, CompileInfo, err
 			info.Native = err == nil
 			info.PrimaryKernel = KernelAMD64MultiAgg
 			info.CodeBytes = len(raw)
-			if hostHasAVX2() {
+			if !vp.UsesStrView && hostHasAVX2() {
 				if vp.UsesF64 {
 					if avxRaw, aerr := vp.EmitAMD64F64MultiAggAVX2(); aerr == nil {
 						info.FastKernel = KernelAMD64F64AVX2
@@ -917,6 +927,8 @@ func (vp *VerifiedProgram) emitAndVerifyHost() ([]byte, []byte, CompileInfo, err
 				} else {
 					info.SIMDRejectReason = aerr.Error()
 				}
+			} else if vp.UsesStrView {
+				info.SIMDRejectReason = "OpStrView16Cmp uses scalar German-string compare loop"
 			} else {
 				info.SIMDRejectReason = "CPU lacks AVX2"
 			}
@@ -935,7 +947,7 @@ func (vp *VerifiedProgram) emitAndVerifyHost() ([]byte, []byte, CompileInfo, err
 				info.Native = true
 				info.PrimaryKernel = KernelAMD64F64Scalar
 				info.CodeBytes = len(raw)
-				if hostHasAVX2() {
+				if !vp.UsesStrView && hostHasAVX2() {
 					if avxRaw, aerr := vp.EmitAMD64ALPAVX2(); aerr == nil {
 						info.FastKernel = KernelAMD64F64AVX2
 						info.HasFastKernel = true
@@ -954,7 +966,7 @@ func (vp *VerifiedProgram) emitAndVerifyHost() ([]byte, []byte, CompileInfo, err
 			info.Native = true
 			info.PrimaryKernel = KernelAMD64F64Scalar
 			info.CodeBytes = len(raw)
-			if hostHasAVX2() {
+			if !vp.UsesStrView && hostHasAVX2() {
 				if avxRaw, aerr := vp.EmitAMD64F64AVX2(); aerr == nil {
 					info.FastKernel = KernelAMD64F64AVX2
 					info.HasFastKernel = true
@@ -965,6 +977,8 @@ func (vp *VerifiedProgram) emitAndVerifyHost() ([]byte, []byte, CompileInfo, err
 				} else {
 					info.SIMDRejectReason = aerr.Error()
 				}
+			} else if vp.UsesStrView {
+				info.SIMDRejectReason = "OpStrView16Cmp uses scalar German-string compare loop"
 			} else {
 				info.SIMDRejectReason = "CPU lacks AVX2"
 			}
@@ -972,7 +986,7 @@ func (vp *VerifiedProgram) emitAndVerifyHost() ([]byte, []byte, CompileInfo, err
 		}
 		var raw []byte
 		var err error
-		if vp.CompressedColMask != 0 && hostHasAVX2() {
+		if !vp.UsesStrView && vp.CompressedColMask != 0 && hostHasAVX2() {
 			if compRaw, cerr := vp.EmitAMD64CompressedAVX2(); cerr == nil {
 				raw = compRaw
 				info.Native = true
@@ -986,7 +1000,7 @@ func (vp *VerifiedProgram) emitAndVerifyHost() ([]byte, []byte, CompileInfo, err
 				return raw, compRaw, info, nil
 			}
 		}
-		if hostHasAVX2() {
+		if !vp.UsesStrView && hostHasAVX2() {
 			if avxNullRaw, aerr := vp.EmitAMD64AVX2Nullable(); aerr == nil {
 				raw = avxNullRaw
 				info.Native = true
@@ -1005,7 +1019,7 @@ func (vp *VerifiedProgram) emitAndVerifyHost() ([]byte, []byte, CompileInfo, err
 			info.PrimaryKernel = KernelAMD64Scalar
 			info.CodeBytes = len(raw)
 		}
-		if hostHasAVX2() {
+		if !vp.UsesStrView && hostHasAVX2() {
 			if avxRaw, aerr := vp.EmitAMD64AVX2(); aerr == nil {
 				info.FastKernel = KernelAMD64AVX2
 				info.HasFastKernel = true
@@ -1016,14 +1030,18 @@ func (vp *VerifiedProgram) emitAndVerifyHost() ([]byte, []byte, CompileInfo, err
 			} else {
 				info.SIMDRejectReason = aerr.Error()
 			}
+		} else if vp.UsesStrView {
+			info.SIMDRejectReason = "OpStrView16Cmp uses scalar German-string compare loop"
 		} else {
 			info.SIMDRejectReason = "CPU lacks AVX2"
 		}
-		if noNullRaw, nerr := vp.EmitAMD64NoNull(); nerr == nil {
-			info.FastKernel = KernelAMD64NoNull
-			info.HasFastKernel = true
-			info.NoNullCodeBytes = len(noNullRaw)
-			return raw, noNullRaw, info, nil
+		if !vp.UsesStrView {
+			if noNullRaw, nerr := vp.EmitAMD64NoNull(); nerr == nil {
+				info.FastKernel = KernelAMD64NoNull
+				info.HasFastKernel = true
+				info.NoNullCodeBytes = len(noNullRaw)
+				return raw, noNullRaw, info, nil
+			}
 		}
 		return raw, nil, info, nil
 	default:
@@ -1315,4 +1333,662 @@ func codeLayout(code, noNullCode []byte, pageSize int) (noNullOff, total, allocL
 	}
 	allocLen = (total + pageSize - 1) &^ (pageSize - 1)
 	return
+}
+
+// init verifies all shared native ABI struct offsets once across Unix and Windows.
+func init() {
+	var a batchArgs
+	if unsafe.Offsetof(a.RowCount) != offRowCount ||
+		unsafe.Offsetof(a.RowBase) != offRowBase ||
+		unsafe.Offsetof(a.Cols) != offCols ||
+		unsafe.Offsetof(a.ColNulls) != offColNulls ||
+		unsafe.Offsetof(a.OutCount) != offOutCount ||
+		unsafe.Offsetof(a.OutSum) != offOutSum ||
+		unsafe.Offsetof(a.OutMin) != offOutMin ||
+		unsafe.Offsetof(a.OutMax) != offOutMax ||
+		unsafe.Offsetof(a.OutIndices) != offOutIndices ||
+		unsafe.Offsetof(a.GroupSums) != offGroupSums ||
+		unsafe.Offsetof(a.GroupCounts) != offGroupCounts ||
+		unsafe.Offsetof(a.MaxGroups) != offMaxGroups ||
+		unsafe.Offsetof(a.Spill) != offSpill ||
+		unsafe.Offsetof(a.ColHasNull) != offColHasNull ||
+		unsafe.Offsetof(a.HasMin) != offHasMin ||
+		unsafe.Offsetof(a.GroupMins) != offGroupMins ||
+		unsafe.Offsetof(a.GroupMaxs) != offGroupMaxs ||
+		unsafe.Offsetof(a.BitsetPtr) != offBitsetPtr ||
+		unsafe.Offsetof(a.BitsetBits) != offBitsetBits ||
+		unsafe.Offsetof(a.F64Cols) != offF64Cols ||
+		unsafe.Offsetof(a.HashKeysPtr) != offHashKeysPtr ||
+		unsafe.Offsetof(a.HashSumsPtr) != offHashSumsPtr ||
+		unsafe.Offsetof(a.HashCountsPtr) != offHashCountsPtr ||
+		unsafe.Offsetof(a.HashCap) != offHashCap ||
+		unsafe.Offsetof(a.HashOverflow) != offHashOverflow ||
+		unsafe.Offsetof(a.OutI64Ptr) != offOutI64Ptr ||
+		unsafe.Offsetof(a.OutF64Ptr) != offOutF64Ptr ||
+		unsafe.Offsetof(a.OutNullsPtr) != offOutNullsPtr ||
+		unsafe.Offsetof(a.OutBitmaskPtr) != offOutBitmaskPtr ||
+		unsafe.Offsetof(a.BitsetSlotsPtr) != offBitsetSlotsPtr ||
+		unsafe.Offsetof(a.BitsetSlotsBits) != offBitsetSlotsBits ||
+		unsafe.Offsetof(a.Params) != offParams ||
+		unsafe.Offsetof(a.HashGroups) != offHashGroups ||
+		unsafe.Offsetof(a.HashTouchedPtr) != offHashTouchedPtr ||
+		unsafe.Offsetof(a.HashTouchedLen) != offHashTouchedLen ||
+		unsafe.Offsetof(a.HashTouchedCap) != offHashTouchedCap ||
+		unsafe.Offsetof(a.HashMinsPtr) != offHashMinsPtr ||
+		unsafe.Offsetof(a.HashMaxsPtr) != offHashMaxsPtr ||
+		unsafe.Offsetof(a.MultiAggOutPtr) != offMultiAggOutPtr ||
+		unsafe.Offsetof(a.HashKeys2Ptr) != offHashKeys2Ptr ||
+		unsafe.Offsetof(a.HashAggValsPtr) != offHashAggValsPtr ||
+		unsafe.Offsetof(a.HashAggCountsPtr) != offHashAggCountsPtr ||
+		unsafe.Offsetof(a.CompressedCols) != offCompressedCols ||
+		unsafe.Offsetof(a.ProbeKeysPtr) != offProbeKeysPtr ||
+		unsafe.Offsetof(a.ProbeValsPtr) != offProbeValsPtr ||
+		unsafe.Offsetof(a.ProbeOccupiedPtr) != offProbeOccupiedPtr ||
+		unsafe.Offsetof(a.ProbeCap) != offProbeCap ||
+		unsafe.Offsetof(a.ProbeSlotKeysPtr) != offProbeSlotKeysPtr ||
+		unsafe.Offsetof(a.ProbeSlotValsPtr) != offProbeSlotValsPtr ||
+		unsafe.Offsetof(a.ProbeSlotOccPtr) != offProbeSlotOccPtr ||
+		unsafe.Offsetof(a.ProbeSlotCap) != offProbeSlotCap ||
+		unsafe.Offsetof(a.BloomBlocksPtr) != offBloomBlocksPtr ||
+		unsafe.Offsetof(a.BloomBlockMask) != offBloomBlockMask ||
+		unsafe.Offsetof(a.ALPScale) != offALPScale ||
+		unsafe.Offsetof(a.ALPExcBitmapPtr) != offALPExcBitmapPtr ||
+		unsafe.Offsetof(a.ALPExcValsPtr) != offALPExcValsPtr ||
+		unsafe.Offsetof(a.CompressedBase) != offCompressedBase ||
+		unsafe.Offsetof(a.StrViewColsPtr) != offStrViewColsPtr ||
+		unsafe.Offsetof(a.StrViewArenaPtr) != offStrViewArenaPtr ||
+		unsafe.Offsetof(a.StrViewNullsPtr) != offStrViewNullsPtr ||
+		unsafe.Offsetof(a.StrViewTargetPtr) != offStrViewTargetPtr ||
+		unsafe.Offsetof(a.StrViewArenaLen) != offStrViewArenaLen ||
+		unsafe.Offsetof(a.StrViewTargetLen) != offStrViewTargetLen ||
+		unsafe.Offsetof(a.StrViewTargetPrefix) != offStrViewTargetPrefix ||
+		unsafe.Offsetof(a.StrViewTargetTail) != offStrViewTargetTail ||
+		unsafe.Sizeof(a) != batchArgsSize {
+		panic("exprjit: batchArgs ABI offset mismatch")
+	}
+	var i128 int128Args
+	if uint32(unsafe.Offsetof(i128.RowCount)) != offI128RowCount ||
+		uint32(unsafe.Offsetof(i128.RowBase)) != offI128RowBase ||
+		uint32(unsafe.Offsetof(i128.ColPtr)) != offI128ColPtr ||
+		uint32(unsafe.Offsetof(i128.NullsPtr)) != offI128NullsPtr ||
+		uint32(unsafe.Offsetof(i128.HasNull)) != offI128HasNull ||
+		uint32(unsafe.Offsetof(i128.ParamALo)) != offI128ParamALo ||
+		uint32(unsafe.Offsetof(i128.ParamAHi)) != offI128ParamAHi ||
+		uint32(unsafe.Offsetof(i128.ParamBLo)) != offI128ParamBLo ||
+		uint32(unsafe.Offsetof(i128.ParamBHi)) != offI128ParamBHi ||
+		uint32(unsafe.Offsetof(i128.OutCount)) != offI128OutCount ||
+		uint32(unsafe.Offsetof(i128.OutSumLo)) != offI128OutSumLo ||
+		uint32(unsafe.Offsetof(i128.OutSumHi)) != offI128OutSumHi ||
+		uint32(unsafe.Offsetof(i128.OutMinLo)) != offI128OutMinLo ||
+		uint32(unsafe.Offsetof(i128.OutMinHi)) != offI128OutMinHi ||
+		uint32(unsafe.Offsetof(i128.OutMaxLo)) != offI128OutMaxLo ||
+		uint32(unsafe.Offsetof(i128.OutMaxHi)) != offI128OutMaxHi ||
+		uint32(unsafe.Offsetof(i128.HasMin)) != offI128HasMin ||
+		uint32(unsafe.Offsetof(i128.OutIndicesPtr)) != offI128OutIndicesPtr ||
+		uint32(unsafe.Offsetof(i128.OutBitmaskPtr)) != offI128OutBitmaskPtr ||
+		uint32(unsafe.Offsetof(i128.HashKeysPtr)) != offI128HashKeysPtr ||
+		uint32(unsafe.Offsetof(i128.HashSumsPtr)) != offI128HashSumsPtr ||
+		uint32(unsafe.Offsetof(i128.HashCountsPtr)) != offI128HashCountsPtr ||
+		uint32(unsafe.Offsetof(i128.HashCap)) != offI128HashCap ||
+		uint32(unsafe.Offsetof(i128.HashGroups)) != offI128HashGroups ||
+		uint32(unsafe.Offsetof(i128.HashTouchedPtr)) != offI128HashTouchedPtr ||
+		uint32(unsafe.Offsetof(i128.HashTouchedLen)) != offI128HashTouchedLen ||
+		uint32(unsafe.Offsetof(i128.HashTouchedCap)) != offI128HashTouchedCap ||
+		uint32(unsafe.Offsetof(i128.HashOverflow)) != offI128HashOverflow ||
+		uint32(unsafe.Sizeof(i128)) != int128ArgsSize {
+		panic("exprjit: int128Args ABI offset mismatch")
+	}
+	var s16 strView16Args
+	if unsafe.Offsetof(s16.RowCount) != offStr16RowCount ||
+		unsafe.Offsetof(s16.RowBase) != offStr16RowBase ||
+		unsafe.Offsetof(s16.ColPtr) != offStr16ColPtr ||
+		unsafe.Offsetof(s16.ArenaPtr) != offStr16ArenaPtr ||
+		unsafe.Offsetof(s16.ArenaLen) != offStr16ArenaLen ||
+		unsafe.Offsetof(s16.NullsPtr) != offStr16NullsPtr ||
+		unsafe.Offsetof(s16.HasNull) != offStr16HasNull ||
+		unsafe.Offsetof(s16.TargetPtr) != offStr16TargetPtr ||
+		unsafe.Offsetof(s16.TargetLen) != offStr16TargetLen ||
+		unsafe.Offsetof(s16.TargetPrefix) != offStr16TargetPrefix ||
+		unsafe.Offsetof(s16.TargetTail) != offStr16TargetTail ||
+		unsafe.Offsetof(s16.OutCount) != offStr16OutCount ||
+		unsafe.Offsetof(s16.OutIndicesPtr) != offStr16OutIndicesPtr ||
+		unsafe.Offsetof(s16.OutBitmaskPtr) != offStr16OutBitmaskPtr ||
+		unsafe.Offsetof(s16.OOBFlag) != offStr16OOBFlag ||
+		unsafe.Sizeof(s16) != strView16ArgsSize {
+		panic("exprjit: strView16Args ABI offset mismatch")
+	}
+	var sv StringView16
+	if unsafe.Sizeof(sv) != 16 || unsafe.Offsetof(sv.Len) != 0 || unsafe.Offsetof(sv.Prefix) != 4 || unsafe.Offsetof(sv.Tail) != 8 {
+		panic("exprjit: StringView16 layout mismatch")
+	}
+	var iv Int128
+	if unsafe.Sizeof(iv) != 16 || unsafe.Offsetof(iv.Lo) != 0 || unsafe.Offsetof(iv.Hi) != 8 {
+		panic("exprjit: Int128 layout mismatch")
+	}
+	var wa wireArgs
+	if unsafe.Offsetof(wa.RowCount) != offWireRowCount ||
+		unsafe.Offsetof(wa.OutPtr) != offWireOutPtr ||
+		unsafe.Offsetof(wa.OutCap) != offWireOutCap ||
+		unsafe.Offsetof(wa.OutPos) != offWireOutPos ||
+		unsafe.Offsetof(wa.ColCount) != offWireColCount ||
+		unsafe.Offsetof(wa.SelIndicesPtr) != offWireSelIndicesPtr ||
+		unsafe.Offsetof(wa.SelCount) != offWireSelCount ||
+		unsafe.Offsetof(wa.OOBFlag) != offWireOOBFlag ||
+		unsafe.Offsetof(wa.ColKinds) != offWireColKinds ||
+		unsafe.Offsetof(wa.ColPtrs) != offWireColPtrs ||
+		unsafe.Offsetof(wa.ColNullsPtrs) != offWireColNullsPtrs ||
+		unsafe.Sizeof(wa) != wireArgsSize {
+		panic("exprjit: wireArgs ABI offset mismatch")
+	}
+	compileWireBinaryHook = compileWireBinaryNative
+}
+
+func prepareWireBinaryArgs(specCopy []WireColSpec, in *WireBinaryInput, wa *wireArgs) error {
+	needWords := (in.RowCount + 63) >> 6
+	wa.RowCount = uint64(in.RowCount)
+	wa.ColCount = uint64(len(specCopy))
+	if len(in.Out) > 0 {
+		wa.OutPtr = uintptr(unsafe.Pointer(&in.Out[0]))
+		wa.OutCap = uint64(len(in.Out))
+	}
+	if len(in.SelIndices) > 0 {
+		wa.SelIndicesPtr = uintptr(unsafe.Pointer(&in.SelIndices[0]))
+		wa.SelCount = uint64(len(in.SelIndices))
+	}
+	for i, sp := range specCopy {
+		c := sp.ColIdx
+		wa.ColKinds[i] = uint64(sp.Kind)
+		switch sp.Kind {
+		case WireColInt64, WireColBool:
+			if len(in.Cols[c]) < in.RowCount {
+				return ErrBounds
+			}
+			wa.ColPtrs[i] = uintptr(unsafe.Pointer(&in.Cols[c][0]))
+		case WireColFloat64:
+			if len(in.F64Cols[c]) < in.RowCount {
+				return ErrBounds
+			}
+			wa.ColPtrs[i] = uintptr(unsafe.Pointer(&in.F64Cols[c][0]))
+		default:
+			return ErrUnsupported
+		}
+		if len(in.ColNulls[c]) > 0 {
+			if len(in.ColNulls[c]) < needWords {
+				return ErrBounds
+			}
+			wa.ColNullsPtrs[i] = uintptr(unsafe.Pointer(&in.ColNulls[c][0]))
+		}
+	}
+	return nil
+}
+
+func prepareStrView16Args(q StrView16Query, in *StrView16Input, res *EvalResult, args *strView16Args) {
+	if q.Sink == SinkFilterBitmask {
+		clear(in.OutBitmask[:(in.RowCount+63)>>6])
+	}
+	args.RowCount = uint64(in.RowCount)
+	args.RowBase = uint64(in.RowBase)
+	args.ColPtr = uintptr(unsafe.Pointer(&in.Col[0]))
+	if len(in.Arena) > 0 {
+		args.ArenaPtr = uintptr(unsafe.Pointer(&in.Arena[0]))
+		args.ArenaLen = uint64(len(in.Arena))
+	}
+	if !in.ColNoNull && len(in.Nulls) > 0 && chunkHasAnyNull(in.Nulls, 0, in.RowCount) {
+		args.NullsPtr = uintptr(unsafe.Pointer(&in.Nulls[0]))
+		args.HasNull = 1
+	}
+	if len(in.Target) > 0 {
+		args.TargetPtr = uintptr(unsafe.Pointer(&in.Target[0]))
+		args.TargetLen = uint64(len(in.Target))
+		pfx, tail := encodeStringView16PrefixTail(in.Target)
+		args.TargetPrefix = uint64(pfx)
+		args.TargetTail = tail
+	}
+	args.OutCount = res.Count
+	if q.Sink == SinkFilterIndices && len(in.OutIndices) > 0 {
+		args.OutIndicesPtr = uintptr(unsafe.Pointer(&in.OutIndices[0]))
+	}
+	if q.Sink == SinkFilterBitmask && len(in.OutBitmask) > 0 {
+		args.OutBitmaskPtr = uintptr(unsafe.Pointer(&in.OutBitmask[0]))
+	}
+}
+
+func evalExecEntry(entry *execEntry, in *EvalInput, res *EvalResult) error {
+	if entry == nil || entry.vp == nil || res == nil {
+		return ErrBounds
+	}
+	return evalNativeCore(entry, entry.vp, in, res)
+}
+
+// Eval executes cp in MorselRows chunks with adaptive per-sub-block NULL
+// dispatch so Go safepoints and async preemption remain responsive.
+// Performs 0 B/op and 0 allocs/op warm.
+func (cp *CompiledProgram) Eval(in *EvalInput, res *EvalResult) error {
+	if cp == nil || cp.vp == nil || res == nil {
+		return ErrBounds
+	}
+	if cp.released.Load() {
+		recordExecUseAfterClose()
+		return ErrCacheClosed
+	}
+	if !cp.IsNative() {
+		if err := cp.vp.CheckBounds(in); err != nil {
+			return err
+		}
+		if cp.vp.Program.Sink == SinkTopKF64 {
+			return cp.vp.Program.evalTopKF64Fast(in, res)
+		}
+		return EvalInterpreted(&cp.vp.Program, in, res)
+	}
+	err := evalNativeCore(cp.entry, cp.vp, in, res)
+	runtime.KeepAlive(cp)
+	return err
+}
+
+func evalNativeCore(entry *execEntry, vp *VerifiedProgram, in *EvalInput, res *EvalResult) error {
+	if err := vp.CheckBounds(in); err != nil {
+		return err
+	}
+	if in.RowCount == 0 {
+		return nil
+	}
+	p := &vp.Program
+
+	var args batchArgs
+	var spill [MaxOps]int64
+	var aggSlots [MaxAggs]multiAggSlot
+	args.OutCount = res.Count
+	if p.Sink == SinkSumF64 || p.Sink == SinkMinMaxSumCountF64 {
+		args.OutSum = int64(math.Float64bits(res.SumF64))
+		args.OutMin = int64(math.Float64bits(res.MinF64))
+		args.OutMax = int64(math.Float64bits(res.MaxF64))
+	} else {
+		args.OutSum = res.Sum
+		args.OutMin = res.Min
+		args.OutMax = res.Max
+	}
+	if res.HasMin {
+		args.HasMin = 1
+	}
+	args.MaxGroups = uint64(p.MaxGroups)
+
+	if vp.ParamMask != 0 {
+		pm := vp.ParamMask
+		for pm != 0 {
+			s := bits.TrailingZeros16(pm)
+			bit := uint16(1) << uint(s)
+			pm &^= bit
+			if (vp.F64ParamMask & bit) != 0 {
+				args.Params[s] = math.Float64bits(in.ParamsF64[s])
+			} else {
+				args.Params[s] = uint64(in.ParamsI64[s])
+			}
+		}
+	}
+
+	if vp.UsesBitset && len(in.Bitset) > 0 {
+		args.BitsetPtr = uintptr(unsafe.Pointer(&in.Bitset[0]))
+		if in.BitsetBits > 0 {
+			args.BitsetBits = in.BitsetBits
+		} else {
+			args.BitsetBits = uint64(len(in.Bitset)) * 64
+		}
+	}
+	if vp.UsesProbe && len(in.ProbeKeys) > 0 {
+		args.ProbeKeysPtr = uintptr(unsafe.Pointer(&in.ProbeKeys[0]))
+		args.ProbeOccupiedPtr = uintptr(unsafe.Pointer(&in.ProbeOccupied[0]))
+		if vp.UsesProbeVals && len(in.ProbeVals) > 0 {
+			args.ProbeValsPtr = uintptr(unsafe.Pointer(&in.ProbeVals[0]))
+		}
+		args.ProbeCap = uint64(len(in.ProbeKeys))
+	}
+	if vp.ProbeSlotMask != 0 {
+		for s := range MaxProbeTables {
+			bit := uint8(1) << uint8(s)
+			if (vp.ProbeSlotMask&bit) != 0 && len(in.ProbeSlotKeys[s]) > 0 {
+				args.ProbeSlotKeysPtr[s] = uintptr(unsafe.Pointer(&in.ProbeSlotKeys[s][0]))
+				args.ProbeSlotOccPtr[s] = uintptr(unsafe.Pointer(&in.ProbeSlotOccupied[s][0]))
+				args.ProbeSlotCap[s] = uint64(len(in.ProbeSlotKeys[s]))
+				if (vp.ProbeSlotValMask&bit) != 0 && len(in.ProbeSlotVals[s]) > 0 {
+					args.ProbeSlotValsPtr[s] = uintptr(unsafe.Pointer(&in.ProbeSlotVals[s][0]))
+				}
+			}
+		}
+	}
+	if vp.BloomSlotMask != 0 {
+		for s := range MaxBlooms {
+			if (vp.BloomSlotMask&(1<<uint8(s))) != 0 && len(in.BloomBlocks[s]) > 0 {
+				args.BloomBlocksPtr[s] = uintptr(unsafe.Pointer(&in.BloomBlocks[s][0]))
+				args.BloomBlockMask[s] = uint64(in.BloomBlockMask[s])
+			}
+		}
+	}
+	if vp.CompressedColMask != 0 {
+		rem := vp.CompressedColMask
+		for rem != 0 {
+			c := bits.TrailingZeros32(rem)
+			rem &^= uint32(1) << uint(c)
+			args.CompressedBase[c] = in.CompressedBase[c]
+		}
+	}
+	if vp.ALPColMask != 0 {
+		rem := vp.ALPColMask
+		for rem != 0 {
+			c := bits.TrailingZeros32(rem)
+			rem &^= uint32(1) << uint(c)
+			args.ALPScale[c] = math.Float64bits(in.ALPScale[c])
+		}
+	}
+	if vp.UsesStrView {
+		if m := vp.StrViewColMask; m != 0 {
+			for s := range MaxStrViewCols {
+				if (m & (1 << uint8(s))) == 0 {
+					continue
+				}
+				if len(in.StrViewArenas[s]) > 0 {
+					args.StrViewArenaPtr[s] = uintptr(unsafe.Pointer(&in.StrViewArenas[s][0]))
+					args.StrViewArenaLen[s] = uint64(len(in.StrViewArenas[s]))
+				}
+			}
+		}
+		if m := vp.StrViewTargetMask; m != 0 {
+			for t := range MaxStrViewCols {
+				if (m & (1 << uint8(t))) == 0 {
+					continue
+				}
+				tgt := in.StrViewTargets[t]
+				if len(tgt) > 0 {
+					args.StrViewTargetPtr[t] = uintptr(unsafe.Pointer(&tgt[0]))
+					args.StrViewTargetLen[t] = uint64(len(tgt))
+					pfx, tail := encodeStringView16PrefixTail(tgt)
+					args.StrViewTargetPrefix[t] = uint64(pfx)
+					args.StrViewTargetTail[t] = tail
+				}
+			}
+		}
+	}
+	if vp.BitsetSlotMask != 0 {
+		for s := range MaxBitsets {
+			if (vp.BitsetSlotMask&(1<<uint8(s))) != 0 && len(in.Bitsets[s]) > 0 {
+				args.BitsetSlotsPtr[s] = uintptr(unsafe.Pointer(&in.Bitsets[s][0]))
+				if in.BitsetSlotsBits[s] > 0 {
+					args.BitsetSlotsBits[s] = in.BitsetSlotsBits[s]
+				} else {
+					args.BitsetSlotsBits[s] = uint64(len(in.Bitsets[s])) * 64
+				}
+			}
+		}
+	}
+
+	if p.Sink == SinkFilterIndices && len(in.OutIndices) > 0 {
+		args.OutIndices = uintptr(unsafe.Pointer(&in.OutIndices[0]))
+	}
+	if (p.Sink == SinkGroupCodeSum || p.Sink == SinkGroupMinMaxSumCount || p.Sink == SinkGroupCodeSumF64) && len(in.GroupSums) > 0 {
+		args.GroupSums = uintptr(unsafe.Pointer(&in.GroupSums[0]))
+		args.GroupCounts = uintptr(unsafe.Pointer(&in.GroupCounts[0]))
+	}
+	if p.Sink == SinkGroupMinMaxSumCount && len(in.GroupMins) > 0 {
+		args.GroupMins = uintptr(unsafe.Pointer(&in.GroupMins[0]))
+		args.GroupMaxs = uintptr(unsafe.Pointer(&in.GroupMaxs[0]))
+	}
+	if (p.Sink == SinkHashGroupSum || p.Sink == SinkHashGroupMinMaxSumCount || p.Sink == SinkHashGroupMultiAgg) && len(in.HashKeys) > 0 {
+		args.HashKeysPtr = uintptr(unsafe.Pointer(&in.HashKeys[0]))
+		if p.HasGroupCol2 && len(in.HashKeys2) > 0 {
+			args.HashKeys2Ptr = uintptr(unsafe.Pointer(&in.HashKeys2[0]))
+		}
+		if len(in.HashSums) > 0 {
+			args.HashSumsPtr = uintptr(unsafe.Pointer(&in.HashSums[0]))
+		}
+		args.HashCountsPtr = uintptr(unsafe.Pointer(&in.HashCounts[0]))
+		args.HashCap = uint64(len(in.HashKeys))
+		args.HashGroups = res.HashGroups
+		args.HashTouchedLen = res.HashTouchedLen
+		if len(in.HashTouched) > 0 {
+			args.HashTouchedPtr = uintptr(unsafe.Pointer(&in.HashTouched[0]))
+			args.HashTouchedCap = uint64(len(in.HashTouched))
+		}
+		if p.Sink == SinkHashGroupMinMaxSumCount {
+			args.HashMinsPtr = uintptr(unsafe.Pointer(&in.HashMins[0]))
+			args.HashMaxsPtr = uintptr(unsafe.Pointer(&in.HashMaxs[0]))
+		}
+	}
+	if p.Sink == SinkHashGroupMultiAgg || p.Sink == SinkGroupMultiAgg {
+		for ai := range p.Aggs {
+			if len(in.HashAggVals[ai]) > 0 {
+				args.HashAggValsPtr[ai] = uintptr(unsafe.Pointer(&in.HashAggVals[ai][0]))
+			}
+			if len(in.HashAggCounts[ai]) > 0 {
+				args.HashAggCountsPtr[ai] = uintptr(unsafe.Pointer(&in.HashAggCounts[ai][0]))
+			}
+		}
+	}
+	if res.HashOverflow {
+		args.HashOverflow = 1
+	}
+	if p.Sink == SinkMultiAgg {
+		for ai, a := range p.Aggs {
+			ar := &res.AggResults[ai]
+			aggSlots[ai].Count = ar.Count
+			switch a.Op {
+			case AggSumI64:
+				aggSlots[ai].Val = uint64(ar.SumI64)
+			case AggMinI64:
+				aggSlots[ai].Val = uint64(ar.MinI64)
+				if !ar.HasVal {
+					aggSlots[ai].Count = 0
+				}
+			case AggMaxI64:
+				aggSlots[ai].Val = uint64(ar.MaxI64)
+				if !ar.HasVal {
+					aggSlots[ai].Count = 0
+				}
+			case AggSumF64:
+				aggSlots[ai].Val = math.Float64bits(ar.SumF64)
+			case AggMinF64:
+				aggSlots[ai].Val = math.Float64bits(ar.MinF64)
+				if !ar.HasVal {
+					aggSlots[ai].Count = 0
+				}
+			case AggMaxF64:
+				aggSlots[ai].Val = math.Float64bits(ar.MaxF64)
+				if !ar.HasVal {
+					aggSlots[ai].Count = 0
+				}
+			}
+		}
+		args.MultiAggOutPtr = uintptr(unsafe.Pointer(&aggSlots[0]))
+	}
+
+	codePtr := entry.codePtr
+	noNullPtr := entry.codeNoNullPtr
+	// Branchless SinkFilterIndices writes outIndices[outCount] before incrementing;
+	// fail safe to interpreter when res.Count + RowCount exceeds len(OutIndices).
+	if p.Sink == SinkFilterIndices && int(res.Count)+in.RowCount > len(in.OutIndices) {
+		return EvalInterpreted(p, in, res)
+	}
+	allowNoNull := noNullPtr != 0
+	usedCol := vp.UsedCol
+	f64Col := vp.F64ColMask
+	compCol := vp.CompressedColMask
+	alpCol := vp.ALPColMask
+	compWidth := vp.CompressedColWidth
+	noNullMask := in.ColNoNullMask
+	total := in.RowCount
+
+	runSpan := func(off, span int, colHasNull uint64, useNoNull bool) {
+		args.RowCount = uint64(span)
+		args.RowBase = uint64(in.RowBase + off)
+		wordOff := off >> 6
+		nWords := (span + 63) >> 6
+
+		if p.Sink == SinkProjectI64 {
+			args.OutI64Ptr = uintptr(unsafe.Pointer(&in.OutI64[off]))
+		}
+		if p.Sink == SinkProjectF64 {
+			args.OutF64Ptr = uintptr(unsafe.Pointer(&in.OutF64[off]))
+		}
+		if (p.Sink == SinkProjectI64 || p.Sink == SinkProjectF64) && len(in.OutNulls) > 0 {
+			clear(in.OutNulls[wordOff : wordOff+nWords])
+			args.OutNullsPtr = uintptr(unsafe.Pointer(&in.OutNulls[wordOff]))
+		} else {
+			args.OutNullsPtr = 0
+		}
+		if p.Sink == SinkFilterBitmask {
+			clear(in.OutBitmask[wordOff : wordOff+nWords])
+			args.OutBitmaskPtr = uintptr(unsafe.Pointer(&in.OutBitmask[wordOff]))
+		}
+
+		rem := usedCol
+		for rem != 0 {
+			c := bits.TrailingZeros32(rem)
+			bit := uint32(1) << uint(c)
+			rem &^= bit
+			if (f64Col & bit) != 0 {
+				args.F64Cols[c] = uintptr(unsafe.Pointer(&in.F64Cols[c][off]))
+			} else if (compCol & bit) != 0 {
+				byteOff := (off * int(compWidth[c])) >> 3
+				args.CompressedCols[c] = uintptr(unsafe.Pointer(&in.CompressedCols[c][byteOff]))
+				if (alpCol & bit) != 0 {
+					if len(in.ALPExcBitmap[c]) > 0 {
+						args.ALPExcBitmapPtr[c] = uintptr(unsafe.Pointer(&in.ALPExcBitmap[c][wordOff]))
+						args.ALPExcValsPtr[c] = uintptr(unsafe.Pointer(&in.ALPExcVals[c][off]))
+					} else {
+						args.ALPExcBitmapPtr[c] = 0
+						args.ALPExcValsPtr[c] = 0
+					}
+				}
+			} else {
+				args.Cols[c] = uintptr(unsafe.Pointer(&in.Cols[c][off]))
+			}
+			if (colHasNull&uint64(bit)) != 0 && len(in.ColNulls[c]) > 0 {
+				args.ColNulls[c] = uintptr(unsafe.Pointer(&in.ColNulls[c][wordOff]))
+			} else {
+				args.ColNulls[c] = 0
+			}
+		}
+		if vp.UsesStrView {
+			if m := vp.StrViewColMask; m != 0 {
+				for s := range MaxStrViewCols {
+					if (m & (1 << uint8(s))) == 0 {
+						continue
+					}
+					args.StrViewColsPtr[s] = uintptr(unsafe.Pointer(&in.StrViewCols[s][off]))
+					if len(in.StrViewNulls[s]) > 0 {
+						args.StrViewNullsPtr[s] = uintptr(unsafe.Pointer(&in.StrViewNulls[s][wordOff]))
+					} else {
+						args.StrViewNullsPtr[s] = 0
+					}
+				}
+			}
+		}
+		args.ColHasNull = colHasNull
+		// Recompute stack-derived pointers immediately before entering NOSPLIT
+		// callJITCode so a stack copy/shrink between morsels can never leave
+		// stale uintptr values in args.
+		args.Spill = uintptr(unsafe.Pointer(&spill[0]))
+		if p.Sink == SinkMultiAgg {
+			args.MultiAggOutPtr = uintptr(unsafe.Pointer(&aggSlots[0]))
+		}
+		if useNoNull && colHasNull == 0 {
+			callJITCode(noNullPtr, unsafe.Pointer(&args))
+		} else {
+			callJITCode(codePtr, unsafe.Pointer(&args))
+		}
+	}
+
+	// Execute in MorselRows (16,384) chunks so GC safepoints never stall.
+	for off := 0; off < total; off += MorselRows {
+		chunk := min(MorselRows, total-off)
+		if !allowNoNull {
+			var staticNull uint64
+			rem := usedCol
+			for rem != 0 {
+				c := bits.TrailingZeros32(rem)
+				bit := uint32(1) << uint(c)
+				rem &^= bit
+				if len(in.ColNulls[c]) > 0 && (noNullMask&bit) == 0 {
+					staticNull |= uint64(bit)
+				}
+			}
+			runSpan(off, chunk, staticNull, false)
+			continue
+		}
+
+		morselNull := anyColHasNull(usedCol, noNullMask, &in.ColNulls, off, chunk)
+		if morselNull == 0 {
+			runSpan(off, chunk, 0, true)
+			continue
+		}
+		if chunk < nullAdaptiveMinRow {
+			runSpan(off, chunk, morselNull, false)
+			continue
+		}
+
+		// Adaptive sub-block coalescing: consecutive clean 1024-row blocks run
+		// together on NEON/AVX2; consecutive dirty blocks coalesce into one call.
+		spanStart := off
+		spanNull := anyColHasNull(usedCol, noNullMask, &in.ColNulls, off, min(nullSubBlockRows, chunk))
+		for sub := off + nullSubBlockRows; sub < off+chunk; sub += nullSubBlockRows {
+			subLen := min(nullSubBlockRows, off+chunk-sub)
+			subNull := anyColHasNull(usedCol, noNullMask, &in.ColNulls, sub, subLen)
+			if (spanNull == 0) == (subNull == 0) {
+				spanNull |= subNull
+				continue
+			}
+			runSpan(spanStart, sub-spanStart, spanNull, spanNull == 0)
+			spanStart = sub
+			spanNull = subNull
+		}
+		runSpan(spanStart, off+chunk-spanStart, spanNull, spanNull == 0)
+	}
+
+	res.Count = args.OutCount
+	if p.Sink == SinkSumF64 || p.Sink == SinkMinMaxSumCountF64 {
+		res.SumF64 = math.Float64frombits(uint64(args.OutSum))
+		res.MinF64 = math.Float64frombits(uint64(args.OutMin))
+		res.MaxF64 = math.Float64frombits(uint64(args.OutMax))
+	} else {
+		res.Sum = args.OutSum
+		res.Min = args.OutMin
+		res.Max = args.OutMax
+	}
+	res.HasMin = args.HasMin != 0
+	res.HashOverflow = args.HashOverflow != 0
+	res.HashGroups = args.HashGroups
+	res.HashTouchedLen = args.HashTouchedLen
+	if p.Sink == SinkMultiAgg {
+		for ai, a := range p.Aggs {
+			ar := &res.AggResults[ai]
+			sl := aggSlots[ai]
+			ar.Count = sl.Count
+			switch a.Op {
+			case AggSumI64:
+				ar.SumI64 = int64(sl.Val)
+				ar.HasVal = sl.Count > 0
+			case AggMinI64:
+				ar.MinI64 = int64(sl.Val)
+				ar.HasVal = sl.Count > 0
+			case AggMaxI64:
+				ar.MaxI64 = int64(sl.Val)
+				ar.HasVal = sl.Count > 0
+			case AggSumF64:
+				ar.SumF64 = math.Float64frombits(sl.Val)
+				ar.HasVal = sl.Count > 0
+			case AggMinF64:
+				ar.MinF64 = math.Float64frombits(sl.Val)
+				ar.HasVal = sl.Count > 0
+			case AggMaxF64:
+				ar.MaxF64 = math.Float64frombits(sl.Val)
+				ar.HasVal = sl.Count > 0
+			}
+		}
+	}
+
+	// Keep entry and all borrowed Go slices alive until after the final native call returns.
+	runtime.KeepAlive(entry)
+	runtime.KeepAlive(in)
+	runtime.KeepAlive(&spill)
+	runtime.KeepAlive(&aggSlots)
+	runtime.KeepAlive(&args)
+	return nil
 }

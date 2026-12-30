@@ -137,6 +137,8 @@ func (a *x64Asm) emitCompressedColumn(i int, n Node) error {
 			a.movImm64(x64RCX, n.Imm)
 			a.addRR(x64RAX, x64RCX)
 		}
+		a.loadDisp32(x64RCX, x64RDI, uint32(offCompressedBase)+c*8)
+		a.addRR(x64RAX, x64RCX)
 	}
 	a.storeNode(i, x64RAX)
 	a.loadDisp32(x64R9, x64RDI, offColNulls+c*8)
@@ -556,6 +558,10 @@ func (a *x64Asm) emitIntScalarNode(i int, n Node) (bool, error) {
 		a.patchRel32(doneNull, done)
 	case OpHashProbeSlotExists, OpHashProbeSlotI64, OpBloomProbe, OpColRefALP:
 		return a.emitStarJoinOrALPNode(i, n, nil)
+	case OpStrView16Cmp:
+		if err := a.emitStrView16Cmp(i, n); err != nil {
+			return false, err
+		}
 	case OpConstI64:
 		a.movImm64(x64RAX, n.Imm)
 		a.storeNode(i, x64RAX)

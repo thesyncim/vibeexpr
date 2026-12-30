@@ -499,6 +499,131 @@ func EvalStrView16Fallback(q StrView16Query, in *StrView16Input, res *EvalResult
 	return nil
 }
 
+// evalStrView16Node evaluates a single StringView16 row comparison with exact
+// German-string semantics. Returns (match, isNull); corrupt out-of-bounds arena
+// descriptors fail closed to (false, true) matching ARM64 and AMD64 native code.
+func evalStrView16Node(v StringView16, arena, target []byte, op StrView16Op) (match, isNull bool) {
+	targetLen := uint64(len(target))
+	targetPrefixU32, targetTail := encodeStringView16PrefixTail(target)
+	targetPrefix := uint64(targetPrefixU32)
+	arenaLen := uint64(len(arena))
+
+	rLen := uint64(v.Len)
+	rPrefix := uint64(v.Prefix)
+	rTail := v.Tail
+
+	switch op {
+	case StrOpEq, StrOpNe:
+		eq := false
+		if rLen == targetLen && rPrefix == targetPrefix {
+			if targetLen <= 4 {
+				eq = true
+			} else if targetLen <= StringView16MaxInline {
+				eq = rTail == targetTail
+			} else {
+				if rTail > arenaLen || rLen > arenaLen-rTail {
+					return false, true
+				}
+				eq = true
+				for i := uint64(4); i < targetLen; i++ {
+					if arena[rTail+i] != target[i] {
+						eq = false
+						break
+					}
+				}
+			}
+		}
+		if op == StrOpEq {
+			return eq, false
+		}
+		return !eq, false
+
+	case StrOpLt, StrOpLe, StrOpGt, StrOpGe:
+		var cmp int
+		if rPrefix < targetPrefix {
+			cmp = -1
+		} else if rPrefix > targetPrefix {
+			cmp = 1
+		} else if rLen <= StringView16MaxInline {
+			if rTail < targetTail {
+				cmp = -1
+			} else if rTail > targetTail {
+				cmp = 1
+			} else if rLen < targetLen {
+				cmp = -1
+			} else if rLen > targetLen {
+				cmp = 1
+			}
+		} else if targetLen <= 4 {
+			cmp = 1
+		} else {
+			if rTail > arenaLen || rLen > arenaLen-rTail {
+				return false, true
+			}
+			cmpEnd := min(rLen, targetLen)
+			for i := uint64(4); i < cmpEnd; i++ {
+				ab := arena[rTail+i]
+				tb := target[i]
+				if ab < tb {
+					cmp = -1
+					break
+				}
+				if ab > tb {
+					cmp = 1
+					break
+				}
+			}
+			if cmp == 0 {
+				if rLen < targetLen {
+					cmp = -1
+				} else if rLen > targetLen {
+					cmp = 1
+				}
+			}
+		}
+		switch op {
+		case StrOpLt:
+			return cmp < 0, false
+		case StrOpLe:
+			return cmp <= 0, false
+		case StrOpGt:
+			return cmp > 0, false
+		case StrOpGe:
+			return cmp >= 0, false
+		}
+
+	case StrOpPrefix:
+		if rLen < targetLen {
+			return false, false
+		}
+		if targetLen == 0 {
+			return true, false
+		}
+		min4 := min(targetLen, 4)
+		prefixMask := (uint64(0xFFFFFFFF) << uint(32-min4*8)) & 0xFFFFFFFF
+		if (rPrefix & prefixMask) != targetPrefix {
+			return false, false
+		}
+		if targetLen <= 4 {
+			return true, false
+		}
+		if rLen <= StringView16MaxInline {
+			tailMask := ^uint64(0) << uint(64-(targetLen-4)*8)
+			return (rTail & tailMask) == targetTail, false
+		}
+		if rTail > arenaLen || rLen > arenaLen-rTail {
+			return false, true
+		}
+		for i := uint64(4); i < targetLen; i++ {
+			if arena[rTail+i] != target[i] {
+				return false, false
+			}
+		}
+		return true, false
+	}
+	return false, true
+}
+
 // verifyStrView16SelfCheck validates that run matches EvalStrView16Fallback
 // across inline strings, arena strings, prefix ties, embedded NULs, NULL
 // bitmaps, and out-of-bounds arena descriptors.

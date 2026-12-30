@@ -12,12 +12,15 @@ const (
 	fastCacheWays = 2
 )
 
-// BoundParams holds literal values lifted into runtime parameter slots.
+// BoundParams holds literal values lifted into runtime parameter slots and
+// per-column FOR/ALP base offsets lifted into EvalInput.CompressedBase.
 type BoundParams struct {
-	I64     [MaxParams]int64
-	F64     [MaxParams]float64
-	I64Mask uint16
-	F64Mask uint16
+	I64                [MaxParams]int64
+	F64                [MaxParams]float64
+	I64Mask            uint16
+	F64Mask            uint16
+	CompressedBase     [MaxCols]int64
+	CompressedBaseMask uint32
 }
 
 // FastCompilerStats reports lock-free L1 cache and literal-lifting counters.
@@ -70,11 +73,13 @@ func NewFastCompiler(cache *CodeCache) *FastCompiler {
 }
 
 // LiftLiteralsToParams rewrites standalone OpConstI64 and OpF64Const nodes
-// into OpParamI64 and OpParamF64 nodes occupying free parameter slots < MaxParams.
+// into OpParamI64 and OpParamF64 nodes occupying free parameter slots < MaxParams,
+// and lifts non-zero OpColRefFOR / OpColRefALP base immediates into
+// BoundParams.CompressedBase[col] when all references to col agree on the same base.
 // Caller-declared parameter slots are never overwritten, and int64/float64 params
 // never share a slot number. Immediates embedded inside other opcodes (such as
-// OpDivConst, OpModConst, OpInBitset64, OpColRefFOR, OpColRefALP, OpBitsetSlot,
-// OpHashProbeSlot*, OpBloomProbe, OpColRefFSST*, and OpJSONBGet*) are left intact.
+// OpDivConst, OpModConst, OpInBitset64, OpBitsetSlot, OpHashProbeSlot*,
+// OpBloomProbe, OpColRefFSST*, and OpJSONBGet*) are left intact.
 //
 // If cap(dstNodes) >= len(p.Nodes), dstNodes is reused to avoid allocation.
 func LiftLiteralsToParams(p *Program, dstNodes []Node) (tmpl Program, bound BoundParams, lifted bool) {
@@ -83,6 +88,12 @@ func LiftLiteralsToParams(p *Program, dstNodes []Node) (tmpl Program, bound Boun
 	}
 
 	usedMask := collectUsedParamMask(p.Nodes)
+	baseMask, bases := collectLiftableCompressedBase(p.Nodes)
+	if baseMask != 0 {
+		bound.CompressedBaseMask = baseMask
+		bound.CompressedBase = bases
+		lifted = true
+	}
 	var dst []Node
 	if cap(dstNodes) >= len(p.Nodes) {
 		dst = dstNodes[:len(p.Nodes)]
@@ -116,6 +127,12 @@ func LiftLiteralsToParams(p *Program, dstNodes []Node) (tmpl Program, bound Boun
 				lifted = true
 				continue
 			}
+		case OpColRefFOR, OpColRefALP:
+			if n.Col < MaxCols && (baseMask&(uint32(1)<<uint(n.Col))) != 0 {
+				n.Imm = 0
+				dst[i] = n
+				continue
+			}
 		}
 		dst[i] = n
 	}
@@ -134,6 +151,39 @@ func LiftLiteralsToParams(p *Program, dstNodes []Node) (tmpl Program, bound Boun
 		Aggs:         p.Aggs,
 	}
 	return tmpl, bound, lifted
+}
+
+func collectLiftableCompressedBase(nodes []Node) (liftMask uint32, bases [MaxCols]int64) {
+	var seen uint32
+	var conflict uint32
+	for i := range nodes {
+		n := &nodes[i]
+		if n.Op != OpColRefFOR && n.Op != OpColRefALP {
+			continue
+		}
+		c := n.Col
+		if c >= MaxCols {
+			continue
+		}
+		bit := uint32(1) << uint(c)
+		if (seen & bit) == 0 {
+			seen |= bit
+			bases[c] = n.Imm
+		} else if bases[c] != n.Imm {
+			conflict |= bit
+		}
+	}
+	liftMask = seen &^ conflict
+	rem := liftMask
+	for rem != 0 {
+		c := bits.TrailingZeros32(rem)
+		bit := uint32(1) << uint(c)
+		rem &^= bit
+		if bases[c] == 0 {
+			liftMask &^= bit
+		}
+	}
+	return liftMask, bases
 }
 
 func collectUsedParamMask(nodes []Node) uint16 {
@@ -157,6 +207,7 @@ func fastTemplateHash(p *Program, bound *BoundParams) (fp uint64, usedMask uint1
 		return 0, 0, false
 	}
 	usedMask = collectUsedParamMask(p.Nodes)
+	baseMask, bases := collectLiftableCompressedBase(p.Nodes)
 	freeMask := ^usedMask
 
 	const prime = 0x9e3779b97f4a7c15
@@ -173,6 +224,13 @@ func fastTemplateHash(p *Program, bound *BoundParams) (fp uint64, usedMask uint1
 	if bound != nil {
 		bound.I64Mask = 0
 		bound.F64Mask = 0
+		bound.CompressedBaseMask = baseMask
+		if baseMask != 0 {
+			bound.CompressedBase = bases
+		}
+	}
+	if baseMask != 0 {
+		lifted = true
 	}
 
 	for i := range p.Nodes {
@@ -205,6 +263,8 @@ func fastTemplateHash(p *Program, bound *BoundParams) (fp uint64, usedMask uint1
 			imm = int64(slot)
 			mask = 0
 			lifted = true
+		} else if (op == OpColRefFOR || op == OpColRefALP) && col < MaxCols && (baseMask&(uint32(1)<<uint(col))) != 0 {
+			imm = 0
 		}
 
 		h = h*prime ^ (uint64(op) | uint64(col)<<8 | uint64(uint32(a))<<16 | uint64(uint32(b))<<32)
@@ -237,6 +297,7 @@ func templateEqual(p, tmpl *Program, usedMask uint16) bool {
 		return false
 	}
 	freeMask := ^usedMask
+	baseMask, _ := collectLiftableCompressedBase(p.Nodes)
 	for i := range p.Nodes {
 		want := p.Nodes[i]
 		if (want.Op == OpConstI64 || want.Op == OpF64Const) && freeMask != 0 {
@@ -247,6 +308,8 @@ func templateEqual(p, tmpl *Program, usedMask uint16) bool {
 				op = OpParamF64
 			}
 			want = Node{Op: op, Imm: int64(slot), A: -1, B: -1, C: -1}
+		} else if (want.Op == OpColRefFOR || want.Op == OpColRefALP) && want.Col < MaxCols && (baseMask&(uint32(1)<<uint(want.Col))) != 0 {
+			want.Imm = 0
 		}
 		if want != tmpl.Nodes[i] {
 			return false
@@ -453,6 +516,13 @@ func (p *FastCompiledPlan) Eval(in *EvalInput, res *EvalResult) error {
 			s := bits.TrailingZeros16(m)
 			localIn.ParamsF64[s] = p.bound.F64[s]
 			m &^= uint16(1) << uint(s)
+		}
+	}
+	if m := p.bound.CompressedBaseMask; m != 0 {
+		for m != 0 {
+			c := bits.TrailingZeros32(m)
+			localIn.CompressedBase[c] += p.bound.CompressedBase[c]
+			m &^= uint32(1) << uint(c)
 		}
 	}
 	return p.cp.Eval(&localIn, res)

@@ -336,38 +336,15 @@ func (a *a64Scalar) emitALPColumn(i int, n Node, dst uint32) error {
 	normalPos := a.pos()
 	a.patchCBZ(noExc, a64TmpA, normalPos)
 	a.patchCBZ(notExc, a64TmpA, normalPos)
-	a.ldrOff(a64TmpB, a64Args, offCompressedCols+c*8)
-	switch n.Mask {
-	case 2:
-		a.lsrImm(a64TmpC, a64Row, 2)
-		a.ldrbIdx(dst, a64TmpB, a64TmpC)
-		a.movZ(a64TmpC, 3, 0)
-		a.and(a64TmpC, a64Row, a64TmpC)
-		a.add(a64TmpC, a64TmpC, a64TmpC)
-		a.lsrv(dst, dst, a64TmpC)
-		a.movZ(a64TmpC, 3, 0)
-		a.and(dst, dst, a64TmpC)
-	case 4:
-		a.lsrImm(a64TmpC, a64Row, 1)
-		a.ldrbIdx(dst, a64TmpB, a64TmpC)
-		a.movZ(a64TmpC, 1, 0)
-		a.and(a64TmpC, a64Row, a64TmpC)
-		a.add(a64TmpC, a64TmpC, a64TmpC)
-		a.add(a64TmpC, a64TmpC, a64TmpC)
-		a.lsrv(dst, dst, a64TmpC)
-		a.movZ(a64TmpC, 0xF, 0)
-		a.and(dst, dst, a64TmpC)
-	case 8:
-		a.ldrbIdx(dst, a64TmpB, a64Row)
-	case 16:
-		a.ldrhIdx(dst, a64TmpB, a64Row)
-	case 32:
-		a.ldrwIdx(dst, a64TmpB, a64Row)
+	if err := a.emitLoadPackedUint(dst, c, n.Mask); err != nil {
+		return err
 	}
 	if n.Imm != 0 {
 		a.loadImm64(a64TmpB, n.Imm)
 		a.add(dst, dst, a64TmpB)
 	}
+	a.ldrOff(a64TmpB, a64Args, offCompressedBase+c*8)
+	a.add(dst, dst, a64TmpB)
 	a.scvtfD(0, dst)
 	a.ldrOff(a64TmpB, a64Args, offALPScale+c*8)
 	a.fmovXtoD(1, a64TmpB)
@@ -818,7 +795,7 @@ func (vp *VerifiedProgram) EmitARM64ALPNEON() ([]uint32, []byte, error) {
 	var baseVReg [MaxOps]int8
 	for i := range p.Nodes {
 		baseVReg[i] = -1
-		if p.Nodes[i].Op == OpColRefALP && p.Nodes[i].Imm != 0 {
+		if p.Nodes[i].Op == OpColRefALP {
 			if curPool >= poolLimit {
 				return nil, nil, ErrUnsupported
 			}
@@ -889,7 +866,11 @@ func (vp *VerifiedProgram) EmitARM64ALPNEON() ([]uint32, []byte, error) {
 		switch n.Op {
 		case OpColRefALP:
 			if baseVReg[i] >= 0 {
-				a.loadImm64(a64TmpA, n.Imm)
+				a.ldrOff(a64TmpA, a64Args, offCompressedBase+uint32(n.Col)*8)
+				if n.Imm != 0 {
+					a.loadImm64(a64TmpB, n.Imm)
+					a.add(a64TmpA, a64TmpA, a64TmpB)
+				}
 				a.dup2D(a64VecPool[baseVReg[i]], a64TmpA)
 			}
 		case OpF64Const:

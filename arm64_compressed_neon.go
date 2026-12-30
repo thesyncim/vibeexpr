@@ -118,6 +118,15 @@ func (vp *VerifiedProgram) emitARM64CompressedNEON(noNull bool) ([]uint32, []byt
 					a.dup2D(vreg(pl.bsBase[i]), a64TmpA)
 				}
 			}
+		case OpColRefFOR:
+			if pl.forBase[i] >= 0 {
+				a.ldrOff(a64TmpA, a64Args, offCompressedBase+uint32(n.Col)*8)
+				if n.Imm != 0 {
+					a.loadImm64(a64TmpB, n.Imm)
+					a.add(a64TmpA, a64TmpA, a64TmpB)
+				}
+				a.dup2D(vreg(pl.forBase[i]), a64TmpA)
+			}
 		}
 	}
 
@@ -233,10 +242,18 @@ func (vp *VerifiedProgram) emitARM64CompressedNEON(noNull bool) ([]uint32, []byt
 					a.neonNeg2D(vScr0, vScr0)
 					a.neonUshr2DImm(vd, vd, 1)
 					a.neonEor16B(vd, vd, vScr0)
-				} else if n.Op == OpColRefFOR && n.Imm != 0 {
-					a.loadImm64(a64TmpA, n.Imm)
-					a.dup2D(vScr0, a64TmpA)
-					a.neonAdd2D(vd, vd, vScr0)
+				} else if n.Op == OpColRefFOR {
+					if pl.forBase[i] >= 0 {
+						a.neonAdd2D(vd, vd, vreg(pl.forBase[i]))
+					} else {
+						a.ldrOff(a64TmpA, a64Args, offCompressedBase+uint32(c)*8)
+						if n.Imm != 0 {
+							a.loadImm64(a64TmpB, n.Imm)
+							a.add(a64TmpA, a64TmpA, a64TmpB)
+						}
+						a.dup2D(vScr0, a64TmpA)
+						a.neonAdd2D(vd, vd, vScr0)
+					}
 				}
 				if hasNull {
 					// Expand 2-bit null mask for this pair from ColNulls[c].
@@ -777,6 +794,7 @@ type compNEONPlan struct {
 	vNull               [MaxOps]int8
 	bsMask              [MaxOps]int8
 	bsBase              [MaxOps]int8
+	forBase             [MaxOps]int8
 }
 
 func planARM64CompressedNEON(p *Program, noNull bool) (*compNEONPlan, error) {
@@ -816,6 +834,7 @@ func tryPlanARM64CompressedNEON(p *Program, pinWidths, noNull bool) (*compNEONPl
 		pl.vNull[i] = -1
 		pl.bsMask[i] = -1
 		pl.bsBase[i] = -1
+		pl.forBase[i] = -1
 	}
 
 	hasComp := false
@@ -1010,6 +1029,7 @@ func tryPlanARM64CompressedNEON(p *Program, pinWidths, noNull bool) (*compNEONPl
 	for r := range dynCount {
 		owner[r] = -1
 	}
+	maxDynUsed := int8(0)
 	takeDyn := func(nodeIdx int) (int8, error) {
 		for r := range dynCount {
 			if owner[r] >= 0 && lastUse[owner[r]] < nodeIdx {
@@ -1019,6 +1039,9 @@ func tryPlanARM64CompressedNEON(p *Program, pinWidths, noNull bool) (*compNEONPl
 		for r := range dynCount {
 			if owner[r] < 0 {
 				owner[r] = nodeIdx
+				if int8(r+1) > maxDynUsed {
+					maxDynUsed = int8(r + 1)
+				}
 				return nextVec + int8(r), nil
 			}
 		}
@@ -1040,6 +1063,16 @@ func tryPlanARM64CompressedNEON(p *Program, pinWidths, noNull bool) (*compNEONPl
 				return nil, err
 			}
 			pl.vNull[i] = nv
+		}
+	}
+
+	// Pin FOR base vectors only in genuinely spare registers so we never evict
+	// pinned width constants or cause dynamic register exhaustion.
+	spareVec := nextVec + maxDynUsed
+	for i, n := range p.Nodes {
+		if n.Op == OpColRefFOR && int(spareVec) < len(a64VecPool) {
+			pl.forBase[i] = spareVec
+			spareVec++
 		}
 	}
 

@@ -211,7 +211,7 @@ func evalNode(n *Node, i, r, wordIdx int, bitMask uint64, in *EvalInput, bitsetB
 		nulls[i] = evalColNull(in.ColNulls[c], wordIdx, bitMask)
 	case OpColRefFOR:
 		c := int(n.Col)
-		vals[i] = int64(readPackedUint(in.CompressedCols[c], r, uint(n.Mask))) + n.Imm
+		vals[i] = int64(readPackedUint(in.CompressedCols[c], r, uint(n.Mask))) + n.Imm + in.CompressedBase[c]
 		nulls[i] = evalColNull(in.ColNulls[c], wordIdx, bitMask)
 	case OpHashProbeExists:
 		if nulls[n.A] {
@@ -312,10 +312,18 @@ func evalNode(n *Node, i, r, wordIdx int, bitMask uint64, in *EvalInput, bitsetB
 				vals[i] = int64(math.Float64bits(in.ALPExcVals[c][r]))
 			} else {
 				u := readPackedUint(in.CompressedCols[c], r, uint(n.Mask))
-				vals[i] = int64(math.Float64bits(float64(int64(u)+n.Imm) * in.ALPScale[c]))
+				vals[i] = int64(math.Float64bits(float64(int64(u)+n.Imm+in.CompressedBase[c]) * in.ALPScale[c]))
 			}
 		} else {
 			vals[i] = 0
+		}
+	case OpStrView16Cmp:
+		c := int(n.Col)
+		if evalColNull(in.StrViewNulls[c], wordIdx, bitMask) {
+			vals[i], nulls[i] = 0, true
+		} else {
+			match, isNull := evalStrView16Node(in.StrViewCols[c][r], in.StrViewArenas[c], in.StrViewTargets[n.Imm], StrView16Op(n.Mask))
+			vals[i], nulls[i] = b2i64(match), isNull
 		}
 	case OpF64ColRef:
 		c := int(n.Col)

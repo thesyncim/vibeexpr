@@ -250,6 +250,9 @@ func buildCanonicalOpProgram(op Op) *Program {
 	case OpColRefALP:
 		nodes = append(nodes, ColRefALP(0, 8, 10))
 		opIdx = 0
+	case OpStrView16Cmp:
+		nodes = append(nodes, StrView16Cmp(0, StrOpEq, 0))
+		opIdx = 0
 	case OpConstI64:
 		nodes = append(nodes, ConstI64(7))
 		opIdx = 0
@@ -419,6 +422,26 @@ func buildCanonicalInput(vp *VerifiedProgram, rows int) EvalInput {
 		for c := range vp.Program.NumCols {
 			if (vp.ALPColMask & (uint32(1) << uint(c))) != 0 {
 				in.ALPScale[c] = 0.25
+			}
+		}
+	}
+	if vp.UsesStrView {
+		var arena StringArena
+		sv := make([]StringView16, rows)
+		for r := range rows {
+			if r%2 == 0 {
+				sv[r] = arena.AppendString("paid")
+			} else {
+				sv[r] = arena.AppendString("pending_long_value")
+			}
+		}
+		for s := range MaxStrViewCols {
+			if (vp.StrViewColMask & (1 << uint8(s))) != 0 {
+				in.StrViewCols[s] = sv
+				in.StrViewArenas[s] = arena.Bytes()
+			}
+			if (vp.StrViewTargetMask & (1 << uint8(s))) != 0 {
+				in.StrViewTargets[s] = []byte("paid")
 			}
 		}
 	}

@@ -456,6 +456,10 @@ func (a *a64Asm) spillEmitIntNodeOpt(i int, n Node, checkNulls bool) (bool, erro
 			a.bic(a64TmpA, a64TmpA, a64TmpB)
 		}
 		a.spillStoreNode(i, a64TmpA)
+	case OpStrView16Cmp:
+		if err := a.emitStrView16Cmp(i, n); err != nil {
+			return false, err
+		}
 	default:
 		return false, nil
 	}

@@ -13,21 +13,7 @@ func x64AllowedReg(r uint8) bool {
 }
 
 func isArgsPtrOffset(off uint32) bool {
-	return (off >= offCols && off < offOutCount && off%8 == 0) ||
-		off == offOutIndices || off == offGroupSums || off == offGroupCounts ||
-		off == offSpill || off == offGroupMins || off == offGroupMaxs ||
-		off == offBitsetPtr || (off >= offF64Cols && off < offHashKeysPtr && off%8 == 0) ||
-		off == offHashKeysPtr || off == offHashSumsPtr || off == offHashCountsPtr ||
-		off == offOutI64Ptr || off == offOutF64Ptr || off == offOutNullsPtr || off == offOutBitmaskPtr ||
-		(off >= offBitsetSlotsPtr && off < offBitsetSlotsBits && off%8 == 0) ||
-		off == offHashTouchedPtr || off == offHashMinsPtr || off == offHashMaxsPtr ||
-		off == offMultiAggOutPtr || off == offHashKeys2Ptr ||
-		(off >= offHashAggValsPtr && off < offCompressedCols && off%8 == 0) ||
-		(off >= offCompressedCols && off < offProbeKeysPtr && off%8 == 0) ||
-		off == offProbeKeysPtr || off == offProbeValsPtr || off == offProbeOccupiedPtr ||
-		(off >= offProbeSlotKeysPtr && off < offProbeSlotCap && off%8 == 0) ||
-		(off >= offBloomBlocksPtr && off < offBloomBlockMask && off%8 == 0) ||
-		(off >= offALPExcBitmapPtr && off < batchArgsSize && off%8 == 0)
+	return isBatchArgsPointerOffset(off)
 }
 
 type x64InstKind uint8
@@ -471,7 +457,9 @@ func VerifyAMD64Code(code []byte) error {
 			rdxIsCap = false
 		} else if inst.kind == x64KindLoadArgs && inst.dst == x64RDX {
 			disp := binary.LittleEndian.Uint32(code[pos-4 : pos])
-			rdxIsCap = disp == offProbeCap || (disp >= offProbeSlotCap && disp < offBloomBlocksPtr && disp%8 == 0)
+			rdxIsCap = disp == offProbeCap ||
+				(disp >= offProbeSlotCap && disp < offBloomBlocksPtr && disp%8 == 0) ||
+				isStrViewTargetLenOffset(disp)
 		}
 		inst.next = pos
 		insts = append(insts, inst)
@@ -508,7 +496,7 @@ func VerifyAMD64Code(code []byte) error {
 			}
 			if isProbeCmp && ins.isJB {
 				probeBackCount++
-				if probeBackCount > 16 {
+				if probeBackCount > 32 {
 					return fmt.Errorf("%w: pc=%d too many probe backward branches", ErrVerifyRejected, ins.pc)
 				}
 				continue

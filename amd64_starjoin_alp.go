@@ -304,6 +304,8 @@ func (a *x64Asm) emitStarJoinOrALPNode(i int, n Node, earlyExit *[]int) (bool, e
 			a.movImm64(x64RCX, n.Imm)
 			a.addRR(x64RAX, x64RCX)
 		}
+		a.loadDisp32(x64RCX, x64RDI, uint32(offCompressedBase)+c*8)
+		a.addRR(x64RAX, x64RCX)
 		a.vpxor(0, 0, 0)
 		a.vcvtsi2sd(0, 0, x64RAX)
 		a.loadDisp32(x64RCX, x64RDI, uint32(offALPScale)+c*8)
@@ -577,6 +579,15 @@ func (vp *VerifiedProgram) EmitAMD64ALPAVX2() ([]byte, error) {
 		a.vpxor(4, 4, 4) // YMM4 = 4-lane vector sum accumulator
 	}
 
+	// Hoist effective FOR base (CompressedBase[col] + Imm) once before main loop into YMM3.
+	a.loadDisp32(x64RCX, x64RDI, uint32(offCompressedBase)+col*8)
+	if alpNode.Imm != 0 {
+		a.movImm64(x64RAX, alpNode.Imm)
+		a.addRR(x64RCX, x64RAX)
+	}
+	a.vmovqFromGPR(3, x64RCX)
+	a.vpbroadcastq(3, 3)
+
 	mainHead := len(a.b)
 	// Unpack 4 consecutive width-bit unsigned integers [RSI, RSI+3] into Spill[0..3].
 	a.emitCompressedLoad4ToSpill(0, Node{
@@ -584,12 +595,9 @@ func (vp *VerifiedProgram) EmitAMD64ALPAVX2() ([]byte, error) {
 		Col:  alpNode.Col,
 		Mask: alpNode.Mask,
 	})
-	if alpNode.Imm != 0 {
-		a.loadSpill4(0, 0)
-		a.loadImmYMM(1, alpNode.Imm)
-		a.vpaddq(0, 0, 1)
-		a.storeSpill4(0, 0, 1)
-	}
+	a.loadSpill4(0, 0)
+	a.vpaddq(0, 0, 3)
+	a.storeSpill4(0, 0, 1)
 
 	// Convert 4 int64 lanes in Spill[0..3] to float64 bits in Spill[0..3].
 	a.loadDisp32(x64R9, x64RDI, offSpill)
