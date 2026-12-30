@@ -93,7 +93,7 @@ func decodeDateTime(text string, preferTime bool) (dateTime, error) {
 				nLoose++
 			}
 		case c == '+' || c == '-':
-			if !dt.hasTime || dt.hasZone {
+			if !dt.hasTime || dt.hasZone || dt.zoneName != "" {
 				return dt, ErrDateTimeSyntax
 			}
 			z, err := parseZoneOffset(field)
@@ -102,6 +102,16 @@ func decodeDateTime(text string, preferTime bool) (dateTime, error) {
 			}
 			dt.hasZone, dt.zone = true, z
 		case textscan.IsAlpha(c):
+			// Dated IANA timezone names like "America/New_York" contain '/'
+			// and must not be mistaken for slash-separated text dates once a
+			// date has already been parsed.
+			if dt.hasDate && indexByte(field, '/', '/') >= 0 {
+				if dt.hasZone || dt.zoneName != "" {
+					return dt, ErrDateTimeSyntax
+				}
+				dt.zoneName = field
+				continue
+			}
 			// "Jan-05-2024" and "05-Jan-2024" arrive split by the
 			// field scanner only at spaces, so handle dashed text dates.
 			if hasDateSeparator(field) {
@@ -130,7 +140,7 @@ func decodeDateTime(text string, preferTime bool) (dateTime, error) {
 				dt.bc = true
 			case equalFoldASCII(field, "z"), equalFoldASCII(field, "zulu"),
 				equalFoldASCII(field, "utc"), equalFoldASCII(field, "gmt"):
-				if dt.hasZone {
+				if dt.hasZone || dt.zoneName != "" {
 					return dt, ErrDateTimeSyntax
 				}
 				dt.hasZone = true
@@ -149,7 +159,7 @@ func decodeDateTime(text string, preferTime bool) (dateTime, error) {
 				dt.relative, dt.relativeDays = true, -1
 			default:
 				z, ok := lookupDefaultZoneOffset(field)
-				if !ok || dt.hasZone {
+				if !ok || dt.hasZone || dt.zoneName != "" {
 					return dt, ErrDateTimeSyntax
 				}
 				dt.hasZone, dt.zone = true, z

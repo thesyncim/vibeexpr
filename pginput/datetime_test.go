@@ -80,8 +80,31 @@ func TestParseTimeMatchesPostgreSQL(t *testing.T) {
 	}{
 		{"10:11:12", false, "10:11:12", nil},
 		{"24:00", false, "24:00:00", nil},
+		{"24:00:00", false, "24:00:00", nil},
 		{"23:59:60", false, "24:00:00", nil},
+		{"23:59:59.999999", false, "23:59:59.999999", nil},
 		{"23:59:59.9999999", false, "24:00:00", nil},
+		{"24:00:00 PDT", true, "24:00:00-07", nil},
+		{"23:59:60 PDT", true, "24:00:00-07", nil},
+		{"23:59:59.999999 PDT", true, "23:59:59.999999-07", nil},
+		{"23:59:59.9999999 PDT", true, "24:00:00-07", nil},
+		{"2003-03-07 15:36:39 America/New_York", false, "15:36:39", nil},
+		{"2003-07-07 15:36:39 America/New_York", false, "15:36:39", nil},
+		{"2003-03-07 15:36:39 America/New_York", true, "15:36:39-05", nil},
+		{"2003-07-07 15:36:39 America/New_York", true, "15:36:39-04", nil},
+		{"15:36:39 America/New_York", false, "", ErrDateTimeSyntax},
+		{"15:36:39 America/New_York", true, "", ErrDateTimeSyntax},
+		{"15:36:39 m2", true, "", ErrDateTimeSyntax},
+		{"15:36:39 MSK m2", true, "", ErrDateTimeSyntax},
+		{"2003-03-07 15:36:39 America/Does_Not_Exist", true, "", ErrDateTimeSyntax},
+		{"24:00:00.01", false, "", ErrDateTimeField},
+		{"23:59:60.01", false, "", ErrDateTimeField},
+		{"24:01:00", false, "", ErrDateTimeField},
+		{"25:00:00", false, "", ErrDateTimeField},
+		{"24:00:00.01 PDT", true, "", ErrDateTimeField},
+		{"23:59:60.01 PDT", true, "", ErrDateTimeField},
+		{"24:01:00 PDT", true, "", ErrDateTimeField},
+		{"25:00:00 PDT", true, "", ErrDateTimeField},
 		{"1:2:3", false, "01:02:03", nil},
 		{"1:2", false, "01:02:00", nil},
 		{"10:11:12.1234567", false, "10:11:12.123457", nil},
@@ -174,6 +197,38 @@ func TestParseTimeMatchesPostgreSQL(t *testing.T) {
 		}
 	}); got != 0 {
 		t.Errorf("ParseTime(tz abbrev) allocs = %v, want 0", got)
+	}
+	if got := testing.AllocsPerRun(100, func() {
+		if _, _, err := ParseTime("10:11:12.123456", false, time.Time{}); err != nil {
+			t.Fatal(err)
+		}
+	}); got != 0 {
+		t.Errorf("ParseTime(iso fast) allocs = %v, want 0", got)
+	}
+}
+
+func TestRoundTimeMicros(t *testing.T) {
+	cases := []struct {
+		micros int64
+		prec   int
+		want   int64
+	}{
+		{86_399_990_000, 2, 86_399_990_000},
+		{86_399_995_000, 2, MaxTimeMicros},
+		{86_399_994_999, 2, 86_399_990_000},
+		{86_399_500_000, 0, MaxTimeMicros},
+		{86_399_499_999, 0, 86_399_000_000},
+		{12_345_678, 3, 12_346_000},
+		{12_345_678, 6, 12_345_678},
+		{12_345_678, -1, 12_345_678},
+		{MaxTimeMicros, 2, MaxTimeMicros},
+		{MaxTimeMicros + 5, 6, MaxTimeMicros},
+		{-10, 2, 0},
+	}
+	for _, tc := range cases {
+		if got := RoundTimeMicros(tc.micros, tc.prec); got != tc.want {
+			t.Errorf("RoundTimeMicros(%d, %d) = %d, want %d", tc.micros, tc.prec, got, tc.want)
+		}
 	}
 }
 

@@ -71,6 +71,7 @@ type dateTime struct {
 	micros           int64
 	hasZone          bool
 	zone             int // seconds east of UTC
+	zoneName         string
 	meridian         int // 0 none, 1 AM, 2 PM
 	special          DateSpecial
 	relativeDays     int
@@ -97,7 +98,14 @@ func ParseDate(text string, now time.Time) (Date, error) {
 	case !dt.hasDate:
 		return Date{}, ErrDateTimeSyntax
 	}
-	return finishDate(dt)
+	d, err := finishDate(dt)
+	if err != nil {
+		return Date{}, err
+	}
+	if err := dt.resolveZoneName(d); err != nil {
+		return Date{}, err
+	}
+	return d, nil
 }
 
 // UTC epoch bounds for years [MinDateYear, MaxDateYear] (0001-01-01..9999-12-31).
@@ -135,6 +143,9 @@ func ParseTimestamp(text string, withZone bool, now time.Time) (time.Time, DateS
 	default:
 		d, err := finishDate(dt)
 		if err != nil {
+			return time.Time{}, 0, err
+		}
+		if err := dt.resolveZoneName(d); err != nil {
 			return time.Time{}, 0, err
 		}
 		days = daysFromCivil(d.Year, d.Month, d.Day)
@@ -217,14 +228,67 @@ func ParseTime(text string, withZone bool, now time.Time) (micros int64, zone in
 		return 0, 0, ErrDateTimeSyntax
 	}
 	if dt.hasDate {
-		if _, err := finishDate(dt); err != nil && err != ErrDateRange {
+		d, err := finishDate(dt)
+		if err != nil && err != ErrDateRange {
 			return 0, 0, err
 		}
+		if dt.zoneName != "" {
+			if err == ErrDateRange {
+				d = Date{Year: dt.year, Month: dt.month, Day: dt.day}
+			}
+			if err := dt.resolveZoneName(d); err != nil {
+				return 0, 0, err
+			}
+		}
+	} else if dt.zoneName != "" {
+		return 0, 0, ErrDateTimeSyntax
 	}
 	if withZone {
 		zone = dt.zone
 	}
 	return dt.micros, zone, nil
+}
+
+func (dt *dateTime) resolveZoneName(d Date) error {
+	if dt.zoneName == "" {
+		return nil
+	}
+	loc, err := time.LoadLocation(dt.zoneName)
+	if err != nil {
+		return ErrDateTimeSyntax
+	}
+	secs := dt.micros / 1_000_000
+	nsec := (dt.micros % 1_000_000) * 1000
+	t := time.Date(d.Year, time.Month(d.Month), d.Day, int(secs/3600), int(secs/60%60), int(secs%60), int(nsec), loc)
+	_, off := t.Zone()
+	dt.hasZone = true
+	dt.zone = off
+	dt.zoneName = ""
+	return nil
+}
+
+var timeScales = [7]int64{1_000_000, 100_000, 10_000, 1_000, 100, 10, 1}
+var timeOffsets = [7]int64{500_000, 50_000, 5_000, 500, 50, 5, 0}
+
+// RoundTimeMicros rounds micros to precision decimal places (0..6) using
+// PostgreSQL AdjustTimeForTypmod half-away-from-zero rounding, clamped to
+// [0, MaxTimeMicros].
+func RoundTimeMicros(micros int64, precision int) int64 {
+	if precision >= 0 && precision < 6 {
+		scale, off := timeScales[precision], timeOffsets[precision]
+		if micros >= 0 {
+			micros = ((micros + off) / scale) * scale
+		} else {
+			micros = -((((-micros) + off) / scale) * scale)
+		}
+	}
+	if micros > MaxTimeMicros {
+		return MaxTimeMicros
+	}
+	if micros < 0 {
+		return 0
+	}
+	return micros
 }
 
 // AppendTime appends a TIME (or, withZone, TIME WITH TIME ZONE) value in
