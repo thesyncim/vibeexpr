@@ -11,11 +11,23 @@ import "fmt"
 // SinkFilterIndices. Trailing 0..3 rows are finished by a scalar tail loop.
 // Returns a descriptive ErrUnsupported for any unsupported program shape.
 func (vp *VerifiedProgram) EmitARM64CompressedNEON() ([]uint32, []byte, error) {
+	return vp.emitARM64CompressedNEON(false)
+}
+
+// EmitARM64CompressedNEONNoNull compiles a compressed-column ARM64 NEON kernel
+// assuming every input column has zero NULLs (checked at dispatch time via
+// ColNulls/ColNoNullMask). Dropping per-column null masks frees vector registers
+// so multi-column queries keep pinned width constants and emit zero null checks.
+func (vp *VerifiedProgram) EmitARM64CompressedNEONNoNull() ([]uint32, []byte, error) {
+	return vp.emitARM64CompressedNEON(true)
+}
+
+func (vp *VerifiedProgram) emitARM64CompressedNEON(noNull bool) ([]uint32, []byte, error) {
 	if vp == nil || len(vp.Program.Nodes) > MaxOps {
 		return nil, nil, ErrInvalidIR
 	}
 	p := &vp.Program
-	pl, err := planARM64CompressedNEON(p)
+	pl, err := planARM64CompressedNEON(p, noNull)
 	if err != nil {
 		return nil, nil, err
 	}
@@ -30,7 +42,10 @@ func (vp *VerifiedProgram) EmitARM64CompressedNEON() ([]uint32, []byte, error) {
 	vScr1 := vreg(pl.vScr1)
 	vScr2 := vreg(pl.vScr2)
 	vOne := vreg(pl.vOne)
-	vLaneMask := vreg(pl.vLaneMask)
+	var vLaneMask uint32
+	if pl.vLaneMask >= 0 {
+		vLaneMask = vreg(pl.vLaneMask)
+	}
 
 	// Prologue: load RowCount into X2; return immediately if 0.
 	a.ldrOff(a64Count, a64Args, offRowCount)
@@ -46,13 +61,15 @@ func (vp *VerifiedProgram) EmitARM64CompressedNEON() ([]uint32, []byte, error) {
 	// Initialize pinned vector constants once before the main loop.
 	a.movZ(a64TmpA, 1, 0)
 	a.dup2D(vOne, a64TmpA)
-	// vLaneMask = {1, 2} via args.Spill[0..1].
-	a.ldrOff(a64TmpC, a64Args, offSpill)
-	a.movZ(a64TmpA, 1, 0)
-	a.strOff(a64TmpA, a64TmpC, 0)
-	a.movZ(a64TmpA, 2, 0)
-	a.strOff(a64TmpA, a64TmpC, 8)
-	a.ldrQOff(vLaneMask, a64TmpC, 0)
+	if pl.vLaneMask >= 0 {
+		// vLaneMask = {1, 2} via args.Spill[0..1].
+		a.ldrOff(a64TmpC, a64Args, offSpill)
+		a.movZ(a64TmpA, 1, 0)
+		a.strOff(a64TmpA, a64TmpC, 0)
+		a.movZ(a64TmpA, 2, 0)
+		a.strOff(a64TmpA, a64TmpC, 8)
+		a.ldrQOff(vLaneMask, a64TmpC, 0)
+	}
 
 	if pl.v64 >= 0 {
 		a.movZ(a64TmpA, 64, 0)
@@ -221,23 +238,25 @@ func (vp *VerifiedProgram) EmitARM64CompressedNEON() ([]uint32, []byte, error) {
 					a.dup2D(vScr0, a64TmpA)
 					a.neonAdd2D(vd, vd, vScr0)
 				}
-				// Expand 2-bit null mask for this pair from ColNulls[c].
-				a.ldrOff(a64TmpB, a64Args, offColNulls+uint32(c)*8)
-				noNull := a.pos()
-				a.cbz(a64TmpB, 0)
-				a.lsrImm(a64TmpC, a64Row, 6)
-				a.ldrIdx8(a64TmpB, a64TmpB, a64TmpC)
-				a.lsrv(a64TmpB, a64TmpB, a64Row)
-				if pairIdx == 1 {
-					a.lsrImm(a64TmpB, a64TmpB, 2)
+				if hasNull {
+					// Expand 2-bit null mask for this pair from ColNulls[c].
+					a.ldrOff(a64TmpB, a64Args, offColNulls+uint32(c)*8)
+					noNullLbl := a.pos()
+					a.cbz(a64TmpB, 0)
+					a.lsrImm(a64TmpC, a64Row, 6)
+					a.ldrIdx8(a64TmpB, a64TmpB, a64TmpC)
+					a.lsrv(a64TmpB, a64TmpB, a64Row)
+					if pairIdx == 1 {
+						a.lsrImm(a64TmpB, a64TmpB, 2)
+					}
+					a.dup2D(vn, a64TmpB)
+					a.neonCmtst2D(vn, vn, vLaneMask)
+					doneNull := a.pos()
+					a.b(0)
+					a.patchCBZ(noNullLbl, a64TmpB, a.pos())
+					a.neonEor16B(vn, vn, vn)
+					a.patchB(doneNull, a.pos())
 				}
-				a.dup2D(vn, a64TmpB)
-				a.neonCmtst2D(vn, vn, vLaneMask)
-				doneNull := a.pos()
-				a.b(0)
-				a.patchCBZ(noNull, a64TmpB, a.pos())
-				a.neonEor16B(vn, vn, vn)
-				a.patchB(doneNull, a.pos())
 
 			case OpNeg:
 				a.neonNeg2D(vd, vreg(pl.vLoc[n.A]))
@@ -344,6 +363,12 @@ func (vp *VerifiedProgram) EmitARM64CompressedNEON() ([]uint32, []byte, error) {
 				va := vreg(pl.vLoc[n.A])
 				vb := vreg(pl.vLoc[n.B])
 				vc := vreg(pl.vLoc[n.C])
+				if !hasNull && pl.vNull[n.A] < 0 && pl.vNull[n.B] < 0 && pl.vNull[n.C] < 0 {
+					a.neonCmge2D(vd, va, vb)
+					a.neonCmge2D(vScr0, vc, va)
+					a.neonAnd16B(vd, vd, vScr0)
+					break
+				}
 				aN := emitNullOrZero(pl.vNull[n.A], vScr0)
 				bN := emitNullOrZero(pl.vNull[n.B], vScr1)
 				a.neonCmge2D(vd, va, vb)    // ge
@@ -411,6 +436,10 @@ func (vp *VerifiedProgram) EmitARM64CompressedNEON() ([]uint32, []byte, error) {
 			case OpOr:
 				va := vreg(pl.vLoc[n.A])
 				vb := vreg(pl.vLoc[n.B])
+				if !hasNull && pl.vNull[n.A] < 0 && pl.vNull[n.B] < 0 {
+					a.neonOrr16B(vd, va, vb)
+					break
+				}
 				aN := emitNullOrZero(pl.vNull[n.A], vScr0)
 				a.neonBic16B(vScr0, va, aN) // aT
 				bN := emitNullOrZero(pl.vNull[n.B], vScr1)
@@ -427,6 +456,12 @@ func (vp *VerifiedProgram) EmitARM64CompressedNEON() ([]uint32, []byte, error) {
 				va := vreg(pl.vLoc[n.A])
 				vb := vreg(pl.vLoc[n.B])
 				vc := vreg(pl.vLoc[n.C])
+				if !hasNull && pl.vNull[n.A] < 0 && pl.vNull[n.B] < 0 && pl.vNull[n.C] < 0 {
+					a.neonOrr16B(vScr0, va, va)
+					a.neonBsl16B(vScr0, vb, vc)
+					a.neonOrr16B(vd, vScr0, vScr0)
+					break
+				}
 				aN := emitNullOrZero(pl.vNull[n.A], vScr0)
 				a.neonBic16B(vScr1, va, aN) // condT
 				a.neonOrr16B(vScr0, vScr1, vScr1)
@@ -442,6 +477,10 @@ func (vp *VerifiedProgram) EmitARM64CompressedNEON() ([]uint32, []byte, error) {
 			case OpCoalesce:
 				va := vreg(pl.vLoc[n.A])
 				vb := vreg(pl.vLoc[n.B])
+				if !hasNull && pl.vNull[n.A] < 0 {
+					a.neonOrr16B(vd, va, va)
+					break
+				}
 				aN := emitNullOrZero(pl.vNull[n.A], vScr0)
 				a.neonOrr16B(vScr1, aN, aN)
 				a.neonBsl16B(vScr1, vb, va)
@@ -452,10 +491,18 @@ func (vp *VerifiedProgram) EmitARM64CompressedNEON() ([]uint32, []byte, error) {
 				}
 
 			case OpIsNull:
+				if pl.vNull[n.A] < 0 {
+					a.neonEor16B(vd, vd, vd)
+					break
+				}
 				aN := emitNullOrZero(pl.vNull[n.A], vScr0)
 				a.neonOrr16B(vd, aN, aN)
 
 			case OpIsNotNull:
+				if pl.vNull[n.A] < 0 {
+					a.neonCmeq2D(vd, vOne, vOne)
+					break
+				}
 				aN := emitNullOrZero(pl.vNull[n.A], vScr0)
 				a.neonNot16B(vd, aN)
 
@@ -475,6 +522,11 @@ func (vp *VerifiedProgram) EmitARM64CompressedNEON() ([]uint32, []byte, error) {
 			case OpIsDistinctFrom:
 				va := vreg(pl.vLoc[n.A])
 				vb := vreg(pl.vLoc[n.B])
+				if pl.vNull[n.A] < 0 && pl.vNull[n.B] < 0 {
+					a.neonCmeq2D(vd, va, vb)
+					a.neonNot16B(vd, vd)
+					break
+				}
 				a.neonCmeq2D(vScr0, va, vb)
 				a.neonNot16B(vScr0, vScr0) // valNe
 				aN := emitNullOrZero(pl.vNull[n.A], vScr1)
@@ -678,7 +730,11 @@ func (vp *VerifiedProgram) EmitARM64CompressedNEON() ([]uint32, []byte, error) {
 	a.patchBCond(skipTail, a64CondHS, retPos)
 	a.emit(a64RET)
 
-	return a.finalize(VerifyARM64Code, "compressed-neon")
+	label := "compressed-neon"
+	if noNull {
+		label = "compressed-neon-nonull"
+	}
+	return a.finalize(VerifyARM64Code, label)
 }
 
 var compressedWidths = [5]uint64{2, 4, 8, 16, 32}
@@ -723,20 +779,20 @@ type compNEONPlan struct {
 	bsBase              [MaxOps]int8
 }
 
-func planARM64CompressedNEON(p *Program) (*compNEONPlan, error) {
-	pl, err := tryPlanARM64CompressedNEON(p, true)
+func planARM64CompressedNEON(p *Program, noNull bool) (*compNEONPlan, error) {
+	pl, err := tryPlanARM64CompressedNEON(p, true, noNull)
 	if err == nil {
 		return pl, nil
 	}
 	// Retry without pinning per-width shift/mask vectors if register pressure caused overflow.
-	pl2, err2 := tryPlanARM64CompressedNEON(p, false)
+	pl2, err2 := tryPlanARM64CompressedNEON(p, false, noNull)
 	if err2 == nil {
 		return pl2, nil
 	}
 	return nil, err
 }
 
-func tryPlanARM64CompressedNEON(p *Program, pinWidths bool) (*compNEONPlan, error) {
+func tryPlanARM64CompressedNEON(p *Program, pinWidths, noNull bool) (*compNEONPlan, error) {
 	switch p.Sink {
 	case SinkCount, SinkSumI64, SinkMinMaxSumCount, SinkFilterBitmask, SinkFilterIndices:
 	default:
@@ -745,6 +801,7 @@ func tryPlanARM64CompressedNEON(p *Program, pinWidths bool) (*compNEONPlan, erro
 
 	pl := &compNEONPlan{
 		pinWidths: pinWidths,
+		vLaneMask: -1,
 		v64:       -1, vCnt: -1, vSum: -1, vMin: -1, vMax: -1,
 	}
 	for i := range pl.widthConst {
@@ -780,7 +837,7 @@ func tryPlanARM64CompressedNEON(p *Program, pinWidths bool) (*compNEONPlan, erro
 			pl.colWidth[c] = n.Mask
 			widthUsed[wi] = true
 			hasComp = true
-			mayNull[i] = true
+			mayNull[i] = !noNull
 		case OpConstI64, OpParamI64:
 			mayNull[i] = false
 		case OpIsNull, OpIsNotNull, OpIsDistinctFrom:
@@ -860,8 +917,10 @@ func tryPlanARM64CompressedNEON(p *Program, pinWidths bool) (*compNEONPlan, erro
 	if pl.vOne, err = allocVec(); err != nil {
 		return nil, err
 	}
-	if pl.vLaneMask, err = allocVec(); err != nil {
-		return nil, err
+	if !noNull {
+		if pl.vLaneMask, err = allocVec(); err != nil {
+			return nil, err
+		}
 	}
 	if hasBitset {
 		if pl.v64, err = allocVec(); err != nil {
