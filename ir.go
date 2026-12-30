@@ -768,6 +768,7 @@ func (p *Program) CheckBounds(in *EvalInput) error {
 	if in.RowCount == 0 {
 		return nil
 	}
+	var usedColMask uint32
 	var f64Mask uint32
 	var compMask uint32
 	var compWidth [MaxCols]uint8
@@ -782,14 +783,24 @@ func (p *Program) CheckBounds(in *EvalInput) error {
 	usesProbeVals := false
 	for i := range p.Nodes {
 		switch p.Nodes[i].Op {
+		case OpColRef:
+			c := p.Nodes[i].Col
+			if int(c) < p.NumCols && int(c) < MaxCols {
+				usedColMask |= uint32(1) << uint(c)
+			}
 		case OpF64ColRef:
-			f64Mask |= uint32(1) << uint(p.Nodes[i].Col)
+			c := p.Nodes[i].Col
+			if int(c) < p.NumCols && int(c) < MaxCols {
+				usedColMask |= uint32(1) << uint(c)
+				f64Mask |= uint32(1) << uint(c)
+			}
 		case OpColRefBitPacked, OpColRefZigZagW, OpColRefFOR, OpColRefALP:
 			c := p.Nodes[i].Col
 			w := p.Nodes[i].Mask
 			if !isValidPackedWidth(w) || int(c) >= p.NumCols {
 				return ErrInvalidIR
 			}
+			usedColMask |= uint32(1) << uint(c)
 			compMask |= uint32(1) << uint(c)
 			compWidth[c] = uint8(w)
 			if p.Nodes[i].Op == OpColRefALP {
@@ -831,19 +842,19 @@ func (p *Program) CheckBounds(in *EvalInput) error {
 			c := p.Nodes[i].Col
 			t := p.Nodes[i].Imm
 			op := StrView16Op(p.Nodes[i].Mask)
-			if int(c) >= MaxStrViewCols || t < 0 || t >= MaxStrViewCols || op < StrOpEq || op > StrOpPrefix {
+			if int(c) >= MaxStrViewCols || t < 0 || t >= MaxStrViewCols || op < StrOpEq || op > StrOpIsNotNull {
 				return ErrInvalidIR
 			}
 			strViewColMask |= 1 << c
 		}
 	}
-	var allCols uint32
-	if p.NumCols >= 32 {
-		allCols = ^uint32(0)
-	} else {
-		allCols = (uint32(1) << uint(p.NumCols)) - 1
+	if p.GroupCol >= 0 && p.GroupCol < p.NumCols && p.GroupCol < MaxCols {
+		usedColMask |= uint32(1) << uint(p.GroupCol)
 	}
-	return p.checkBoundsWithMetaV3(in, allCols, f64Mask, compMask, alpMask, compWidth, usesBitset, slotMask, usesProbe, usesProbeVals, probeSlotMask, probeSlotValMask, bloomSlotMask, strViewColMask)
+	if p.HasGroupCol2 && p.GroupCol2 >= 0 && p.GroupCol2 < p.NumCols && p.GroupCol2 < MaxCols {
+		usedColMask |= uint32(1) << uint(p.GroupCol2)
+	}
+	return p.checkBoundsWithMetaV3(in, usedColMask, f64Mask, compMask, alpMask, compWidth, usesBitset, slotMask, usesProbe, usesProbeVals, probeSlotMask, probeSlotValMask, bloomSlotMask, strViewColMask)
 }
 
 func isValidPackedWidth(w uint64) bool {

@@ -57,25 +57,50 @@ func EmitARM64StrView16(q StrView16Query) ([]uint32, []byte, error) {
 	outerHead := a.pos()
 
 	// Optional NULL bitmap check.
-	a.ldrOff(rMatch, a64Args, offStr16HasNull)
-	afterNull := a.pos()
-	a.cbz(rMatch, 0)
-	a.ldrOff(rTmp, a64Args, offStr16NullsPtr)
-	a.lsrImm(rLen, a64Row, 6)
-	a.ldrIdx8(rPrefix, rTmp, rLen)
-	a.lsrv(rPrefix, rPrefix, a64Row)
-	a.movZ(rTail, 1, 0)
-	a.and(rPrefix, rPrefix, rTail)
-	skipNull := a.pos()
-	a.cbnz(rPrefix, 0)
-	a.patchCBZ(afterNull, rMatch, a.pos())
+	var skipNull = -1
+	if q.Op == StrOpIsNull || q.Op == StrOpIsNotNull {
+		a.ldrOff(rMatch, a64Args, offStr16HasNull)
+		afterNull := a.pos()
+		a.cbz(rMatch, 0)
+		a.ldrOff(rTmp, a64Args, offStr16NullsPtr)
+		a.lsrImm(rLen, a64Row, 6)
+		a.ldrIdx8(rPrefix, rTmp, rLen)
+		a.lsrv(rPrefix, rPrefix, a64Row)
+		a.movZ(rTail, 1, 0)
+		a.and(rMatch, rPrefix, rTail)
+		if q.Op == StrOpIsNotNull {
+			a.eor(rMatch, rMatch, rTail)
+		}
+		doneNull := a.pos()
+		a.b(0)
+		a.patchCBZ(afterNull, rMatch, a.pos())
+		if q.Op == StrOpIsNull {
+			a.movZ(rMatch, 0, 0)
+		} else {
+			a.movZ(rMatch, 1, 0)
+		}
+		a.patchB(doneNull, a.pos())
+	} else {
+		a.ldrOff(rMatch, a64Args, offStr16HasNull)
+		afterNull := a.pos()
+		a.cbz(rMatch, 0)
+		a.ldrOff(rTmp, a64Args, offStr16NullsPtr)
+		a.lsrImm(rLen, a64Row, 6)
+		a.ldrIdx8(rPrefix, rTmp, rLen)
+		a.lsrv(rPrefix, rPrefix, a64Row)
+		a.movZ(rTail, 1, 0)
+		a.and(rPrefix, rPrefix, rTail)
+		skipNull = a.pos()
+		a.cbnz(rPrefix, 0)
+		a.patchCBZ(afterNull, rMatch, a.pos())
 
-	// Load StringView16 descriptor at col[row]: 16 bytes per row.
-	a.lslImm(rMatch, a64Row, 4)
-	a.add(rTmp, rCol, rMatch)
-	a.ldrWOff(rLen, rTmp, 0)
-	a.ldrWOff(rPrefix, rTmp, 4)
-	a.ldrOff(rTail, rTmp, 8)
+		// Load StringView16 descriptor at col[row]: 16 bytes per row.
+		a.lslImm(rMatch, a64Row, 4)
+		a.add(rTmp, rCol, rMatch)
+		a.ldrWOff(rLen, rTmp, 0)
+		a.ldrWOff(rPrefix, rTmp, 4)
+		a.ldrOff(rTail, rTmp, 8)
+	}
 
 	var oobBranches []int
 	var toSink []int
@@ -341,24 +366,28 @@ func EmitARM64StrView16(q StrView16Query) ([]uint32, []byte, error) {
 
 	// Outer loop tail: strict monotone advance X1 += 1; CMP X1, X2; B.LT outerHead.
 	nextRow := a.pos()
-	a.patchCBNZ(skipNull, rPrefix, nextRow)
+	if skipNull >= 0 {
+		a.patchCBNZ(skipNull, rPrefix, nextRow)
+	}
 	a.addImm(a64Row, a64Row, 1)
 	a.cmp(a64Row, a64Count)
 	a.bCond(a64CondLT, outerHead-a.pos())
 
-	toStore := a.pos()
-	a.b(0)
+	if len(oobBranches) > 0 {
+		toStore := a.pos()
+		a.b(0)
 
-	// Fail-closed OOB exit: set OOBFlag = 1, flush current OutCount, return.
-	oobPos := a.pos()
-	for _, bIdx := range oobBranches {
-		a.patchBCond(bIdx, a64CondHI, oobPos)
+		// Fail-closed OOB exit: set OOBFlag = 1, flush current OutCount, return.
+		oobPos := a.pos()
+		for _, bIdx := range oobBranches {
+			a.patchBCond(bIdx, a64CondHI, oobPos)
+		}
+		a.movZ(rMatch, 1, 0)
+		a.strOff(rMatch, a64Args, offStr16OOBFlag)
+
+		storePos := a.pos()
+		a.patchB(toStore, storePos)
 	}
-	a.movZ(rMatch, 1, 0)
-	a.strOff(rMatch, a64Args, offStr16OOBFlag)
-
-	storePos := a.pos()
-	a.patchB(toStore, storePos)
 	a.strOff(rOutCnt, a64Args, offStr16OutCount)
 
 	retPos := a.pos()

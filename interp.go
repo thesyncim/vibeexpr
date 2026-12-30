@@ -319,10 +319,16 @@ func evalNode(n *Node, i, r, wordIdx int, bitMask uint64, in *EvalInput, bitsetB
 		}
 	case OpStrView16Cmp:
 		c := int(n.Col)
-		if evalColNull(in.StrViewNulls[c], wordIdx, bitMask) {
+		op := StrView16Op(n.Mask)
+		rowNull := evalColNull(in.StrViewNulls[c], wordIdx, bitMask)
+		if op == StrOpIsNull {
+			vals[i], nulls[i] = b2i64(rowNull), false
+		} else if op == StrOpIsNotNull {
+			vals[i], nulls[i] = b2i64(!rowNull), false
+		} else if rowNull {
 			vals[i], nulls[i] = 0, true
 		} else {
-			match, isNull := evalStrView16Node(in.StrViewCols[c][r], in.StrViewArenas[c], in.StrViewTargets[n.Imm], StrView16Op(n.Mask))
+			match, isNull := evalStrView16Node(in.StrViewCols[c][r], in.StrViewArenas[c], in.StrViewTargets[n.Imm], op)
 			vals[i], nulls[i] = b2i64(match), isNull
 		}
 	case OpF64ColRef:

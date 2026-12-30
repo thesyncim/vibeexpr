@@ -80,8 +80,8 @@ func (a *a64Scalar) emitColumn(i int, n Node, dst uint32) {
 
 // emitLoadPackedUint loads row a64Row's width-bit LSB-first unsigned integer
 // from args.CompressedCols[col] into dst. Shared by OpColRefBitPacked/ZigZagW/FOR
-// and OpColRefALP scalar emitters (zero runtime overhead).
-func (a *a64Scalar) emitLoadPackedUint(dst, col uint32, width uint64) error {
+// and OpColRefALP scalar emitters (both a64Scalar and spillEmitNode; zero runtime overhead).
+func (a *a64Asm) emitLoadPackedUint(dst, col uint32, width uint64) error {
 	a.ldrOff(a64TmpB, a64Args, offCompressedCols+col*8)
 	switch width {
 	case 2:

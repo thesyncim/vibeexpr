@@ -18,7 +18,7 @@ func (a *x64Asm) emitStrView16Cmp(i int, n Node) error {
 	c := uint32(n.Col)
 	t := uint32(n.Imm)
 	op := StrView16Op(n.Mask)
-	if int(c) >= MaxStrViewCols || int(t) >= MaxStrViewCols || op < StrOpEq || op > StrOpPrefix {
+	if int(c) >= MaxStrViewCols || int(t) >= MaxStrViewCols || op < StrOpEq || op > StrOpIsNotNull {
 		return ErrInvalidIR
 	}
 
@@ -30,6 +30,34 @@ func (a *x64Asm) emitStrView16Cmp(i int, n Node) error {
 	tgtLenOff := uint32(offStrViewTargetLen) + t*8
 	tgtPfxOff := uint32(offStrViewTargetPrefix) + t*8
 	tgtTailOff := uint32(offStrViewTargetTail) + t*8
+
+	// SQL 3VL: IS NULL / IS NOT NULL always yield non-NULL 0/1 and never read
+	// descriptor, arena, or target (nor touch R10/R11).
+	if op == StrOpIsNull || op == StrOpIsNotNull {
+		a.loadDisp32(x64R9, x64RDI, nullsPtrOff)
+		a.testRR(x64R9, x64R9)
+		noNullPtr := a.jccRel32(x64CondE)
+		a.movRR(x64RCX, x64RSI)
+		a.shrImm(x64RCX, 6)
+		a.loadIdx8(x64RAX, x64R9, x64RCX)
+		a.movRR(x64RCX, x64RSI)
+		a.shrCL(x64RAX)
+		a.movImm64(x64RDX, 1)
+		a.andRR(x64RAX, x64RDX)
+		if op == StrOpIsNotNull {
+			a.xorRR(x64RAX, x64RDX)
+		}
+		doneNullCheck := a.jmpRel32()
+		a.patchRel32(noNullPtr, len(a.b))
+		if op == StrOpIsNull {
+			a.xorRR(x64RAX, x64RAX)
+		} else {
+			a.movImm64(x64RAX, 1)
+		}
+		a.patchRel32(doneNullCheck, len(a.b))
+		a.storeNode(i, x64RAX)
+		return nil
+	}
 
 	const (
 		saveNullLoOff = uint32((MaxOps - 2) * 8)

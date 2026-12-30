@@ -152,6 +152,97 @@ func (a *a64Asm) spillEmitIntNode(i int, n Node) (bool, error) {
 	return a.spillEmitIntNodeOpt(i, n, true)
 }
 
+func (a *a64Asm) spillEmitCompressedColumn(i int, n Node, checkNulls bool) error {
+	c := uint32(n.Col)
+	if err := a.emitLoadPackedUint(a64TmpA, c, n.Mask); err != nil {
+		return err
+	}
+	switch n.Op {
+	case OpColRefZigZagW:
+		// (u >> 1) ^ -(u & 1)
+		a.movZ(a64TmpC, 1, 0)
+		a.and(a64TmpB, a64TmpA, a64TmpC)
+		a.sub(a64TmpB, a64XZR, a64TmpB)
+		a.lsrImm(a64TmpA, a64TmpA, 1)
+		a.eor(a64TmpA, a64TmpA, a64TmpB)
+	case OpColRefFOR:
+		if n.Imm != 0 {
+			a.loadImm64(a64TmpB, n.Imm)
+			a.add(a64TmpA, a64TmpA, a64TmpB)
+		}
+		a.ldrOff(a64TmpB, a64Args, offCompressedBase+c*8)
+		a.add(a64TmpA, a64TmpA, a64TmpB)
+	}
+	a.spillStoreNode(i, a64TmpA)
+	if checkNulls {
+		a.spillEmitColNull(i, c)
+	}
+	return nil
+}
+
+func (a *a64Asm) spillEmitALPColumn(i int, n Node, checkNulls bool) error {
+	if !isValidPackedWidth(n.Mask) {
+		return ErrInvalidIR
+	}
+	c := uint32(n.Col)
+	isNull := -1
+	if checkNulls {
+		a.spillEmitColNull(i, c)
+		a.getNull(a64TmpA, i)
+		isNull = a.pos()
+		a.cbnz(a64TmpA, 0)
+	}
+
+	// Check optional sparse exception bitmap.
+	a.ldrOff(a64TmpA, a64Args, offALPExcBitmapPtr+c*8)
+	noExc := a.pos()
+	a.cbz(a64TmpA, 0)
+	a.lsrImm(a64TmpB, a64Row, 6)
+	a.ldrIdx8(a64TmpA, a64TmpA, a64TmpB)
+	a.lsrv(a64TmpA, a64TmpA, a64Row)
+	a.movZ(a64TmpB, 1, 0)
+	a.and(a64TmpA, a64TmpA, a64TmpB)
+	notExc := a.pos()
+	a.cbz(a64TmpA, 0)
+
+	// Exception row: load raw IEEE-754 float64 bits directly from ALPExcVals[c][r].
+	a.ldrOff(a64TmpA, a64Args, offALPExcValsPtr+c*8)
+	a.ldrIdx8(a64TmpA, a64TmpA, a64Row)
+	doneFromExc := a.pos()
+	a.b(0)
+
+	// Normal ALP packed row: float64(int64(u) + Imm + CompressedBase[c]) * ALPScale[c].
+	normalPos := a.pos()
+	a.patchCBZ(noExc, a64TmpA, normalPos)
+	a.patchCBZ(notExc, a64TmpA, normalPos)
+	if err := a.emitLoadPackedUint(a64TmpA, c, n.Mask); err != nil {
+		return err
+	}
+	if n.Imm != 0 {
+		a.loadImm64(a64TmpB, n.Imm)
+		a.add(a64TmpA, a64TmpA, a64TmpB)
+	}
+	a.ldrOff(a64TmpB, a64Args, offCompressedBase+c*8)
+	a.add(a64TmpA, a64TmpA, a64TmpB)
+	a.scvtfD(0, a64TmpA)
+	a.ldrOff(a64TmpB, a64Args, offALPScale+c*8)
+	a.fmovXtoD(1, a64TmpB)
+	a.fmulD(0, 0, 1)
+	a.fmovDtoX(a64TmpA, 0)
+
+	if checkNulls {
+		doneFromNorm := a.pos()
+		a.b(0)
+		a.patchCBNZ(isNull, a64TmpA, a.pos())
+		a.movZ(a64TmpA, 0, 0)
+		a.patchB(doneFromNorm, a.pos())
+	}
+
+	a.patchB(doneFromExc, a.pos())
+	a.spillStoreNode(i, a64TmpA)
+	return nil
+}
+
 func (a *a64Asm) spillEmitIntNodeOpt(i int, n Node, checkNulls bool) (bool, error) {
 	switch n.Op {
 	case OpColRef:
@@ -161,6 +252,10 @@ func (a *a64Asm) spillEmitIntNodeOpt(i int, n Node, checkNulls bool) (bool, erro
 		a.spillStoreNode(i, a64TmpB)
 		if checkNulls {
 			a.spillEmitColNull(i, c)
+		}
+	case OpColRefBitPacked, OpColRefZigZagW, OpColRefFOR:
+		if err := a.spillEmitCompressedColumn(i, n, checkNulls); err != nil {
+			return false, err
 		}
 	case OpConstI64:
 		a.loadImm64(a64TmpA, n.Imm)
@@ -486,6 +581,10 @@ func (a *a64Asm) spillEmitNode(i int, n Node, checkNulls bool) error {
 		a.spillStoreNode(i, a64TmpB)
 		if checkNulls {
 			a.spillEmitColNull(i, c)
+		}
+	case OpColRefALP:
+		if err := a.spillEmitALPColumn(i, n, checkNulls); err != nil {
+			return err
 		}
 	case OpF64Const:
 		a.loadImm64(a64TmpA, n.Imm)

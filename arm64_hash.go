@@ -501,8 +501,9 @@ func VerifyARM64HashCode(words []uint32) error {
 				e.hasDeref = true
 				e.derefBase = rn
 			}
-		case (w&0xFFE0FC00) == 0xF8607800 || (w&0xFFE0FC00) == 0xF8207800 || (w&0xFFE0FC00) == 0xB8207800 || (w&0xFFE0FC00) == 0x38606800:
-			isLoad := (w&0xFFE0FC00) == 0xF8607800 || (w&0xFFE0FC00) == 0x38606800
+		case (w&0xFFE0FC00) == 0xF8607800 || (w&0xFFE0FC00) == 0xF8207800 || (w&0xFFE0FC00) == 0xB8207800 ||
+			(w&0xFFE0FC00) == 0x38606800 || (w&0xFFE0FC00) == 0x78607800 || (w&0xFFE0FC00) == 0xB8607800:
+			isLoad := (w&0xFFE0FC00) == 0xF8607800 || (w&0xFFE0FC00) == 0x38606800 || (w&0xFFE0FC00) == 0x78607800 || (w&0xFFE0FC00) == 0xB8607800
 			if isLoad {
 				if err := checkDst(pc, rd, false); err != nil {
 					return err
@@ -595,7 +596,7 @@ func VerifyARM64HashCode(words []uint32) error {
 		if rd == 9 && !e.isCapLoad && (e.isMovPtr || e.isAddPtr || e.isPtrLoad || (e.clobMask&(1<<9)) != 0) && !e.hasDeref && (w&0xFFC00000) != 0xF9000000 {
 			seenCapLoad = false
 		}
-		if e.hasDeref && (w&0xFFE0FC00) == 0xF8607800 && rd == 9 {
+		if e.hasDeref && ((w&0xFFE0FC00) == 0xF8607800 || (w&0xFFE0FC00) == 0x38606800 || (w&0xFFE0FC00) == 0x78607800 || (w&0xFFE0FC00) == 0xB8607800) && rd == 9 {
 			seenCapLoad = false
 		}
 		effects[pc] = e

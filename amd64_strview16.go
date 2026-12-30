@@ -46,22 +46,6 @@ func EmitAMD64StrView16(q StrView16Query) ([]byte, error) {
 	outerHead := len(a.b)
 
 	// Optional NULL bitmap check.
-	a.loadDisp32(x64RAX, x64RDI, offStr16HasNull)
-	a.testRR(x64RAX, x64RAX)
-	afterNull := a.jccRel32(x64CondE)
-	a.loadDisp32(x64R9, x64RDI, offStr16NullsPtr)
-	a.movRR(x64RDX, x64RSI)
-	a.shrImm(x64RDX, 6)
-	a.loadIdx8(x64RAX, x64R9, x64RDX)
-	a.movRR(x64RCX, x64RSI)
-	a.shrCL(x64RAX)
-	a.movImm64(x64RDX, 1)
-	a.andRR(x64RAX, x64RDX)
-	a.testRR(x64RAX, x64RAX)
-	skipNull := a.jccRel32(x64CondNE)
-	a.patchRel32(afterNull, len(a.b))
-
-	// Load StringView16 descriptor at col[row]: R9=Len, R10=Prefix, R11=Tail.
 	emitLoadDesc := func(lenOnly bool) {
 		a.loadDisp32(x64RAX, x64RDI, offStr16ColPtr)
 		a.movRR(x64RCX, x64RSI)
@@ -73,7 +57,49 @@ func EmitAMD64StrView16(q StrView16Query) ([]byte, error) {
 			a.loadQDisp8(x64R11, x64RAX, 8)
 		}
 	}
-	emitLoadDesc(false)
+	skipNull := -1
+	if q.Op == StrOpIsNull || q.Op == StrOpIsNotNull {
+		a.loadDisp32(x64RAX, x64RDI, offStr16HasNull)
+		a.testRR(x64RAX, x64RAX)
+		afterNull := a.jccRel32(x64CondE)
+		a.loadDisp32(x64R9, x64RDI, offStr16NullsPtr)
+		a.movRR(x64RDX, x64RSI)
+		a.shrImm(x64RDX, 6)
+		a.loadIdx8(x64RAX, x64R9, x64RDX)
+		a.movRR(x64RCX, x64RSI)
+		a.shrCL(x64RAX)
+		a.movImm64(x64RDX, 1)
+		a.andRR(x64RAX, x64RDX)
+		if q.Op == StrOpIsNotNull {
+			a.xorRR(x64RAX, x64RDX)
+		}
+		doneNull := a.jmpRel32()
+		a.patchRel32(afterNull, len(a.b))
+		if q.Op == StrOpIsNull {
+			a.xorRR(x64RAX, x64RAX)
+		} else {
+			a.movImm64(x64RAX, 1)
+		}
+		a.patchRel32(doneNull, len(a.b))
+	} else {
+		a.loadDisp32(x64RAX, x64RDI, offStr16HasNull)
+		a.testRR(x64RAX, x64RAX)
+		afterNull := a.jccRel32(x64CondE)
+		a.loadDisp32(x64R9, x64RDI, offStr16NullsPtr)
+		a.movRR(x64RDX, x64RSI)
+		a.shrImm(x64RDX, 6)
+		a.loadIdx8(x64RAX, x64R9, x64RDX)
+		a.movRR(x64RCX, x64RSI)
+		a.shrCL(x64RAX)
+		a.movImm64(x64RDX, 1)
+		a.andRR(x64RAX, x64RDX)
+		a.testRR(x64RAX, x64RAX)
+		skipNull = a.jccRel32(x64CondNE)
+		a.patchRel32(afterNull, len(a.b))
+
+		// Load StringView16 descriptor at col[row]: R9=Len, R10=Prefix, R11=Tail.
+		emitLoadDesc(false)
+	}
 
 	var oobBranches []int
 	var toSink []int
@@ -333,24 +359,29 @@ func EmitAMD64StrView16(q StrView16Query) ([]byte, error) {
 
 	// Outer loop tail: strict monotone advance ADD RSI, 1; CMP RSI, R8; JB outerHead.
 	nextRow := len(a.b)
-	a.patchRel32(skipNull, nextRow)
+	if skipNull >= 0 {
+		a.patchRel32(skipNull, nextRow)
+	}
 	a.addImm1(x64RSI)
 	a.cmpRR(x64RSI, x64R8)
 	backOuter := a.jccRel32(x64CondB)
 	a.patchRel32(backOuter, outerHead)
 
-	donePos := a.jmpRel32()
+	if len(oobBranches) > 0 {
+		donePos := a.jmpRel32()
 
-	// Fail-closed OOB exit: set OOBFlag = 1 and return.
-	oobPos := len(a.b)
-	for _, j := range oobBranches {
-		a.patchRel32(j, oobPos)
+		// Fail-closed OOB exit: set OOBFlag = 1 and return.
+		oobPos := len(a.b)
+		for _, j := range oobBranches {
+			a.patchRel32(j, oobPos)
+		}
+		a.movImm64(x64RAX, 1)
+		a.storeDisp32(x64RDI, x64RAX, offStr16OOBFlag)
+
+		endPos := len(a.b)
+		a.patchRel32(donePos, endPos)
 	}
-	a.movImm64(x64RAX, 1)
-	a.storeDisp32(x64RDI, x64RAX, offStr16OOBFlag)
-
 	endPos := len(a.b)
-	a.patchRel32(donePos, endPos)
 	a.patchRel32(earlyRet, endPos)
 	a.emit(0xC3) // RET
 

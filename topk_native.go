@@ -37,11 +37,33 @@ type DynamicTopKStats struct {
 }
 
 type topKScratch struct {
-	candIdx    []uint32
-	pruneSrc   [MaxOps]Node
-	pruneNodes [MaxOps]Node
-	shiftNull  [MaxCols][]uint64
-	nullBuf    [MaxCols]*OffHeapUint64Slice
+	candIdx      []uint32
+	pruneSrc     [MaxOps]Node
+	pruneNodes   [MaxOps]Node
+	shiftNull    [MaxCols][]uint64
+	nullBuf      [MaxCols]*OffHeapUint64Slice
+	shiftStrNull [MaxStrViewCols][]uint64
+	strNullBuf   [MaxStrViewCols]*OffHeapUint64Slice
+}
+
+func (sc *topKScratch) close() {
+	if sc == nil {
+		return
+	}
+	for c := range sc.nullBuf {
+		if sc.nullBuf[c] != nil {
+			sc.nullBuf[c].Release()
+			sc.nullBuf[c] = nil
+		}
+		sc.shiftNull[c] = nil
+	}
+	for s := range sc.strNullBuf {
+		if sc.strNullBuf[s] != nil {
+			sc.strNullBuf[s].Release()
+			sc.strNullBuf[s] = nil
+		}
+		sc.shiftStrNull[s] = nil
+	}
 }
 
 type topKPlanKey struct {
@@ -294,6 +316,45 @@ func buildTopKSubProgs(scoreProg *Program, isF64, minMode bool, paramSlot int) (
 	return filtProg, pruneProg, constIdx, true
 }
 
+func sliceNullBitmap(src []uint64, bufSlot **OffHeapUint64Slice, shiftSlot *[]uint64, wordStart, wordsNeeded int, bitOff uint) ([]uint64, error) {
+	if len(src) == 0 {
+		return nil, nil
+	}
+	if bitOff == 0 {
+		return src[wordStart : wordStart+wordsNeeded], nil
+	}
+	// Re-align unaligned morsel null bitmap into a pooled off-heap slice.
+	buf := *bufSlot
+	if buf == nil || buf.Cap() < wordsNeeded {
+		nb, err := NewOffHeapUint64Slice(nil, max(wordsNeeded, 64))
+		if err != nil {
+			return nil, err
+		}
+		if buf != nil {
+			buf.Release()
+		}
+		*bufSlot = nb
+		buf = nb
+	}
+	if err := buf.SetLen(wordsNeeded); err != nil {
+		return nil, err
+	}
+	dst := buf.Data()
+	for w := range wordsNeeded {
+		si := wordStart + w
+		var v uint64
+		if si < len(src) {
+			v = src[si] >> bitOff
+		}
+		if si+1 < len(src) {
+			v |= src[si+1] << (64 - bitOff)
+		}
+		dst[w] = v
+	}
+	*shiftSlot = dst
+	return dst, nil
+}
+
 func sliceEvalMorsel(in *EvalInput, mIn *EvalInput, start, mLen, numCols int, sc *topKScratch) error {
 	*mIn = *in
 	mIn.RowCount = mLen
@@ -312,42 +373,21 @@ func sliceEvalMorsel(in *EvalInput, mIn *EvalInput, start, mLen, numCols int, sc
 		if len(in.F64Cols[c]) >= end {
 			mIn.F64Cols[c] = in.F64Cols[c][start:end]
 		}
-		if len(in.ColNulls[c]) > 0 {
-			if bitOff == 0 {
-				mIn.ColNulls[c] = in.ColNulls[c][wordStart : wordStart+wordsNeeded]
-			} else {
-				// Re-align unaligned morsel null bitmap into a pooled off-heap slice.
-				buf := sc.nullBuf[c]
-				if buf == nil || buf.Cap() < wordsNeeded {
-					nb, err := NewOffHeapUint64Slice(nil, max(wordsNeeded, 64))
-					if err != nil {
-						return err
-					}
-					sc.nullBuf[c] = nb
-					buf = nb
-				}
-				if err := buf.SetLen(wordsNeeded); err != nil {
-					return err
-				}
-				dst := buf.Data()
-				src := in.ColNulls[c]
-				for w := range wordsNeeded {
-					si := wordStart + w
-					var v uint64
-					if si < len(src) {
-						v = src[si] >> bitOff
-					}
-					if si+1 < len(src) {
-						v |= src[si+1] << (64 - bitOff)
-					}
-					dst[w] = v
-				}
-				sc.shiftNull[c] = dst
-				mIn.ColNulls[c] = dst
-			}
-		} else {
-			mIn.ColNulls[c] = nil
+		nl, err := sliceNullBitmap(in.ColNulls[c], &sc.nullBuf[c], &sc.shiftNull[c], wordStart, wordsNeeded, bitOff)
+		if err != nil {
+			return err
 		}
+		mIn.ColNulls[c] = nl
+	}
+	for s := range MaxStrViewCols {
+		if len(in.StrViewCols[s]) >= end {
+			mIn.StrViewCols[s] = in.StrViewCols[s][start:end]
+		}
+		sn, err := sliceNullBitmap(in.StrViewNulls[s], &sc.strNullBuf[s], &sc.shiftStrNull[s], wordStart, wordsNeeded, bitOff)
+		if err != nil {
+			return err
+		}
+		mIn.StrViewNulls[s] = sn
 	}
 	return nil
 }

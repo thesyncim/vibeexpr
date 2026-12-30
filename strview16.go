@@ -161,6 +161,8 @@ const (
 	StrOpGt
 	StrOpGe
 	StrOpPrefix
+	StrOpIsNull
+	StrOpIsNotNull
 )
 
 // String returns the human-readable name of op.
@@ -182,6 +184,10 @@ func (op StrView16Op) String() string {
 		return "Ge"
 	case StrOpPrefix:
 		return "Prefix"
+	case StrOpIsNull:
+		return "IsNull"
+	case StrOpIsNotNull:
+		return "IsNotNull"
 	default:
 		return fmt.Sprintf("StrView16Op(%d)", op)
 	}
@@ -251,7 +257,7 @@ const (
 // ValidateStrView16Query verifies that q specifies a supported opcode and sink.
 func ValidateStrView16Query(q StrView16Query) error {
 	switch q.Op {
-	case StrOpEq, StrOpNe, StrOpLt, StrOpLe, StrOpGt, StrOpGe, StrOpPrefix:
+	case StrOpEq, StrOpNe, StrOpLt, StrOpLe, StrOpGt, StrOpGe, StrOpPrefix, StrOpIsNull, StrOpIsNotNull:
 	default:
 		return fmt.Errorf("%w: unsupported StrView16 op %s", ErrInvalidIR, q.Op)
 	}
@@ -342,11 +348,35 @@ func EvalStrView16Fallback(q StrView16Query, in *StrView16Input, res *EvalResult
 	}
 
 	var outCount uint64
+	isNullCheck := q.Op == StrOpIsNull || q.Op == StrOpIsNotNull
 	for row := 0; row < in.RowCount; row++ {
+		var rowIsNull uint64
 		if hasNull {
-			if (nulls[uint(row)>>6]>>(uint(row)&63))&1 != 0 {
+			rowIsNull = (nulls[uint(row)>>6] >> (uint(row) & 63)) & 1
+			if !isNullCheck && rowIsNull != 0 {
 				continue
 			}
+		}
+
+		var match uint64
+		if isNullCheck {
+			if q.Op == StrOpIsNull {
+				match = rowIsNull
+			} else {
+				match = rowIsNull ^ 1
+			}
+			switch q.Sink {
+			case SinkCount:
+				outCount += match
+			case SinkFilterIndices:
+				outIndices[outCount] = uint32(rowBase + uint64(row))
+				outCount += match
+			case SinkFilterBitmask:
+				wIdx := uint(row) >> 6
+				outBitmask[wIdx] |= match << (uint(row) & 63)
+				outCount += match
+			}
+			continue
 		}
 
 		v := col[row]
@@ -354,7 +384,6 @@ func EvalStrView16Fallback(q StrView16Query, in *StrView16Input, res *EvalResult
 		rPrefix := uint64(v.Prefix)
 		rTail := v.Tail
 
-		var match uint64
 		switch q.Op {
 		case StrOpEq, StrOpNe:
 			var eq uint64
@@ -503,6 +532,12 @@ func EvalStrView16Fallback(q StrView16Query, in *StrView16Input, res *EvalResult
 // German-string semantics. Returns (match, isNull); corrupt out-of-bounds arena
 // descriptors fail closed to (false, true) matching ARM64 and AMD64 native code.
 func evalStrView16Node(v StringView16, arena, target []byte, op StrView16Op) (match, isNull bool) {
+	if op == StrOpIsNull {
+		return false, false
+	}
+	if op == StrOpIsNotNull {
+		return true, false
+	}
 	targetLen := uint64(len(target))
 	targetPrefixU32, targetTail := encodeStringView16PrefixTail(target)
 	targetPrefix := uint64(targetPrefixU32)
