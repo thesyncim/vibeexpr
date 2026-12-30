@@ -587,26 +587,30 @@ func TestV070StrView16ComposableNodeParity(t *testing.T) {
 				if err != nil {
 					t.Fatalf("VerifyIR op=%s sink=%d: %v", op, sink, err)
 				}
+				var x64Code []byte
 				switch sink {
 				case SinkFilterIndices:
 					if _, _, err := vp.EmitARM64(); err != nil {
 						t.Fatalf("EmitARM64 op=%s sink=%d tgt=%q: %v", op, sink, tgt, err)
 					}
-					if _, err := vp.EmitAMD64(); err != nil {
+					var err error
+					if x64Code, err = vp.EmitAMD64(); err != nil {
 						t.Fatalf("EmitAMD64 op=%s sink=%d tgt=%q: %v", op, sink, tgt, err)
 					}
 				case SinkMultiAgg:
 					if _, _, _, err := vp.EmitARM64MultiAgg(); err != nil {
 						t.Fatalf("EmitARM64MultiAgg op=%s sink=%d tgt=%q: %v", op, sink, tgt, err)
 					}
-					if _, err := vp.EmitAMD64MultiAgg(); err != nil {
+					var err error
+					if x64Code, err = vp.EmitAMD64MultiAgg(); err != nil {
 						t.Fatalf("EmitAMD64MultiAgg op=%s sink=%d tgt=%q: %v", op, sink, tgt, err)
 					}
 				case SinkHashGroupMultiAgg:
 					if _, _, _, err := vp.EmitARM64HashMultiAgg(); err != nil {
 						t.Fatalf("EmitARM64HashMultiAgg op=%s sink=%d tgt=%q: %v", op, sink, tgt, err)
 					}
-					if _, err := vp.EmitAMD64HashMultiAgg(); err != nil {
+					var err error
+					if x64Code, err = vp.EmitAMD64HashMultiAgg(); err != nil {
 						t.Fatalf("EmitAMD64HashMultiAgg op=%s sink=%d tgt=%q: %v", op, sink, tgt, err)
 					}
 				}
@@ -667,6 +671,35 @@ func TestV070StrView16ComposableNodeParity(t *testing.T) {
 				} else {
 					if gRes.HashGroups != wRes.HashGroups {
 						t.Fatalf("op=%s tgt=%q HashGroups got %d want %d", op, tgt, gRes.HashGroups, wRes.HashGroups)
+					}
+				}
+
+				// Cross-arch AMD64 emulator parity for composable OpStrView16Cmp.
+				xIn := makeIn()
+				var xRes EvalResult
+				xMem := newEmuMem(p, &xIn, &xRes)
+				if err := runAMD64Emu(x64Code, xMem); err != nil {
+					t.Fatalf("runAMD64Emu op=%s sink=%d tgt=%q: %v", op, sink, tgt, err)
+				}
+				xMem.syncResult(&xRes)
+				if xRes.Count != wRes.Count {
+					t.Fatalf("amd64emu op=%s sink=%d tgt=%q count got %d want %d", op, sink, tgt, xRes.Count, wRes.Count)
+				}
+				if sink == SinkFilterIndices {
+					for i := range int(wRes.Count) {
+						if xIn.OutIndices[i] != wIn.OutIndices[i] {
+							t.Fatalf("amd64emu op=%s tgt=%q idx[%d] got %d want %d", op, tgt, i, xIn.OutIndices[i], wIn.OutIndices[i])
+						}
+					}
+				} else if sink == SinkMultiAgg {
+					for ai := range aggs {
+						if xRes.AggResults[ai].Count != wRes.AggResults[ai].Count || xRes.AggResults[ai].SumI64 != wRes.AggResults[ai].SumI64 {
+							t.Fatalf("amd64emu op=%s tgt=%q agg[%d] got %+v want %+v", op, tgt, ai, xRes.AggResults[ai], wRes.AggResults[ai])
+						}
+					}
+				} else {
+					if xRes.HashGroups != wRes.HashGroups {
+						t.Fatalf("amd64emu op=%s tgt=%q HashGroups got %d want %d", op, tgt, xRes.HashGroups, wRes.HashGroups)
 					}
 				}
 			}

@@ -49,6 +49,10 @@ const (
 	emuBloomBase       uint64 = 0xEC00_0000
 	emuALPExcBMBase    uint64 = 0xF000_0000
 	emuALPExcValBase   uint64 = 0x1_0000_0000
+	emuSVColsBase      uint64 = 0x2_0000_0000
+	emuSVArenaBase     uint64 = 0x2_1000_0000
+	emuSVNullsBase     uint64 = 0x2_2000_0000
+	emuSVTargetBase    uint64 = 0x2_3000_0000
 	emuStride          uint64 = 0x0010_0000 // 1 MiB per column slot
 )
 
@@ -190,6 +194,28 @@ func (m *emuMem) readU64(addr uint64) (uint64, error) {
 			return 0, fmt.Errorf("OOB alp exc val read c=%d off=%d", c, off)
 		}
 		return math.Float64bits(m.in.ALPExcVals[c][off/8]), nil
+	case addr >= emuSVColsBase && addr < emuSVColsBase+MaxStrViewCols*emuStride:
+		s := (addr - emuSVColsBase) / emuStride
+		off := (addr - emuSVColsBase) % emuStride
+		if int(s) >= MaxStrViewCols || off%8 != 0 {
+			return 0, fmt.Errorf("OOB strview col read s=%d off=%d", s, off)
+		}
+		row := int(off / 16)
+		if row >= len(m.in.StrViewCols[s]) {
+			return 0, fmt.Errorf("OOB strview col row=%d len=%d", row, len(m.in.StrViewCols[s]))
+		}
+		v := m.in.StrViewCols[s][row]
+		if off%16 == 0 {
+			return (uint64(v.Prefix) << 32) | uint64(v.Len), nil
+		}
+		return v.Tail, nil
+	case addr >= emuSVNullsBase && addr < emuSVNullsBase+MaxStrViewCols*emuStride:
+		s := (addr - emuSVNullsBase) / emuStride
+		off := (addr - emuSVNullsBase) % emuStride
+		if int(s) >= MaxStrViewCols || off%8 != 0 || int(off/8) >= len(m.in.StrViewNulls[s]) {
+			return 0, fmt.Errorf("OOB strview null read s=%d off=%d", s, off)
+		}
+		return m.in.StrViewNulls[s][off/8], nil
 	}
 	return 0, fmt.Errorf("OOB read64 addr=%#x", addr)
 }
@@ -202,6 +228,22 @@ func (m *emuMem) readU8(addr uint64) (byte, error) {
 			return 0, fmt.Errorf("OOB comp col read8 c=%d off=%d", c, off)
 		}
 		return m.in.CompressedCols[c][off], nil
+	}
+	if addr >= emuSVArenaBase && addr < emuSVArenaBase+MaxStrViewCols*emuStride {
+		s := (addr - emuSVArenaBase) / emuStride
+		off := (addr - emuSVArenaBase) % emuStride
+		if int(s) >= MaxStrViewCols || int(off) >= len(m.in.StrViewArenas[s]) {
+			return 0, fmt.Errorf("OOB strview arena read8 s=%d off=%d", s, off)
+		}
+		return m.in.StrViewArenas[s][off], nil
+	}
+	if addr >= emuSVTargetBase && addr < emuSVTargetBase+MaxStrViewCols*emuStride {
+		t := (addr - emuSVTargetBase) / emuStride
+		off := (addr - emuSVTargetBase) % emuStride
+		if int(t) >= MaxStrViewCols || int(off) >= len(m.in.StrViewTargets[t]) {
+			return 0, fmt.Errorf("OOB strview target read8 t=%d off=%d", t, off)
+		}
+		return m.in.StrViewTargets[t][off], nil
 	}
 	return 0, fmt.Errorf("OOB read8 addr=%#x", addr)
 }
@@ -509,6 +551,25 @@ func newEmuMem(p *Program, in *EvalInput, res *EvalResult) *emuMem {
 		clear(in.OutBitmask[:(in.RowCount+63)>>6])
 		put(offOutBitmaskPtr, emuOutBitmaskBase)
 	}
+	for s := range MaxStrViewCols {
+		if len(in.StrViewCols[s]) > 0 {
+			put(offStrViewColsPtr+s*8, emuSVColsBase+uint64(s)*emuStride)
+		}
+		if len(in.StrViewArenas[s]) > 0 {
+			put(offStrViewArenaPtr+s*8, emuSVArenaBase+uint64(s)*emuStride)
+			put(offStrViewArenaLen+s*8, uint64(len(in.StrViewArenas[s])))
+		}
+		if len(in.StrViewNulls[s]) > 0 {
+			put(offStrViewNullsPtr+s*8, emuSVNullsBase+uint64(s)*emuStride)
+		}
+		if tgt := in.StrViewTargets[s]; len(tgt) > 0 {
+			put(offStrViewTargetPtr+s*8, emuSVTargetBase+uint64(s)*emuStride)
+			put(offStrViewTargetLen+s*8, uint64(len(tgt)))
+			pfx, tail := encodeStringView16PrefixTail(tgt)
+			put(offStrViewTargetPrefix+s*8, uint64(pfx))
+			put(offStrViewTargetTail+s*8, tail)
+		}
+	}
 	put(offSpill, emuSpillBase)
 	return m
 }
@@ -589,6 +650,8 @@ func (fl x64Flags) eval(cond uint8) bool {
 		return !fl.cf
 	case x64CondBE:
 		return fl.cf || fl.zf
+	case x64CondA:
+		return !fl.cf && !fl.zf
 	case x64CondL:
 		return fl.sf != fl.of
 	case x64CondGE:

@@ -513,12 +513,23 @@ func (a *x64Asm) emitStrView16Cmp(i int, n Node) error {
 		goArena := a.jccRel32(x64CondA)
 
 		// Inline zero-loop contains check (rowLen <= 12).
+		// Preserve R9 (hayLo) across loadIdx8 (which requires base=R9) via RDX.
+		emitReloadRowLenInline := func(dst uint8) {
+			a.movRR(x64RDX, x64R9)
+			a.loadDisp32(x64R9, x64RDI, colPtrOff)
+			a.movRR(x64RCX, x64RSI)
+			a.shlImm(x64RCX, 1)
+			a.loadIdx8(dst, x64R9, x64RCX)
+			a.movImm64(x64RCX, 0xFFFFFFFF)
+			a.andRR(dst, x64RCX)
+			a.movRR(x64R9, x64RDX)
+		}
 		a.movRR(x64RCX, x64R10)
 		a.movRR(x64R10, x64R11)
 		a.loadDisp32(x64R9, x64RDI, offSpill)
 		a.loadDisp32(x64R11, x64R9, saveTailOff)
 		a.movRR(x64R9, x64RCX)
-		a.emitInlineContainsAMD64Off(ci, tgtLenOff, tgtPfxOff, tgtTailOff, emitReloadRowLen, false)
+		a.emitInlineContainsAMD64Off(ci, tgtLenOff, tgtPfxOff, tgtTailOff, emitReloadRowLenInline, false)
 		doneNonNull = append(doneNonNull, a.jmpRel32())
 
 		// Arena single flattened loop (rowLen > 12, 1 <= targetLen <= rowLen).
