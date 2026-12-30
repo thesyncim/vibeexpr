@@ -375,18 +375,19 @@ func VerifyARM64HashCode(words []uint32) error {
 	}
 
 	type ef struct {
-		dst       uint32
-		isPtrLoad bool
-		isAddPtr  bool
-		isMovPtr  bool
-		rn, rm    uint32
-		derefBase uint32
-		hasDeref  bool
-		isUncond  bool
-		isCond    bool
-		target    int
-		clobMask  uint16
-		isCapLoad bool
+		dst            uint32
+		isPtrLoad      bool
+		isAddPtr       bool
+		isMovPtr       bool
+		rn, rm         uint32
+		derefBase      uint32
+		hasDeref       bool
+		isUncond       bool
+		isCond         bool
+		target         int
+		clobMask       uint16
+		isCapLoad      bool
+		isProbeCapLoad bool
 	}
 	effects := make([]ef, len(words)-1)
 
@@ -396,8 +397,9 @@ func VerifyARM64HashCode(words []uint32) error {
 	wantProbeCmp := uint32(0xEB0901FF) // CMP X15, X9
 	wantCapLoad := uint32(0xF9400000 | ((offHashCap >> 3) << 10) | (a64Args << 5) | 9)
 
-	outerBacks, probeBacks, strViewBacks := 0, 0, 0
+	outerBacks, probeBacks, probeSlotBacks, strViewBacks := 0, 0, 0, 0
 	seenCapLoad := false
+	probeCapX4Valid := false
 	checkDst := func(pc int, rd uint32, allowXZR bool) error {
 		if allowXZR && rd == 31 {
 			return nil
@@ -497,6 +499,9 @@ func VerifyARM64HashCode(words []uint32) error {
 					e.isCapLoad = true
 					seenCapLoad = true
 				}
+				if isLoad && rd == a64TmpB && byteOff >= offProbeSlotCap && byteOff < offBloomBlocksPtr && byteOff%8 == 0 {
+					e.isProbeCapLoad = true
+				}
 			} else {
 				e.hasDeref = true
 				e.derefBase = rn
@@ -573,12 +578,14 @@ func VerifyARM64HashCode(words []uint32) error {
 					outerBacks++
 				} else if cond == a64CondCC && seenCapLoad && pc >= 2 && words[pc-2] == wantProbeInc && words[pc-1] == wantProbeCmp {
 					probeBacks++
+				} else if cond == a64CondLT && probeCapX4Valid && pc >= 2 && words[pc-2] == 0x910004A5 && words[pc-1] == 0xEB0400BF {
+					probeSlotBacks++
 				} else if cond == a64CondLT && pc >= 3 && isARM64StrViewLenLoad(words[pc-3]) && words[pc-2] == 0x910004A5 && words[pc-1] == 0xEB0400BF {
 					strViewBacks++
 				} else {
 					return fmt.Errorf("%w: pc=%d unguarded backward branch", ErrVerifyRejected, pc)
 				}
-				if outerBacks > 1 || probeBacks > 1 || strViewBacks > 32 {
+				if outerBacks > 1 || probeBacks > 1 || probeSlotBacks > 16 || strViewBacks > 32 {
 					return fmt.Errorf("%w: pc=%d excessive backward branches", ErrVerifyRejected, pc)
 				}
 			}
@@ -598,6 +605,11 @@ func VerifyARM64HashCode(words []uint32) error {
 		}
 		if e.hasDeref && ((w&0xFFE0FC00) == 0xF8607800 || (w&0xFFE0FC00) == 0x38606800 || (w&0xFFE0FC00) == 0x78607800 || (w&0xFFE0FC00) == 0xB8607800) && rd == 9 {
 			seenCapLoad = false
+		}
+		if e.isProbeCapLoad {
+			probeCapX4Valid = true
+		} else if (e.clobMask&(1<<a64TmpB)) != 0 || ((e.isMovPtr || e.isAddPtr || e.isPtrLoad) && e.dst == a64TmpB) {
+			probeCapX4Valid = false
 		}
 		effects[pc] = e
 	}
@@ -807,15 +819,8 @@ func (vp *VerifiedProgram) EmitARM64HashMultiAgg() ([]uint32, []byte, []byte, er
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	hasNullIf := false
-	for i := range vp.Program.Nodes {
-		if vp.Program.Nodes[i].Op == OpNullIf {
-			hasNullIf = true
-			break
-		}
-	}
 	var noNullRaw []byte
-	if !hasNullIf {
+	if !vp.hasNullSynthesizingOp() {
 		if _, nnRaw, nerr := vp.emitARM64HashMultiAggVariant(false); nerr == nil {
 			noNullRaw = nnRaw
 		}

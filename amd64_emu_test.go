@@ -372,6 +372,7 @@ func newEmuMem(p *Program, in *EvalInput, res *EvalResult) *emuMem {
 		}
 	}
 	for c := range p.NumCols {
+		put(offCompressedBase+c*8, uint64(in.CompressedBase[c]))
 		put(offALPScale+c*8, math.Float64bits(in.ALPScale[c]))
 		if len(in.ALPExcBitmap[c]) > 0 {
 			put(offALPExcBitmapPtr+c*8, emuALPExcBMBase+uint64(c)*emuStride)

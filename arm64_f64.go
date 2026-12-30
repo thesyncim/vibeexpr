@@ -551,6 +551,22 @@ func (a *a64Asm) spillEmitIntNodeOpt(i int, n Node, checkNulls bool) (bool, erro
 			a.bic(a64TmpA, a64TmpA, a64TmpB)
 		}
 		a.spillStoreNode(i, a64TmpA)
+	case OpHashProbeSlotExists, OpHashProbeSlotI64:
+		if err := a.emitHashProbeSlotWith(
+			i, n, a64TmpA, nil,
+			func() uint32 { a.spillLoadNode(a64TmpA, int(n.A)); return a64TmpA },
+			func(r uint32) { a.spillStoreNode(i, r) },
+		); err != nil {
+			return false, err
+		}
+	case OpBloomProbe:
+		if err := a.emitBloomProbeWith(
+			i, n, a64TmpA, nil,
+			func() uint32 { a.spillLoadNode(a64TmpA, int(n.A)); return a64TmpA },
+			func(r uint32) { a.spillStoreNode(i, r) },
+		); err != nil {
+			return false, err
+		}
 	case OpStrView16Cmp:
 		if err := a.emitStrView16Cmp(i, n); err != nil {
 			return false, err
