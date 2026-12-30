@@ -25,6 +25,14 @@ func (a *a64Scalar) emitStarJoinOrALPNode(i int, n Node, earlyExit *[]int) (bool
 }
 
 func (a *a64Scalar) emitHashProbeSlot(i int, n Node, dst uint32, earlyExit *[]int) error {
+	return a.emitHashProbeSlotWith(
+		i, n, dst, earlyExit,
+		func() uint32 { return a.loadVal(int(n.A), a64TmpA) },
+		func(r uint32) { a.spill(a.loc[i], r) },
+	)
+}
+
+func (a *a64Asm) emitHashProbeSlotWith(i int, n Node, dst uint32, earlyExit *[]int, loadKey func() uint32, storeDst func(uint32)) error {
 	slot := int(n.Imm)
 	if slot < 0 || slot >= MaxProbeTables {
 		return ErrInvalidIR
@@ -39,13 +47,13 @@ func (a *a64Scalar) emitHashProbeSlot(i int, n Node, dst uint32, earlyExit *[]in
 	isKeyNull := a.pos()
 	a.cbnz(a64TmpA, 0)
 
-	// Load ProbeSlotCap[slot] into X4 (a64TmpB); required by VerifyARM64Code.
+	// Load ProbeSlotCap[slot] into X4 (a64TmpB); required by VerifyARM64Code/VerifyARM64HashCode.
 	a.ldrOff(a64TmpB, a64Args, capOff)
 	emptyTab := a.pos()
 	a.cbz(a64TmpB, 0)
 
 	// Load probe key into a64TmpA (preserves X4 = ProbeSlotCap[slot]).
-	ra := a.loadVal(int(n.A), a64TmpA)
+	ra := loadKey()
 
 	// Save X6 (nullLo) and X7 (nullHi) in reserved tail spill slots.
 	const (
@@ -90,7 +98,7 @@ func (a *a64Scalar) emitHashProbeSlot(i int, n Node, dst uint32, earlyExit *[]in
 	a.sub(a64TmpA, a64TmpB, a64TmpA)
 	a.addImm(a64NullLo, a64NullLo, 1)
 	a.and(a64NullLo, a64NullLo, a64TmpA)
-	// Exact bounded probe loop tail required by VerifyARM64Code:
+	// Exact bounded probe loop tail required by VerifyARM64Code/VerifyARM64HashCode:
 	// ADD X5, X5, #1; CMP X5, X4; B.LT probeHead
 	a.addImm(a64TmpC, a64TmpC, 1)
 	a.cmp(a64TmpC, a64TmpB)
@@ -109,7 +117,7 @@ func (a *a64Scalar) emitHashProbeSlot(i int, n Node, dst uint32, earlyExit *[]in
 		a.ldrOff(a64NullLo, a64TmpC, saveNullLoOff)
 		a.ldrOff(a64NullHi, a64TmpC, saveNullHiOff)
 		a.movZ(dst, 0, 0)
-		a.spill(a.loc[i], dst)
+		storeDst(dst)
 		if n.Op == OpHashProbeSlotI64 {
 			a.movZ(a64TmpA, 1, 0)
 		} else {
@@ -129,7 +137,7 @@ func (a *a64Scalar) emitHashProbeSlot(i int, n Node, dst uint32, earlyExit *[]in
 	} else {
 		a.movZ(dst, 1, 0)
 	}
-	a.spill(a.loc[i], dst)
+	storeDst(dst)
 	a.ldrOff(a64TmpC, a64Args, offSpill)
 	a.ldrOff(a64NullLo, a64TmpC, saveNullLoOff)
 	a.ldrOff(a64NullHi, a64TmpC, saveNullHiOff)
@@ -145,7 +153,7 @@ func (a *a64Scalar) emitHashProbeSlot(i int, n Node, dst uint32, earlyExit *[]in
 	emptyPos := a.pos()
 	a.patchCBZ(emptyTab, a64TmpB, emptyPos)
 	a.movZ(dst, 0, 0)
-	a.spill(a.loc[i], dst)
+	storeDst(dst)
 	if n.Op == OpHashProbeSlotI64 {
 		a.movZ(a64TmpA, 1, 0)
 	} else {
@@ -159,7 +167,7 @@ func (a *a64Scalar) emitHashProbeSlot(i int, n Node, dst uint32, earlyExit *[]in
 	keyNullPos := a.pos()
 	a.patchCBNZ(isKeyNull, a64TmpA, keyNullPos)
 	a.movZ(dst, 0, 0)
-	a.spill(a.loc[i], dst)
+	storeDst(dst)
 	a.movZ(a64TmpA, 1, 0)
 	a.setNull(i, a64TmpA)
 
@@ -173,6 +181,14 @@ func (a *a64Scalar) emitHashProbeSlot(i int, n Node, dst uint32, earlyExit *[]in
 }
 
 func (a *a64Scalar) emitBloomProbe(i int, n Node, dst uint32, earlyExit *[]int) error {
+	return a.emitBloomProbeWith(
+		i, n, dst, earlyExit,
+		func() uint32 { return a.loadVal(int(n.A), a64TmpA) },
+		func(r uint32) { a.spill(a.loc[i], r) },
+	)
+}
+
+func (a *a64Asm) emitBloomProbeWith(i int, n Node, dst uint32, earlyExit *[]int, loadKey func() uint32, storeDst func(uint32)) error {
 	slot := int(n.Imm)
 	if slot < 0 || slot >= MaxBlooms {
 		return ErrInvalidIR
@@ -191,7 +207,7 @@ func (a *a64Scalar) emitBloomProbe(i int, n Node, dst uint32, earlyExit *[]int) 
 	a.cbz(a64TmpB, 0)
 
 	// Load probe key into a64TmpA (preserves X4, X6, X7).
-	ra := a.loadVal(int(n.A), a64TmpA)
+	ra := loadKey()
 
 	// Save X6 (nullLo) and X7 (nullHi) in reserved tail spill slots.
 	const (
@@ -244,7 +260,7 @@ func (a *a64Scalar) emitBloomProbe(i int, n Node, dst uint32, earlyExit *[]int) 
 	a.ldrOff(a64NullLo, a64TmpC, saveNullLoOff)
 	a.ldrOff(a64NullHi, a64TmpC, saveNullHiOff)
 	a.movZ(dst, 1, 0)
-	a.spill(a.loc[i], dst)
+	storeDst(dst)
 	a.movZ(a64TmpA, 0, 0)
 	a.setNull(i, a64TmpA)
 	doneFromHit := a.pos()
@@ -256,7 +272,7 @@ func (a *a64Scalar) emitBloomProbe(i int, n Node, dst uint32, earlyExit *[]int) 
 		emptyPos := a.pos()
 		a.patchCBZ(emptyBloom, a64TmpB, emptyPos)
 		a.movZ(dst, 1, 0)
-		a.spill(a.loc[i], dst)
+		storeDst(dst)
 		a.movZ(a64TmpA, 0, 0)
 		a.setNull(i, a64TmpA)
 		a.patchB(doneFromHit, a.pos())
@@ -272,7 +288,7 @@ func (a *a64Scalar) emitBloomProbe(i int, n Node, dst uint32, earlyExit *[]int) 
 	a.ldrOff(a64NullLo, a64TmpC, saveNullLoOff)
 	a.ldrOff(a64NullHi, a64TmpC, saveNullHiOff)
 	a.movZ(dst, 0, 0)
-	a.spill(a.loc[i], dst)
+	storeDst(dst)
 	a.movZ(a64TmpA, 0, 0)
 	a.setNull(i, a64TmpA)
 	doneFromMiss := a.pos()
@@ -282,7 +298,7 @@ func (a *a64Scalar) emitBloomProbe(i int, n Node, dst uint32, earlyExit *[]int) 
 	emptyPos := a.pos()
 	a.patchCBZ(emptyBloom, a64TmpB, emptyPos)
 	a.movZ(dst, 1, 0)
-	a.spill(a.loc[i], dst)
+	storeDst(dst)
 	a.movZ(a64TmpA, 0, 0)
 	a.setNull(i, a64TmpA)
 	doneFromEmpty := a.pos()
@@ -292,7 +308,7 @@ func (a *a64Scalar) emitBloomProbe(i int, n Node, dst uint32, earlyExit *[]int) 
 	keyNullPos := a.pos()
 	a.patchCBNZ(isKeyNull, a64TmpA, keyNullPos)
 	a.movZ(dst, 0, 0)
-	a.spill(a.loc[i], dst)
+	storeDst(dst)
 	a.movZ(a64TmpA, 1, 0)
 	a.setNull(i, a64TmpA)
 

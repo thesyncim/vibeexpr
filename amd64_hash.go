@@ -687,8 +687,8 @@ func VerifyAMD64HashCode(code []byte) error {
 	usesAVX2 := false
 	prevIncRSI, prevCmpRSI := -1, -1
 	prevIncR10, prevCmpR10 := -1, -1
-	rdxIsCap, rdxIsStrViewLen := false, false
-	outerBacks, probeBacks, strViewBacks := 0, 0, 0
+	rdxIsCap, rdxIsProbeCap, rdxIsStrViewLen := false, false, false
+	outerBacks, probeBacks, probeSlotBacks, strViewBacks := 0, 0, 0, 0
 
 	pos := 0
 	for pos < len(code)-1 {
@@ -712,6 +712,7 @@ func VerifyAMD64HashCode(code []byte) error {
 			usesAVX2 = true
 			if (inst.clobMask & (1 << x64RDX)) != 0 {
 				rdxIsCap = false
+				rdxIsProbeCap = false
 				rdxIsStrViewLen = false
 			}
 			insts = append(insts, inst)
@@ -744,12 +745,14 @@ func VerifyAMD64HashCode(code []byte) error {
 					outerBacks++
 				} else if cond == x64CondB && rdxIsCap && prevCmpR10 == start-3 && prevIncR10 == start-7 {
 					probeBacks++
+				} else if cond == x64CondB && rdxIsProbeCap && prevCmpR10 == start-3 && prevIncR10 == start-7 {
+					probeSlotBacks++
 				} else if cond == x64CondB && rdxIsStrViewLen && prevCmpR10 == start-3 && prevIncR10 == start-7 {
 					strViewBacks++
 				} else {
 					return fmt.Errorf("%w: pc=%d unguarded backward branch", ErrVerifyRejected, start)
 				}
-				if outerBacks > 1 || probeBacks > 1 || strViewBacks > 32 {
+				if outerBacks > 1 || probeBacks > 1 || probeSlotBacks > 16 || strViewBacks > 32 {
 					return fmt.Errorf("%w: pc=%d excessive backward branches", ErrVerifyRejected, start)
 				}
 			}
@@ -774,6 +777,7 @@ func VerifyAMD64HashCode(code []byte) error {
 			}
 			if rd == x64RDX {
 				rdxIsCap = false
+				rdxIsProbeCap = false
 				rdxIsStrViewLen = false
 			}
 			insts = append(insts, x64Inst{pc: start, next: pos + 8, kind: x64KindClobberReg, dst: rd, clobMask: 1 << rd})
@@ -825,6 +829,7 @@ func VerifyAMD64HashCode(code []byte) error {
 				insts = append(insts, x64Inst{pc: start, next: pos, kind: x64KindDerefSIB, src: base, dst: reg, clobMask: 1 << reg})
 				if reg == x64RDX {
 					rdxIsCap = false
+					rdxIsProbeCap = false
 					rdxIsStrViewLen = false
 				}
 				continue
@@ -850,6 +855,7 @@ func VerifyAMD64HashCode(code []byte) error {
 			}
 			if (clob & (1 << x64RDX)) != 0 {
 				rdxIsCap = false
+				rdxIsProbeCap = false
 				rdxIsStrViewLen = false
 			}
 			insts = append(insts, x64Inst{pc: start, next: pos, kind: x64KindClobberReg, clobMask: clob})
@@ -879,6 +885,7 @@ func VerifyAMD64HashCode(code []byte) error {
 			}
 			if op != 0x39 && op != 0x85 && rm == x64RDX {
 				rdxIsCap = false
+				rdxIsProbeCap = false
 				rdxIsStrViewLen = false
 			}
 			if op == 0x39 && rm == x64RSI && reg == x64R8 {
@@ -901,6 +908,7 @@ func VerifyAMD64HashCode(code []byte) error {
 			}
 			if rm == x64RDX {
 				rdxIsCap = false
+				rdxIsProbeCap = false
 				rdxIsStrViewLen = false
 			}
 			inst.kind, inst.clobMask = x64KindClobberReg, 1<<rm
@@ -912,6 +920,7 @@ func VerifyAMD64HashCode(code []byte) error {
 			pos++
 			if rm == x64RDX {
 				rdxIsCap = false
+				rdxIsProbeCap = false
 				rdxIsStrViewLen = false
 			}
 			inst.kind, inst.clobMask = x64KindClobberReg, 1<<rm
@@ -922,6 +931,7 @@ func VerifyAMD64HashCode(code []byte) error {
 			}
 			if rm == x64RDX {
 				rdxIsCap = false
+				rdxIsProbeCap = false
 				rdxIsStrViewLen = false
 			}
 			inst.kind, inst.clobMask = x64KindClobberReg, 1<<rm
@@ -935,11 +945,13 @@ func VerifyAMD64HashCode(code []byte) error {
 				inst.clobMask = 1 << rm
 				if rm == x64RDX {
 					rdxIsCap = false
+					rdxIsProbeCap = false
 					rdxIsStrViewLen = false
 				}
 			} else {
 				inst.clobMask = (1 << x64RAX) | (1 << x64RDX)
 				rdxIsCap = false
+				rdxIsProbeCap = false
 				rdxIsStrViewLen = false
 			}
 		case 0x8B, 0x89:
@@ -958,6 +970,7 @@ func VerifyAMD64HashCode(code []byte) error {
 				}
 				if inst.dst == x64RDX {
 					rdxIsCap = false
+					rdxIsProbeCap = false
 					rdxIsStrViewLen = false
 				}
 			} else if mod == 2 {
@@ -977,6 +990,7 @@ func VerifyAMD64HashCode(code []byte) error {
 						inst.kind, inst.dst, inst.isPtrLoad = x64KindLoadArgs, reg, isArgsPtrOffset(disp)
 						if reg == x64RDX {
 							rdxIsCap = disp == offHashCap
+							rdxIsProbeCap = disp >= offProbeSlotCap && disp < offBloomBlocksPtr && disp%8 == 0
 							rdxIsStrViewLen = isStrViewTargetLenOffset(disp)
 						}
 					}
@@ -989,6 +1003,7 @@ func VerifyAMD64HashCode(code []byte) error {
 						inst.dst, inst.clobMask = reg, 1<<reg
 						if reg == x64RDX {
 							rdxIsCap = false
+							rdxIsProbeCap = false
 							rdxIsStrViewLen = false
 						}
 					}
@@ -1013,6 +1028,7 @@ func VerifyAMD64HashCode(code []byte) error {
 					inst.dst, inst.clobMask = reg, 1<<reg
 					if reg == x64RDX {
 						rdxIsCap = false
+						rdxIsProbeCap = false
 						rdxIsStrViewLen = false
 					}
 				}

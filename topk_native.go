@@ -74,10 +74,13 @@ type topKPlanKey struct {
 type topKSubPlan struct {
 	paramSlot     int
 	filtVP        *VerifiedProgram
+	warmupFiltVP  *VerifiedProgram
 	pruneProg     Program
 	pruneConstIdx int
 	canFilter     bool
 	valNode       Node
+	valNodes      []Node
+	valRoot       int
 }
 
 // DynamicTopKExecutor executes SinkTopKI64 and SinkTopKF64 queries across
@@ -583,6 +586,79 @@ func initBitsetBounds(in *EvalInput) (uint64, [MaxBitsets]uint64) {
 	return bitsetBits, slotBits
 }
 
+func compactReachableNodes(src []Node, root int) ([]Node, int, bool) {
+	if root < 0 || root >= len(src) {
+		return nil, -1, false
+	}
+	var keep [MaxOps]bool
+	var stack [MaxOps]int
+	sp := 0
+	stack[sp] = root
+	sp++
+	keep[root] = true
+	for sp > 0 {
+		sp--
+		idx := stack[sp]
+		n := &src[idx]
+		arity := opMeta[n.Op].Arity
+		if arity >= 1 && n.A >= 0 && int(n.A) < len(src) && !keep[n.A] {
+			keep[n.A] = true
+			stack[sp] = int(n.A)
+			sp++
+		}
+		if arity >= 2 && n.B >= 0 && int(n.B) < len(src) && !keep[n.B] {
+			keep[n.B] = true
+			stack[sp] = int(n.B)
+			sp++
+		}
+		if arity >= 3 && n.C >= 0 && int(n.C) < len(src) && !keep[n.C] {
+			keep[n.C] = true
+			stack[sp] = int(n.C)
+			sp++
+		}
+	}
+	var remap [MaxOps]int32
+	for i := range remap {
+		remap[i] = -1
+	}
+	out := make([]Node, 0, len(src))
+	for i := range src {
+		if !keep[i] {
+			continue
+		}
+		n := src[i]
+		arity := opMeta[n.Op].Arity
+		if arity >= 1 && n.A >= 0 {
+			n.A = remap[n.A]
+		}
+		if arity >= 2 && n.B >= 0 {
+			n.B = remap[n.B]
+		}
+		if arity >= 3 && n.C >= 0 {
+			n.C = remap[n.C]
+		}
+		remap[i] = int32(len(out))
+		out = append(out, n)
+	}
+	return out, int(remap[root]), true
+}
+
+func buildTopKWarmupFiltProg(scoreProg *Program) (Program, bool) {
+	wNodes, wRoot, ok := compactReachableNodes(scoreProg.Nodes, scoreProg.FilterNode)
+	if !ok {
+		return Program{}, false
+	}
+	return Program{
+		Nodes:      wNodes,
+		NumCols:    scoreProg.NumCols,
+		FilterNode: wRoot,
+		ValueNode:  -1,
+		GroupCol:   -1,
+		Sink:       SinkFilterIndices,
+		FloatMode:  scoreProg.FloatMode,
+	}, true
+}
+
 func (e *DynamicTopKExecutor) getOrBuildPlan(scoreProg *Program, isF64 bool) (topKSubPlan, error) {
 	if err := scoreProg.verify(nil, false); err != nil {
 		if _, derr := VerifyIR(scoreProg); derr != nil {
@@ -605,7 +681,22 @@ func (e *DynamicTopKExecutor) getOrBuildPlan(scoreProg *Program, isF64 bool) (to
 	if err != nil {
 		return topKSubPlan{}, err
 	}
-	plan = topKSubPlan{valNode: scoreProg.Nodes[scoreProg.ValueNode]}
+	valNodes, valRoot, _ := compactReachableNodes(scoreProg.Nodes, scoreProg.ValueNode)
+	plan = topKSubPlan{
+		valNode:  scoreProg.Nodes[scoreProg.ValueNode],
+		valNodes: valNodes,
+		valRoot:  valRoot,
+	}
+	if scoreProg.FilterNode >= 0 && e.cache != nil {
+		if wProg, built := buildTopKWarmupFiltProg(scoreProg); built {
+			if wvp, werr := VerifyIR(&wProg); werr == nil {
+				plan.warmupFiltVP = wvp
+				if cp, cerr := e.cache.Compile(&wProg); cerr == nil {
+					cp.Release()
+				}
+			}
+		}
+	}
 	if paramSlot, hasParamSlot := findFreeParamSlot(vpScore.ParamMask); hasParamSlot && e.cache != nil {
 		filtProg, pruneProg, cIdx, built := buildTopKSubProgs(scoreProg, isF64, e.cfg.MinMode, paramSlot)
 		if built {
@@ -671,8 +762,9 @@ func (e *DynamicTopKExecutor) EvalTopKI64(scoreProg *Program, in *EvalInput, out
 	minMode := e.cfg.MinMode
 	idxs := outIdx[:k]
 	scores := outScore[:k]
-	bareCol := scoreProg.FilterNode < 0 && plan.valNode.Op == OpColRef
-	bareColIdx := int(plan.valNode.Col)
+	valIsBareCol := plan.valNode.Op == OpColRef
+	valColIdx := int(plan.valNode.Col)
+	hasFilter := scoreProg.FilterNode >= 0
 	bitsetBits, slotBits := initBitsetBounds(in)
 
 	var count uint64
@@ -708,9 +800,65 @@ func (e *DynamicTopKExecutor) EvalTopKI64(scoreProg *Program, in *EvalInput, out
 		// Warmup morsel: fill the heap and tighten the initial cutoff across the
 		// full morsel before switching subsequent morsels to SIMD cutoff filtering.
 		if !hasCutoff {
-			if bareCol {
-				col := mIn.Cols[bareColIdx]
-				cNull := mIn.ColNulls[bareColIdx]
+			if hasFilter && plan.warmupFiltVP != nil {
+				var fRes EvalResult
+				if err := e.cache.EvalVerified(plan.warmupFiltVP, &mIn, &fRes); err != nil {
+					return 0, 0, err
+				}
+				cands := mIn.OutIndices[:fRes.Count]
+				if valIsBareCol {
+					col := mIn.Cols[valColIdx]
+					cNull := mIn.ColNulls[valColIdx]
+					hasNull := len(cNull) > 0
+					for _, ci := range cands {
+						idx := int(ci)
+						if hasNull && (cNull[idx>>6]&(uint64(1)<<(uint(idx)&63))) != 0 {
+							continue
+						}
+						v := col[idx]
+						if hasCutoff {
+							if minMode {
+								if v > cutoff {
+									continue
+								}
+							} else if v < cutoff {
+								continue
+							}
+						}
+						rowsPassed++
+						if upd, nc := topKI64InsertMode(idxs, scores, k, &count, mRowBase+int32(idx), v, minMode); upd {
+							cutoff = nc
+							hasCutoff = true
+							cutoffUpdates++
+						}
+					}
+				} else {
+					for _, ci := range cands {
+						idx := int(ci)
+						s, ok := evalSingleRowScore(plan.valNodes, plan.valRoot, -1, idx, &mIn, bitsetBits, &slotBits, &vals, &nulls)
+						if !ok {
+							continue
+						}
+						if hasCutoff {
+							if minMode {
+								if s > cutoff {
+									continue
+								}
+							} else if s < cutoff {
+								continue
+							}
+						}
+						rowsPassed++
+						if upd, nc := topKI64InsertMode(idxs, scores, k, &count, mRowBase+int32(idx), s, minMode); upd {
+							cutoff = nc
+							hasCutoff = true
+							cutoffUpdates++
+						}
+					}
+				}
+			} else if !hasFilter && valIsBareCol {
+				col := mIn.Cols[valColIdx]
+				cNull := mIn.ColNulls[valColIdx]
 				hasNull := len(cNull) > 0
 				for r := range mLen {
 					if hasNull && (cNull[r>>6]&(uint64(1)<<(uint(r)&63))) != 0 {
@@ -768,9 +916,9 @@ func (e *DynamicTopKExecutor) EvalTopKI64(scoreProg *Program, in *EvalInput, out
 			}
 			cands := mIn.OutIndices[:fRes.Count]
 			rowsPassed += fRes.Count
-			if bareCol {
-				col := mIn.Cols[bareColIdx]
-				cNull := mIn.ColNulls[bareColIdx]
+			if valIsBareCol {
+				col := mIn.Cols[valColIdx]
+				cNull := mIn.ColNulls[valColIdx]
 				hasNull := len(cNull) > 0
 				for _, ci := range cands {
 					idx := int(ci)
@@ -785,7 +933,7 @@ func (e *DynamicTopKExecutor) EvalTopKI64(scoreProg *Program, in *EvalInput, out
 			} else {
 				for _, ci := range cands {
 					idx := int(ci)
-					s, ok := evalSingleRowScore(scoreProg.Nodes, scoreProg.ValueNode, scoreProg.FilterNode, idx, &mIn, bitsetBits, &slotBits, &vals, &nulls)
+					s, ok := evalSingleRowScore(plan.valNodes, plan.valRoot, -1, idx, &mIn, bitsetBits, &slotBits, &vals, &nulls)
 					if !ok {
 						continue
 					}
@@ -799,9 +947,9 @@ func (e *DynamicTopKExecutor) EvalTopKI64(scoreProg *Program, in *EvalInput, out
 		}
 
 		// Fallback when all 16 param slots are used or program exceeds MaxOps.
-		if bareCol {
-			col := mIn.Cols[bareColIdx]
-			cNull := mIn.ColNulls[bareColIdx]
+		if !hasFilter && valIsBareCol {
+			col := mIn.Cols[valColIdx]
+			cNull := mIn.ColNulls[valColIdx]
 			hasNull := len(cNull) > 0
 			for r := range mLen {
 				if hasNull && (cNull[r>>6]&(uint64(1)<<(uint(r)&63))) != 0 {
@@ -898,8 +1046,9 @@ func (e *DynamicTopKExecutor) EvalTopKF64(scoreProg *Program, in *EvalInput, out
 	minMode := e.cfg.MinMode
 	idxs := outIdx[:k]
 	scores := outScore[:k]
-	bareCol := scoreProg.FilterNode < 0 && plan.valNode.Op == OpF64ColRef
-	bareColIdx := int(plan.valNode.Col)
+	valIsBareCol := plan.valNode.Op == OpF64ColRef
+	valColIdx := int(plan.valNode.Col)
+	hasFilter := scoreProg.FilterNode >= 0
 	bitsetBits, slotBits := initBitsetBounds(in)
 
 	var count uint64
@@ -935,9 +1084,72 @@ func (e *DynamicTopKExecutor) EvalTopKF64(scoreProg *Program, in *EvalInput, out
 		// Warmup morsel: fill the heap and tighten the initial cutoff across the
 		// full morsel before switching subsequent morsels to SIMD cutoff filtering.
 		if !hasCutoff {
-			if bareCol {
-				col := mIn.F64Cols[bareColIdx]
-				cNull := mIn.ColNulls[bareColIdx]
+			if hasFilter && plan.warmupFiltVP != nil {
+				var fRes EvalResult
+				if err := e.cache.EvalVerified(plan.warmupFiltVP, &mIn, &fRes); err != nil {
+					return 0, 0, err
+				}
+				cands := mIn.OutIndices[:fRes.Count]
+				if valIsBareCol {
+					col := mIn.F64Cols[valColIdx]
+					cNull := mIn.ColNulls[valColIdx]
+					hasNull := len(cNull) > 0
+					for _, ci := range cands {
+						idx := int(ci)
+						if hasNull && (cNull[idx>>6]&(uint64(1)<<(uint(idx)&63))) != 0 {
+							continue
+						}
+						v := col[idx]
+						if math.IsNaN(v) {
+							continue
+						}
+						if hasCutoff {
+							if minMode {
+								if !(v <= cutoff) {
+									continue
+								}
+							} else if !(v >= cutoff) {
+								continue
+							}
+						}
+						rowsPassed++
+						if upd, nc := topKF64InsertMode(idxs, scores, k, &count, mRowBase+int32(idx), v, minMode); upd {
+							cutoff = nc
+							hasCutoff = true
+							cutoffUpdates++
+						}
+					}
+				} else {
+					for _, ci := range cands {
+						idx := int(ci)
+						bitsVal, ok := evalSingleRowScore(plan.valNodes, plan.valRoot, -1, idx, &mIn, bitsetBits, &slotBits, &vals, &nulls)
+						if !ok {
+							continue
+						}
+						v := math.Float64frombits(uint64(bitsVal))
+						if math.IsNaN(v) {
+							continue
+						}
+						if hasCutoff {
+							if minMode {
+								if !(v <= cutoff) {
+									continue
+								}
+							} else if !(v >= cutoff) {
+								continue
+							}
+						}
+						rowsPassed++
+						if upd, nc := topKF64InsertMode(idxs, scores, k, &count, mRowBase+int32(idx), v, minMode); upd {
+							cutoff = nc
+							hasCutoff = true
+							cutoffUpdates++
+						}
+					}
+				}
+			} else if !hasFilter && valIsBareCol {
+				col := mIn.F64Cols[valColIdx]
+				cNull := mIn.ColNulls[valColIdx]
 				hasNull := len(cNull) > 0
 				for r := range mLen {
 					if hasNull && (cNull[r>>6]&(uint64(1)<<(uint(r)&63))) != 0 {
@@ -1002,9 +1214,9 @@ func (e *DynamicTopKExecutor) EvalTopKF64(scoreProg *Program, in *EvalInput, out
 			}
 			cands := mIn.OutIndices[:fRes.Count]
 			rowsPassed += fRes.Count
-			if bareCol {
-				col := mIn.F64Cols[bareColIdx]
-				cNull := mIn.ColNulls[bareColIdx]
+			if valIsBareCol {
+				col := mIn.F64Cols[valColIdx]
+				cNull := mIn.ColNulls[valColIdx]
 				hasNull := len(cNull) > 0
 				for _, ci := range cands {
 					idx := int(ci)
@@ -1023,7 +1235,7 @@ func (e *DynamicTopKExecutor) EvalTopKF64(scoreProg *Program, in *EvalInput, out
 			} else {
 				for _, ci := range cands {
 					idx := int(ci)
-					bitsVal, ok := evalSingleRowScore(scoreProg.Nodes, scoreProg.ValueNode, scoreProg.FilterNode, idx, &mIn, bitsetBits, &slotBits, &vals, &nulls)
+					bitsVal, ok := evalSingleRowScore(plan.valNodes, plan.valRoot, -1, idx, &mIn, bitsetBits, &slotBits, &vals, &nulls)
 					if !ok {
 						continue
 					}
@@ -1041,9 +1253,9 @@ func (e *DynamicTopKExecutor) EvalTopKF64(scoreProg *Program, in *EvalInput, out
 		}
 
 		// Fallback when all 16 param slots are used or program exceeds MaxOps.
-		if bareCol {
-			col := mIn.F64Cols[bareColIdx]
-			cNull := mIn.ColNulls[bareColIdx]
+		if !hasFilter && valIsBareCol {
+			col := mIn.F64Cols[valColIdx]
+			cNull := mIn.ColNulls[valColIdx]
 			hasNull := len(cNull) > 0
 			for r := range mLen {
 				if hasNull && (cNull[r>>6]&(uint64(1)<<(uint(r)&63))) != 0 {

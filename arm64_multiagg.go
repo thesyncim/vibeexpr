@@ -1,5 +1,15 @@
 package exprjit
 
+func (vp *VerifiedProgram) hasNullSynthesizingOp() bool {
+	for i := range vp.Program.Nodes {
+		switch vp.Program.Nodes[i].Op {
+		case OpNullIf, OpHashProbeI64, OpHashProbeSlotI64:
+			return true
+		}
+	}
+	return false
+}
+
 // EmitARM64MultiAgg emits a verified fused single-pass SinkMultiAgg ARM64
 // kernel supporting all AggOps (AggCount, AggSumI64, AggMinI64, AggMaxI64,
 // AggSumF64, AggMinF64, AggMaxF64) across nullable and non-null paths.
@@ -12,20 +22,13 @@ func (vp *VerifiedProgram) EmitARM64MultiAgg() ([]uint32, []byte, []byte, error)
 	if err != nil {
 		return nil, nil, nil, err
 	}
-	hasNullIf := false
-	for i := range vp.Program.Nodes {
-		if vp.Program.Nodes[i].Op == OpNullIf {
-			hasNullIf = true
-			break
-		}
-	}
 	var noNullRaw []byte
 	if hostHasASIMD() {
 		if _, neonRaw, nerr := vp.emitARM64MultiAggNEON(); nerr == nil {
 			noNullRaw = neonRaw
 		}
 	}
-	if noNullRaw == nil && !hasNullIf {
+	if noNullRaw == nil && !vp.hasNullSynthesizingOp() {
 		if _, nnRaw, nerr := vp.emitARM64MultiAggVariant(false); nerr == nil {
 			noNullRaw = nnRaw
 		}
