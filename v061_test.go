@@ -315,12 +315,14 @@ func TestV061DynamicTopKStrViewMultiMorsel(t *testing.T) {
 				}
 			}
 
-			// Zero-alloc check on warm TopKI64
-			allocs := testing.AllocsPerRun(5, func() {
-				_, _, _ = exec.EvalTopKI64(progI64, &inGot, gotIdx, gotScore)
-			})
-			if allocs != 0 {
-				t.Fatalf("EvalTopKI64 warm allocs = %v, want 0 (morsel=%d min=%v)", allocs, morselRows, minMode)
+			// Zero-alloc check on warm TopKI64 (skip under -race where sync.Pool drops entries).
+			if !raceEnabled {
+				allocs := testing.AllocsPerRun(5, func() {
+					_, _, _ = exec.EvalTopKI64(progI64, &inGot, gotIdx, gotScore)
+				})
+				if allocs != 0 {
+					t.Fatalf("EvalTopKI64 warm allocs = %v, want 0 (morsel=%d min=%v)", allocs, morselRows, minMode)
+				}
 			}
 			_ = exec.Close()
 
@@ -361,11 +363,13 @@ func TestV061DynamicTopKStrViewMultiMorsel(t *testing.T) {
 				}
 			}
 
-			allocsF := testing.AllocsPerRun(5, func() {
-				_, _, _ = execF.EvalTopKF64(progF64, &inGotF, gotIdxF, gotScoreF)
-			})
-			if allocsF != 0 {
-				t.Fatalf("EvalTopKF64 warm allocs = %v, want 0 (morsel=%d min=%v)", allocsF, morselRows, minMode)
+			if !raceEnabled {
+				allocsF := testing.AllocsPerRun(5, func() {
+					_, _, _ = execF.EvalTopKF64(progF64, &inGotF, gotIdxF, gotScoreF)
+				})
+				if allocsF != 0 {
+					t.Fatalf("EvalTopKF64 warm allocs = %v, want 0 (morsel=%d min=%v)", allocsF, morselRows, minMode)
+				}
 			}
 			_ = execF.Close()
 		}
