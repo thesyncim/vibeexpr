@@ -396,7 +396,7 @@ func VerifyARM64HashCode(words []uint32) error {
 	wantProbeCmp := uint32(0xEB0901FF) // CMP X15, X9
 	wantCapLoad := uint32(0xF9400000 | ((offHashCap >> 3) << 10) | (a64Args << 5) | 9)
 
-	outerBacks, probeBacks := 0, 0
+	outerBacks, probeBacks, strViewBacks := 0, 0, 0
 	seenCapLoad := false
 	checkDst := func(pc int, rd uint32, allowXZR bool) error {
 		if allowXZR && rd == 31 {
@@ -455,7 +455,10 @@ func VerifyARM64HashCode(words []uint32) error {
 			if err := checkDst(pc, rd, (w&0xFFE0FC00) == 0xEB000000); err != nil {
 				return err
 			}
-			if rd < 16 {
+			if (w&0xFFE0FC00) == 0xAA000000 && rn == a64XZR && rm < 16 {
+				e.isMovPtr = true
+				e.dst, e.rn = rd, rm
+			} else if rd < 16 {
 				e.clobMask = 1 << rd
 			}
 		case (w & 0xFFC00000) == 0xF1000000: // CMP imm12
@@ -498,8 +501,8 @@ func VerifyARM64HashCode(words []uint32) error {
 				e.hasDeref = true
 				e.derefBase = rn
 			}
-		case (w&0xFFE0FC00) == 0xF8607800 || (w&0xFFE0FC00) == 0xF8207800 || (w&0xFFE0FC00) == 0xB8207800:
-			isLoad := (w & 0xFFE0FC00) == 0xF8607800
+		case (w&0xFFE0FC00) == 0xF8607800 || (w&0xFFE0FC00) == 0xF8207800 || (w&0xFFE0FC00) == 0xB8207800 || (w&0xFFE0FC00) == 0x38606800:
+			isLoad := (w&0xFFE0FC00) == 0xF8607800 || (w&0xFFE0FC00) == 0x38606800
 			if isLoad {
 				if err := checkDst(pc, rd, false); err != nil {
 					return err
@@ -569,10 +572,12 @@ func VerifyARM64HashCode(words []uint32) error {
 					outerBacks++
 				} else if cond == a64CondCC && seenCapLoad && pc >= 2 && words[pc-2] == wantProbeInc && words[pc-1] == wantProbeCmp {
 					probeBacks++
+				} else if cond == a64CondLT && pc >= 3 && isARM64StrViewLenLoad(words[pc-3]) && words[pc-2] == 0x910004A5 && words[pc-1] == 0xEB0400BF {
+					strViewBacks++
 				} else {
 					return fmt.Errorf("%w: pc=%d unguarded backward branch", ErrVerifyRejected, pc)
 				}
-				if outerBacks > 1 || probeBacks > 1 {
+				if outerBacks > 1 || probeBacks > 1 || strViewBacks > 32 {
 					return fmt.Errorf("%w: pc=%d excessive backward branches", ErrVerifyRejected, pc)
 				}
 			}

@@ -19,6 +19,9 @@ const (
 	MaxProbeTables = 4
 	// MaxBlooms bounds the number of blocked Bloom filter slots for OpBloomProbe.
 	MaxBlooms = 4
+	// MaxStrViewCols bounds the number of composable German-style string column
+	// and target slots referenced by OpStrView16Cmp inside Program.
+	MaxStrViewCols = 4
 	// MaxParams bounds the number of runtime scalar parameter slots per program.
 	MaxParams = 16
 	// MaxAggs bounds the number of fused aggregates in a SinkMultiAgg program.
@@ -168,6 +171,7 @@ const (
 	OpJSONBGetF64         // native binary JSONB field extract as float64 (Col=doc slot, Imm=key slot)
 	OpColRefRLE           // run-length encoded int64 column (Col=rle slot)
 	OpColRefByteSlice     // vertical MSB-first 64-bit ByteSlice column (Col=byteslice slot)
+	OpStrView16Cmp        // composable 16-byte German-style string comparison (Col=col slot, Mask=StrView16Op, Imm=target slot)
 	opMax
 )
 
@@ -314,6 +318,7 @@ var opMeta = [opMax]OpMeta{
 	OpJSONBGetF64:         {Name: "JSONBGetF64", Arity: 0, RetType: TypeFloat64, Pure: true, NullRule: NullSpecial, FPEligible: true},
 	OpColRefRLE:           {Name: "ColRefRLE", Arity: 0, RetType: TypeInt64, Pure: true, NullRule: NullSpecial},
 	OpColRefByteSlice:     {Name: "ColRefByteSlice", Arity: 0, RetType: TypeInt64, Pure: true, NullRule: NullSpecial},
+	OpStrView16Cmp:        {Name: "StrView16Cmp", Arity: 0, RetType: TypeBool, Pure: true, NullRule: NullSpecial},
 }
 
 var sinkMeta = [sinkMax]SinkMeta{
@@ -477,6 +482,13 @@ type EvalInput struct {
 	RadixOutKeys      [][]int64 // per-partition output key buffers for SinkRadixPartition
 	RadixOutVals      [][]int64 // per-partition output value buffers for SinkRadixPartition
 	RadixOutCounts    []int     // per-partition written tuple counts for SinkRadixPartition
+	// Runtime per-stripe base offset added to OpColRefFOR / OpColRefALP (zero preserves prior behavior).
+	CompressedBase [MaxCols]int64
+	// Composable 16-byte German-style string columns/arenas/nulls/targets for OpStrView16Cmp.
+	StrViewCols    [MaxStrViewCols][]StringView16
+	StrViewArenas  [MaxStrViewCols][]byte
+	StrViewNulls   [MaxStrViewCols][]uint64
+	StrViewTargets [MaxStrViewCols][]byte
 }
 
 // EvalResult receives scalar aggregate outputs or written index count.
@@ -501,124 +513,173 @@ type EvalResult struct {
 // batchArgs matches the fixed ABI layout shared by emit_arm64.go, emit_amd64.go,
 // and exec_unix.go. Every field is 8-byte aligned and contains zero Go pointers.
 type batchArgs struct {
-	RowCount         uint64                  // offset 0
-	RowBase          uint64                  // offset 8
-	Cols             [MaxCols]uintptr        // offset 16 (256 B)
-	ColNulls         [MaxCols]uintptr        // offset 272 (256 B)
-	OutCount         uint64                  // offset 528
-	OutSum           int64                   // offset 536
-	OutMin           int64                   // offset 544
-	OutMax           int64                   // offset 552
-	OutIndices       uintptr                 // offset 560
-	GroupSums        uintptr                 // offset 568
-	GroupCounts      uintptr                 // offset 576
-	MaxGroups        uint64                  // offset 584
-	Spill            uintptr                 // offset 592
-	NullFlagPtr      uintptr                 // offset 600 (unused when bitmask)
-	ColHasNull       uint64                  // offset 608 (bit c = 1 iff ColNulls[c] != 0)
-	HasMin           uint64                  // offset 616 (1 iff OutMin/OutMax initialized)
-	GroupMins        uintptr                 // offset 624
-	GroupMaxs        uintptr                 // offset 632
-	BitsetPtr        uintptr                 // offset 640 (read-only semi-join bitmap)
-	BitsetBits       uint64                  // offset 648 (bounds limit in bits)
-	F64Cols          [MaxCols]uintptr        // offset 656 (256 B)
-	HashKeysPtr      uintptr                 // offset 912 (SinkHashGroupSum)
-	HashSumsPtr      uintptr                 // offset 920 (SinkHashGroupSum)
-	HashCountsPtr    uintptr                 // offset 928 (SinkHashGroupSum)
-	HashCap          uint64                  // offset 936 (power of 2)
-	HashOverflow     uint64                  // offset 944 (1 if table full)
-	OutI64Ptr        uintptr                 // offset 952 (SinkProjectI64)
-	OutF64Ptr        uintptr                 // offset 960 (SinkProjectF64)
-	OutNullsPtr      uintptr                 // offset 968 (optional SinkProjectI64/F64 null bitmap)
-	OutBitmaskPtr    uintptr                 // offset 976 (SinkFilterBitmask)
-	BitsetSlotsPtr   [MaxBitsets]uintptr     // offset 984 (64 B, OpBitsetSlot)
-	BitsetSlotsBits  [MaxBitsets]uint64      // offset 1048 (64 B, OpBitsetSlot)
-	Params           [MaxParams]uint64       // offset 1112 (128 B, OpParamI64/OpParamF64)
-	HashGroups       uint64                  // offset 1240 (incremental distinct group count)
-	HashTouchedPtr   uintptr                 // offset 1248 (optional []uint32 touched-slot log)
-	HashTouchedLen   uint64                  // offset 1256
-	HashTouchedCap   uint64                  // offset 1264
-	HashMinsPtr      uintptr                 // offset 1272 (SinkHashGroupMinMaxSumCount)
-	HashMaxsPtr      uintptr                 // offset 1280 (SinkHashGroupMinMaxSumCount)
-	MultiAggOutPtr   uintptr                 // offset 1288 ([MaxAggs]multiAggSlot)
-	HashKeys2Ptr     uintptr                 // offset 1296 (optional 2nd key column when HasGroupCol2)
-	HashAggValsPtr   [MaxAggs]uintptr        // offset 1304 (128 B, per-agg values for grouped multi-agg)
-	HashAggCountsPtr [MaxAggs]uintptr        // offset 1432 (128 B, per-agg counts for grouped multi-agg)
-	CompressedCols   [MaxCols]uintptr        // offset 1560 (256 B, OpColRefBitPacked/ZigZagW/FOR)
-	ProbeKeysPtr     uintptr                 // offset 1816 (OpHashProbe*)
-	ProbeValsPtr     uintptr                 // offset 1824 (OpHashProbeI64)
-	ProbeOccupiedPtr uintptr                 // offset 1832 (OpHashProbe*)
-	ProbeCap         uint64                  // offset 1840 (power of 2, scalar — NOT a pointer!)
-	ProbeSlotKeysPtr [MaxProbeTables]uintptr // offset 1848 (32 B, OpHashProbeSlot*)
-	ProbeSlotValsPtr [MaxProbeTables]uintptr // offset 1880 (32 B, OpHashProbeSlotI64)
-	ProbeSlotOccPtr  [MaxProbeTables]uintptr // offset 1912 (32 B, OpHashProbeSlot*)
-	ProbeSlotCap     [MaxProbeTables]uint64  // offset 1944 (32 B, power of 2, scalar — NOT pointers!)
-	BloomBlocksPtr   [MaxBlooms]uintptr      // offset 1976 (32 B, OpBloomProbe)
-	BloomBlockMask   [MaxBlooms]uint64       // offset 2008 (32 B, scalar — NOT pointers!)
-	ALPScale         [MaxCols]uint64         // offset 2040 (256 B, float64 bits, scalar — NOT pointers!)
-	ALPExcBitmapPtr  [MaxCols]uintptr        // offset 2296 (256 B, OpColRefALP)
-	ALPExcValsPtr    [MaxCols]uintptr        // offset 2552 (256 B, OpColRefALP)
+	RowCount            uint64                  // offset 0
+	RowBase             uint64                  // offset 8
+	Cols                [MaxCols]uintptr        // offset 16 (256 B)
+	ColNulls            [MaxCols]uintptr        // offset 272 (256 B)
+	OutCount            uint64                  // offset 528
+	OutSum              int64                   // offset 536
+	OutMin              int64                   // offset 544
+	OutMax              int64                   // offset 552
+	OutIndices          uintptr                 // offset 560
+	GroupSums           uintptr                 // offset 568
+	GroupCounts         uintptr                 // offset 576
+	MaxGroups           uint64                  // offset 584
+	Spill               uintptr                 // offset 592
+	NullFlagPtr         uintptr                 // offset 600 (unused when bitmask)
+	ColHasNull          uint64                  // offset 608 (bit c = 1 iff ColNulls[c] != 0)
+	HasMin              uint64                  // offset 616 (1 iff OutMin/OutMax initialized)
+	GroupMins           uintptr                 // offset 624
+	GroupMaxs           uintptr                 // offset 632
+	BitsetPtr           uintptr                 // offset 640 (read-only semi-join bitmap)
+	BitsetBits          uint64                  // offset 648 (bounds limit in bits)
+	F64Cols             [MaxCols]uintptr        // offset 656 (256 B)
+	HashKeysPtr         uintptr                 // offset 912 (SinkHashGroupSum)
+	HashSumsPtr         uintptr                 // offset 920 (SinkHashGroupSum)
+	HashCountsPtr       uintptr                 // offset 928 (SinkHashGroupSum)
+	HashCap             uint64                  // offset 936 (power of 2)
+	HashOverflow        uint64                  // offset 944 (1 if table full)
+	OutI64Ptr           uintptr                 // offset 952 (SinkProjectI64)
+	OutF64Ptr           uintptr                 // offset 960 (SinkProjectF64)
+	OutNullsPtr         uintptr                 // offset 968 (optional SinkProjectI64/F64 null bitmap)
+	OutBitmaskPtr       uintptr                 // offset 976 (SinkFilterBitmask)
+	BitsetSlotsPtr      [MaxBitsets]uintptr     // offset 984 (64 B, OpBitsetSlot)
+	BitsetSlotsBits     [MaxBitsets]uint64      // offset 1048 (64 B, OpBitsetSlot)
+	Params              [MaxParams]uint64       // offset 1112 (128 B, OpParamI64/OpParamF64)
+	HashGroups          uint64                  // offset 1240 (incremental distinct group count)
+	HashTouchedPtr      uintptr                 // offset 1248 (optional []uint32 touched-slot log)
+	HashTouchedLen      uint64                  // offset 1256
+	HashTouchedCap      uint64                  // offset 1264
+	HashMinsPtr         uintptr                 // offset 1272 (SinkHashGroupMinMaxSumCount)
+	HashMaxsPtr         uintptr                 // offset 1280 (SinkHashGroupMinMaxSumCount)
+	MultiAggOutPtr      uintptr                 // offset 1288 ([MaxAggs]multiAggSlot)
+	HashKeys2Ptr        uintptr                 // offset 1296 (optional 2nd key column when HasGroupCol2)
+	HashAggValsPtr      [MaxAggs]uintptr        // offset 1304 (128 B, per-agg values for grouped multi-agg)
+	HashAggCountsPtr    [MaxAggs]uintptr        // offset 1432 (128 B, per-agg counts for grouped multi-agg)
+	CompressedCols      [MaxCols]uintptr        // offset 1560 (256 B, OpColRefBitPacked/ZigZagW/FOR)
+	ProbeKeysPtr        uintptr                 // offset 1816 (OpHashProbe*)
+	ProbeValsPtr        uintptr                 // offset 1824 (OpHashProbeI64)
+	ProbeOccupiedPtr    uintptr                 // offset 1832 (OpHashProbe*)
+	ProbeCap            uint64                  // offset 1840 (power of 2, scalar — NOT a pointer!)
+	ProbeSlotKeysPtr    [MaxProbeTables]uintptr // offset 1848 (32 B, OpHashProbeSlot*)
+	ProbeSlotValsPtr    [MaxProbeTables]uintptr // offset 1880 (32 B, OpHashProbeSlotI64)
+	ProbeSlotOccPtr     [MaxProbeTables]uintptr // offset 1912 (32 B, OpHashProbeSlot*)
+	ProbeSlotCap        [MaxProbeTables]uint64  // offset 1944 (32 B, power of 2, scalar — NOT pointers!)
+	BloomBlocksPtr      [MaxBlooms]uintptr      // offset 1976 (32 B, OpBloomProbe)
+	BloomBlockMask      [MaxBlooms]uint64       // offset 2008 (32 B, scalar — NOT pointers!)
+	ALPScale            [MaxCols]uint64         // offset 2040 (256 B, float64 bits, scalar — NOT pointers!)
+	ALPExcBitmapPtr     [MaxCols]uintptr        // offset 2296 (256 B, OpColRefALP)
+	ALPExcValsPtr       [MaxCols]uintptr        // offset 2552 (256 B, OpColRefALP)
+	CompressedBase      [MaxCols]int64          // offset 2808 (256 B, scalar — NOT pointers!)
+	StrViewColsPtr      [MaxStrViewCols]uintptr // offset 3064 (32 B, OpStrView16Cmp)
+	StrViewArenaPtr     [MaxStrViewCols]uintptr // offset 3096 (32 B, OpStrView16Cmp)
+	StrViewNullsPtr     [MaxStrViewCols]uintptr // offset 3128 (32 B, OpStrView16Cmp)
+	StrViewTargetPtr    [MaxStrViewCols]uintptr // offset 3160 (32 B, OpStrView16Cmp)
+	StrViewArenaLen     [MaxStrViewCols]uint64  // offset 3192 (32 B, scalar — NOT pointers!)
+	StrViewTargetLen    [MaxStrViewCols]uint64  // offset 3224 (32 B, scalar — NOT pointers!)
+	StrViewTargetPrefix [MaxStrViewCols]uint64  // offset 3256 (32 B, uint32 BE zero-extended, scalar)
+	StrViewTargetTail   [MaxStrViewCols]uint64  // offset 3288 (32 B, bytes 4..11 BE, scalar)
 }
 
 const (
-	offRowCount         = 0
-	offRowBase          = 8
-	offCols             = 16
-	offColNulls         = 272
-	offOutCount         = 528
-	offOutSum           = 536
-	offOutMin           = 544
-	offOutMax           = 552
-	offOutIndices       = 560
-	offGroupSums        = 568
-	offGroupCounts      = 576
-	offMaxGroups        = 584
-	offSpill            = 592
-	offColHasNull       = 608
-	offHasMin           = 616
-	offGroupMins        = 624
-	offGroupMaxs        = 632
-	offBitsetPtr        = 640
-	offBitsetBits       = 648
-	offF64Cols          = 656
-	offHashKeysPtr      = 912
-	offHashSumsPtr      = 920
-	offHashCountsPtr    = 928
-	offHashCap          = 936
-	offHashOverflow     = 944
-	offOutI64Ptr        = 952
-	offOutF64Ptr        = 960
-	offOutNullsPtr      = 968
-	offOutBitmaskPtr    = 976
-	offBitsetSlotsPtr   = 984
-	offBitsetSlotsBits  = 1048
-	offParams           = 1112
-	offHashGroups       = 1240
-	offHashTouchedPtr   = 1248
-	offHashTouchedLen   = 1256
-	offHashTouchedCap   = 1264
-	offHashMinsPtr      = 1272
-	offHashMaxsPtr      = 1280
-	offMultiAggOutPtr   = 1288
-	offHashKeys2Ptr     = 1296
-	offHashAggValsPtr   = 1304
-	offHashAggCountsPtr = 1432
-	offCompressedCols   = 1560
-	offProbeKeysPtr     = 1816
-	offProbeValsPtr     = 1824
-	offProbeOccupiedPtr = 1832
-	offProbeCap         = 1840
-	offProbeSlotKeysPtr = 1848
-	offProbeSlotValsPtr = 1880
-	offProbeSlotOccPtr  = 1912
-	offProbeSlotCap     = 1944
-	offBloomBlocksPtr   = 1976
-	offBloomBlockMask   = 2008
-	offALPScale         = 2040
-	offALPExcBitmapPtr  = 2296
-	offALPExcValsPtr    = 2552
-	batchArgsSize       = 2808
+	offRowCount            = 0
+	offRowBase             = 8
+	offCols                = 16
+	offColNulls            = 272
+	offOutCount            = 528
+	offOutSum              = 536
+	offOutMin              = 544
+	offOutMax              = 552
+	offOutIndices          = 560
+	offGroupSums           = 568
+	offGroupCounts         = 576
+	offMaxGroups           = 584
+	offSpill               = 592
+	offColHasNull          = 608
+	offHasMin              = 616
+	offGroupMins           = 624
+	offGroupMaxs           = 632
+	offBitsetPtr           = 640
+	offBitsetBits          = 648
+	offF64Cols             = 656
+	offHashKeysPtr         = 912
+	offHashSumsPtr         = 920
+	offHashCountsPtr       = 928
+	offHashCap             = 936
+	offHashOverflow        = 944
+	offOutI64Ptr           = 952
+	offOutF64Ptr           = 960
+	offOutNullsPtr         = 968
+	offOutBitmaskPtr       = 976
+	offBitsetSlotsPtr      = 984
+	offBitsetSlotsBits     = 1048
+	offParams              = 1112
+	offHashGroups          = 1240
+	offHashTouchedPtr      = 1248
+	offHashTouchedLen      = 1256
+	offHashTouchedCap      = 1264
+	offHashMinsPtr         = 1272
+	offHashMaxsPtr         = 1280
+	offMultiAggOutPtr      = 1288
+	offHashKeys2Ptr        = 1296
+	offHashAggValsPtr      = 1304
+	offHashAggCountsPtr    = 1432
+	offCompressedCols      = 1560
+	offProbeKeysPtr        = 1816
+	offProbeValsPtr        = 1824
+	offProbeOccupiedPtr    = 1832
+	offProbeCap            = 1840
+	offProbeSlotKeysPtr    = 1848
+	offProbeSlotValsPtr    = 1880
+	offProbeSlotOccPtr     = 1912
+	offProbeSlotCap        = 1944
+	offBloomBlocksPtr      = 1976
+	offBloomBlockMask      = 2008
+	offALPScale            = 2040
+	offALPExcBitmapPtr     = 2296
+	offALPExcValsPtr       = 2552
+	offCompressedBase      = 2808
+	offStrViewColsPtr      = 3064
+	offStrViewArenaPtr     = 3096
+	offStrViewNullsPtr     = 3128
+	offStrViewTargetPtr    = 3160
+	offStrViewArenaLen     = 3192
+	offStrViewTargetLen    = 3224
+	offStrViewTargetPrefix = 3256
+	offStrViewTargetTail   = 3288
+	batchArgsSize          = 3320
 )
+
+// isBatchArgsPointerOffset is the single authoritative predicate identifying
+// 8-byte-aligned uintptr pointer fields inside batchArgs. Both ARM64 and AMD64
+// verifiers consult it so scalar offsets (such as CompressedBase, ALPScale,
+// ProbeCap, and StrViewTargetLen) can never be mistaken for trusted pointers.
+func isBatchArgsPointerOffset(off uint32) bool {
+	if off%8 != 0 || off >= batchArgsSize {
+		return false
+	}
+	return (off >= offCols && off < offOutCount) ||
+		off == offOutIndices || off == offGroupSums || off == offGroupCounts ||
+		off == offSpill || off == 600 /* NullFlagPtr */ ||
+		off == offGroupMins || off == offGroupMaxs ||
+		off == offBitsetPtr ||
+		(off >= offF64Cols && off < offHashKeysPtr) ||
+		off == offHashKeysPtr || off == offHashSumsPtr || off == offHashCountsPtr ||
+		off == offOutI64Ptr || off == offOutF64Ptr || off == offOutNullsPtr || off == offOutBitmaskPtr ||
+		(off >= offBitsetSlotsPtr && off < offBitsetSlotsBits) ||
+		off == offHashTouchedPtr || off == offHashMinsPtr || off == offHashMaxsPtr ||
+		off == offMultiAggOutPtr || off == offHashKeys2Ptr ||
+		(off >= offHashAggValsPtr && off < offProbeKeysPtr) ||
+		off == offProbeKeysPtr || off == offProbeValsPtr || off == offProbeOccupiedPtr ||
+		(off >= offProbeSlotKeysPtr && off < offProbeSlotCap) ||
+		(off >= offBloomBlocksPtr && off < offBloomBlockMask) ||
+		(off >= offALPExcBitmapPtr && off < offCompressedBase) ||
+		(off >= offStrViewColsPtr && off < offStrViewArenaLen)
+}
+
+func isStrViewTargetLenOffset(off uint32) bool {
+	return off >= offStrViewTargetLen && off < offStrViewTargetPrefix && off%8 == 0
+}
 
 // Fingerprint returns a canonical 64-bit xxHash64 digest of the IR program.
 func (p *Program) Fingerprint() uint64 {
@@ -714,6 +775,7 @@ func (p *Program) CheckBounds(in *EvalInput) error {
 	var probeSlotMask uint8
 	var probeSlotValMask uint8
 	var bloomSlotMask uint8
+	var strViewColMask uint8
 	var alpMask uint32
 	usesBitset := false
 	usesProbe := false
@@ -765,6 +827,14 @@ func (p *Program) CheckBounds(in *EvalInput) error {
 				return ErrInvalidIR
 			}
 			bloomSlotMask |= 1 << uint8(s)
+		case OpStrView16Cmp:
+			c := p.Nodes[i].Col
+			t := p.Nodes[i].Imm
+			op := StrView16Op(p.Nodes[i].Mask)
+			if int(c) >= MaxStrViewCols || t < 0 || t >= MaxStrViewCols || op < StrOpEq || op > StrOpPrefix {
+				return ErrInvalidIR
+			}
+			strViewColMask |= 1 << c
 		}
 	}
 	var allCols uint32
@@ -773,7 +843,7 @@ func (p *Program) CheckBounds(in *EvalInput) error {
 	} else {
 		allCols = (uint32(1) << uint(p.NumCols)) - 1
 	}
-	return p.checkBoundsWithMetaV2(in, allCols, f64Mask, compMask, alpMask, compWidth, usesBitset, slotMask, usesProbe, usesProbeVals, probeSlotMask, probeSlotValMask, bloomSlotMask)
+	return p.checkBoundsWithMetaV3(in, allCols, f64Mask, compMask, alpMask, compWidth, usesBitset, slotMask, usesProbe, usesProbeVals, probeSlotMask, probeSlotValMask, bloomSlotMask, strViewColMask)
 }
 
 func isValidPackedWidth(w uint64) bool {
@@ -782,14 +852,18 @@ func isValidPackedWidth(w uint64) bool {
 
 func (p *Program) checkBoundsWithMeta(in *EvalInput, usedColMask, f64Mask uint32, usesBitset bool, slotMask uint8) error {
 	var zeroW [MaxCols]uint8
-	return p.checkBoundsWithMetaV2(in, usedColMask, f64Mask, 0, 0, zeroW, usesBitset, slotMask, false, false, 0, 0, 0)
+	return p.checkBoundsWithMetaV3(in, usedColMask, f64Mask, 0, 0, zeroW, usesBitset, slotMask, false, false, 0, 0, 0, 0)
 }
 
 func (p *Program) checkBoundsWithMetaExt(in *EvalInput, usedColMask, f64Mask, compMask uint32, compWidth [MaxCols]uint8, usesBitset bool, slotMask uint8, usesProbe, usesProbeVals bool) error {
-	return p.checkBoundsWithMetaV2(in, usedColMask, f64Mask, compMask, 0, compWidth, usesBitset, slotMask, usesProbe, usesProbeVals, 0, 0, 0)
+	return p.checkBoundsWithMetaV3(in, usedColMask, f64Mask, compMask, 0, compWidth, usesBitset, slotMask, usesProbe, usesProbeVals, 0, 0, 0, 0)
 }
 
 func (p *Program) checkBoundsWithMetaV2(in *EvalInput, usedColMask, f64Mask, compMask, alpMask uint32, compWidth [MaxCols]uint8, usesBitset bool, slotMask uint8, usesProbe, usesProbeVals bool, probeSlotMask, probeSlotValMask, bloomSlotMask uint8) error {
+	return p.checkBoundsWithMetaV3(in, usedColMask, f64Mask, compMask, alpMask, compWidth, usesBitset, slotMask, usesProbe, usesProbeVals, probeSlotMask, probeSlotValMask, bloomSlotMask, 0)
+}
+
+func (p *Program) checkBoundsWithMetaV3(in *EvalInput, usedColMask, f64Mask, compMask, alpMask uint32, compWidth [MaxCols]uint8, usesBitset bool, slotMask uint8, usesProbe, usesProbeVals bool, probeSlotMask, probeSlotValMask, bloomSlotMask, strViewColMask uint8) error {
 	needWords := (in.RowCount + 63) >> 6
 	for c := range p.NumCols {
 		bit := uint32(1) << uint(c)
@@ -866,6 +940,19 @@ func (p *Program) checkBoundsWithMetaV2(in *EvalInput, usedColMask, f64Mask, com
 			}
 			numBlocks := uint32(nb >> 3)
 			if (numBlocks&(numBlocks-1)) != 0 || in.BloomBlockMask[s] >= numBlocks {
+				return ErrBounds
+			}
+		}
+	}
+	if strViewColMask != 0 {
+		for s := range MaxStrViewCols {
+			if (strViewColMask & (1 << uint8(s))) == 0 {
+				continue
+			}
+			if len(in.StrViewCols[s]) < in.RowCount {
+				return ErrBounds
+			}
+			if len(in.StrViewNulls[s]) > 0 && len(in.StrViewNulls[s]) < needWords {
 				return ErrBounds
 			}
 		}
@@ -1101,6 +1188,14 @@ func BloomProbe(slot uint8, key int32) Node {
 // multiplying by EvalInput.ALPScale[col], and overriding exception rows via ALPExcBitmap/ALPExcVals.
 func ColRefALP(col uint8, width uint64, base int64) Node {
 	return Node{Op: OpColRefALP, Col: col, Mask: width, Imm: base, A: -1, B: -1, C: -1}
+}
+
+// StrView16Cmp returns a composable 16-byte German-style string comparison node
+// comparing EvalInput.StrViewCols[col] (backed by StrViewArenas[col] and optional
+// StrViewNulls[col]) against EvalInput.StrViewTargets[targetSlot] using op.
+// SQL 3VL semantics: NULL row produces NULL bool.
+func StrView16Cmp(col uint8, op StrView16Op, targetSlot int) Node {
+	return Node{Op: OpStrView16Cmp, Col: col, Mask: uint64(op), Imm: int64(targetSlot), A: -1, B: -1, C: -1}
 }
 
 // BuildBlockedBloom builds a cache-line-aligned blocked Bloom filter (8 uint32 words

@@ -43,6 +43,13 @@ func (a *a64Scalar) emitNode(i int, n Node) error {
 		if !ok {
 			return ErrUnsupported
 		}
+	case OpStrView16Cmp:
+		if err := a.emitStrView16Cmp(i, n); err != nil {
+			return err
+		}
+		if a.loc[i] >= 0 {
+			a.spillLoadNode(dst, i)
+		}
 	default:
 		return ErrUnsupported
 	}
@@ -71,10 +78,12 @@ func (a *a64Scalar) emitColumn(i int, n Node, dst uint32) {
 	a.emitColNullCheck(i, c)
 }
 
-func (a *a64Scalar) emitCompressedColumn(i int, n Node, dst uint32) error {
-	c := uint32(n.Col)
-	a.ldrOff(a64TmpB, a64Args, offCompressedCols+c*8)
-	switch n.Mask {
+// emitLoadPackedUint loads row a64Row's width-bit LSB-first unsigned integer
+// from args.CompressedCols[col] into dst. Shared by OpColRefBitPacked/ZigZagW/FOR
+// and OpColRefALP scalar emitters (zero runtime overhead).
+func (a *a64Scalar) emitLoadPackedUint(dst, col uint32, width uint64) error {
+	a.ldrOff(a64TmpB, a64Args, offCompressedCols+col*8)
+	switch width {
 	case 2:
 		// byte = data[r >> 2]; val = (byte >> ((r & 3) * 2)) & 3
 		a.lsrImm(a64TmpC, a64Row, 2)
@@ -105,6 +114,14 @@ func (a *a64Scalar) emitCompressedColumn(i int, n Node, dst uint32) error {
 	default:
 		return ErrInvalidIR
 	}
+	return nil
+}
+
+func (a *a64Scalar) emitCompressedColumn(i int, n Node, dst uint32) error {
+	c := uint32(n.Col)
+	if err := a.emitLoadPackedUint(dst, c, n.Mask); err != nil {
+		return err
+	}
 	switch n.Op {
 	case OpColRefZigZagW:
 		// (u >> 1) ^ -(u & 1)
@@ -118,6 +135,8 @@ func (a *a64Scalar) emitCompressedColumn(i int, n Node, dst uint32) error {
 			a.loadImm64(a64TmpB, n.Imm)
 			a.add(dst, dst, a64TmpB)
 		}
+		a.ldrOff(a64TmpB, a64Args, offCompressedBase+c*8)
+		a.add(dst, dst, a64TmpB)
 	}
 	a.spill(a.loc[i], dst)
 	a.emitColNullCheck(i, c)

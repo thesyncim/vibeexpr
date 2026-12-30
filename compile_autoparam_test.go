@@ -229,12 +229,19 @@ func TestLiftLiteralsToParamsSpecialAndLimits(t *testing.T) {
 		}
 		var buf [MaxOps]Node
 		tmpl, bound, lifted := LiftLiteralsToParams(&p, buf[:0])
-		if lifted || bound.I64Mask != 0 || bound.F64Mask != 0 {
-			t.Fatalf("expected nothing lifted, got lifted=%v bound=%+v", lifted, bound)
+		if !lifted || bound.I64Mask != 0 || bound.F64Mask != 0 {
+			t.Fatalf("expected only FOR/ALP bases lifted, got lifted=%v bound=%+v", lifted, bound)
+		}
+		if bound.CompressedBaseMask != (1<<1)|(1<<2) || bound.CompressedBase[1] != 100 || bound.CompressedBase[2] != 50 {
+			t.Fatalf("unexpected CompressedBase lift: mask=%#x bases=%v", bound.CompressedBaseMask, bound.CompressedBase[:4])
 		}
 		for i := range p.Nodes {
-			if tmpl.Nodes[i] != p.Nodes[i] {
-				t.Fatalf("node %d changed: %+v != %+v", i, tmpl.Nodes[i], p.Nodes[i])
+			want := p.Nodes[i]
+			if i == 4 || i == 5 {
+				want.Imm = 0
+			}
+			if tmpl.Nodes[i] != want {
+				t.Fatalf("node %d changed: %+v != %+v", i, tmpl.Nodes[i], want)
 			}
 		}
 	})

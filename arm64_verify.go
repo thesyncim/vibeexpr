@@ -9,19 +9,17 @@ func isAllowedARM64VReg(r uint32) bool {
 	return r <= 7 || (r >= 16 && r <= 31)
 }
 
+// isARM64ArgsPtrOffset delegates to the shared authoritative predicate.
 func isARM64ArgsPtrOffset(off uint32) bool {
-	return isArgsPtrOffset(off) ||
-		off == offHashTouchedPtr ||
-		off == offHashMinsPtr ||
-		off == offHashMaxsPtr ||
-		off == offMultiAggOutPtr ||
-		off == offHashKeys2Ptr ||
-		(off >= offHashAggValsPtr && off < offCompressedCols && off%8 == 0) ||
-		(off >= offCompressedCols && off < offProbeKeysPtr && off%8 == 0) ||
-		off == offProbeKeysPtr || off == offProbeValsPtr || off == offProbeOccupiedPtr ||
-		(off >= offProbeSlotKeysPtr && off < offProbeSlotCap && off%8 == 0) ||
-		off >= offBloomBlocksPtr && off < offBloomBlockMask && off%8 == 0 ||
-		(off >= offALPExcBitmapPtr && off < batchArgsSize && off%8 == 0)
+	return isBatchArgsPointerOffset(off)
+}
+
+func isARM64StrViewLenLoad(w uint32) bool {
+	// LDR X4, [X0, #offStrViewTargetLen + t*8]
+	if (w & 0xFFC003FF) != 0xF9400004 {
+		return false
+	}
+	return isStrViewTargetLenOffset(((w >> 10) & 0xFFF) << 3)
 }
 
 // VerifyARM64Code statically decodes and validates every 32-bit ARM64 instruction
@@ -520,9 +518,10 @@ func VerifyARM64Code(words []uint32) error {
 				isNeonLoop := pc >= 3 && words[pc-3] == 0x91000821 && words[pc-2] == 0x91000423 && words[pc-1] == 0xEB02007F && (w&15) == a64CondLT
 				isUnrollLoop := pc >= 3 && words[pc-3] == 0x91001021 && words[pc-2] == 0x91000C23 && words[pc-1] == 0xEB02007F && (w&15) == a64CondLT
 				isProbeLoop := probeCapSeen && pc >= 2 && words[pc-2] == 0x910004A5 && words[pc-1] == 0xEB0400BF && (w&15) == a64CondLT
-				if isProbeLoop {
+				isStrViewLoop := pc >= 3 && isARM64StrViewLenLoad(words[pc-3]) && words[pc-2] == 0x910004A5 && words[pc-1] == 0xEB0400BF && (w&15) == a64CondLT
+				if isProbeLoop || isStrViewLoop {
 					probeBackBranches++
-					if probeBackBranches > 16 {
+					if probeBackBranches > 32 {
 						return fmt.Errorf("%w: pc=%d too many probe backward branches", ErrVerifyRejected, pc)
 					}
 				} else {

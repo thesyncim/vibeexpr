@@ -79,7 +79,8 @@ func canUseOracleFast(vp *VerifiedProgram) bool {
 		vp.UsesProbe || vp.ProbeSlotMask != 0 || vp.BloomSlotMask != 0 ||
 		vp.UsesBitset || vp.BitsetSlotMask != 0 ||
 		vp.FSSTColMask != 0 || vp.JSONBColMask != 0 ||
-		vp.RLEColMask != 0 || vp.ByteSliceColMask != 0 {
+		vp.RLEColMask != 0 || vp.ByteSliceColMask != 0 ||
+		vp.UsesStrView {
 		return false
 	}
 	p := &vp.Program

@@ -390,12 +390,16 @@ func (a *x64Asm) emitCompressedLoad4ToSpill(i int, n Node) {
 		a.vpxor(0, 0, 1)
 		a.storeSpill4(i, 0, 1)
 	case OpColRefFOR:
+		a.loadSpill4(0, i)
+		a.loadDisp32(x64RCX, x64RDI, uint32(offCompressedBase)+c*8)
 		if n.Imm != 0 {
-			a.loadSpill4(0, i)
-			a.loadImmYMM(1, n.Imm)
-			a.vpaddq(0, 0, 1)
-			a.storeSpill4(i, 0, 1)
+			a.movImm64(x64RAX, n.Imm)
+			a.addRR(x64RCX, x64RAX)
 		}
+		a.vmovqFromGPR(1, x64RCX)
+		a.vpbroadcastq(1, 1)
+		a.vpaddq(0, 0, 1)
+		a.storeSpill4(i, 0, 1)
 	}
 
 	// Load 4-bit NULL nibble for rows [RSI, RSI+3] (RSI is a multiple of 4, so

@@ -166,6 +166,48 @@ func (cp *CompiledProgram) VerifyAgainstOracle(vp *VerifiedProgram) error {
 	var alpScale [MaxCols]float64
 	var alpExcBitmap [MaxCols][]uint64
 	var alpExcVals [MaxCols][]float64
+	var strViewCols [MaxStrViewCols][]StringView16
+	var strViewArenas [MaxStrViewCols][]byte
+	var strViewNulls [MaxStrViewCols][]uint64
+	var strViewTargets [MaxStrViewCols][]byte
+	if vp.UsesStrView {
+		samples := []string{
+			"",
+			"a",
+			"paid",
+			"paid\x00",
+			"eu-west-1",
+			"eu_extended_region_value",
+			"pending_long_status_label",
+			"abcdefghijkl",
+			"abcdefghijklm",
+		}
+		targetVals := [][]byte{
+			[]byte("paid"),
+			[]byte("eu"),
+			[]byte("eu_extended_region_value"),
+			[]byte(""),
+		}
+		for s := range MaxStrViewCols {
+			if (vp.StrViewColMask & (1 << uint8(s))) != 0 {
+				var arena StringArena
+				col := make([]StringView16, maxLen)
+				for r := range maxLen {
+					col[r] = arena.AppendString(samples[(r+s)%len(samples)])
+				}
+				nb := make([]uint64, (maxLen+63)>>6)
+				for r := 0; r < maxLen; r += 11 {
+					nb[r>>6] |= uint64(1) << (uint(r) & 63)
+				}
+				strViewCols[s] = col
+				strViewArenas[s] = arena.Bytes()
+				strViewNulls[s] = nb
+			}
+			if (vp.StrViewTargetMask & (1 << uint8(s))) != 0 {
+				strViewTargets[s] = targetVals[s%len(targetVals)]
+			}
+		}
+	}
 	if vp.ALPColMask != 0 {
 		for c := range p.NumCols {
 			if (vp.ALPColMask & (uint32(1) << uint(c))) == 0 {
@@ -369,6 +411,17 @@ func (cp *CompiledProgram) VerifyAgainstOracle(vp *VerifiedProgram) error {
 				BloomBlocks:       bloomBlocks,
 				BloomBlockMask:    bloomBlockMask,
 				ALPScale:          alpScale,
+				StrViewArenas:     strViewArenas,
+				StrViewTargets:    strViewTargets,
+			}
+			if vp.UsesStrView && rowCount > 0 {
+				nw := (rowCount + 63) >> 6
+				for s := range MaxStrViewCols {
+					if (vp.StrViewColMask & (1 << uint8(s))) != 0 {
+						in.StrViewCols[s] = strViewCols[s][:rowCount]
+						in.StrViewNulls[s] = strViewNulls[s][:nw]
+					}
+				}
 			}
 			for c := range p.NumCols {
 				if (vp.ALPColMask&(uint32(1)<<uint(c))) != 0 && rowCount > 0 {

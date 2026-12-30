@@ -401,12 +401,13 @@ func TestAdversarialMachineCodeAttackMatrix(t *testing.T) {
 
 // TestUnsafeStrictlyIsolated enforces via Go AST parsing across the entire
 // module (excluding .git and proofs) that:
-//  1. ONLY root exec_unix.go and exec_windows.go may import "unsafe".
+//  1. ONLY root exec_native.go, exec_unix.go, and exec_windows.go may import "unsafe".
 //  2. ZERO files use cgo ("C" import).
 //  3. At least 100 .go files are scanned so the walk cannot silently skip files.
 func TestUnsafeStrictlyIsolated(t *testing.T) {
 	fset := token.NewFileSet()
 	allowed := map[string]bool{
+		"exec_native.go":  true,
 		"exec_unix.go":    true,
 		"exec_windows.go": true,
 	}
