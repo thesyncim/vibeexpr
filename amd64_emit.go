@@ -18,12 +18,16 @@ const (
 	x64RAX uint8 = 0
 	x64RCX uint8 = 1
 	x64RDX uint8 = 2
+	x64RBX uint8 = 3
 	x64RSI uint8 = 6
 	x64RDI uint8 = 7
 	x64R8  uint8 = 8
 	x64R9  uint8 = 9
 	x64R10 uint8 = 10
 	x64R11 uint8 = 11
+	x64R12 uint8 = 12
+	x64R13 uint8 = 13
+	x64R15 uint8 = 15
 
 	x64CondBE uint8 = 0x6
 	x64CondE  uint8 = 0x4
@@ -150,7 +154,70 @@ func (a *x64Asm) shrCL(rd uint8)     { a.emit(rex(1, 0, 0, rd), 0xD3, modrm(3, 5
 func (a *x64Asm) shlImm(rd, s uint8) { a.emit(rex(1, 0, 0, rd), 0xC1, modrm(3, 4, rd), s&63) }
 func (a *x64Asm) sarImm(rd, s uint8) { a.emit(rex(1, 0, 0, rd), 0xC1, modrm(3, 7, rd), s&63) }
 func (a *x64Asm) shrImm(rd, s uint8) { a.emit(rex(1, 0, 0, rd), 0xC1, modrm(3, 5, rd), s&63) }
-func (a *x64Asm) addImm1(rd uint8)   { a.emit(rex(1, 0, 0, rd), 0x83, modrm(3, 0, rd), 1) }
+func (a *x64Asm) addImm1(rd uint8) { a.emit(rex(1, 0, 0, rd), 0x83, modrm(3, 0, rd), 1) }
+func (a *x64Asm) addImm32(rd uint8, v int64) {
+	if v >= -128 && v <= 127 {
+		a.emit(rex(1, 0, 0, rd), 0x83, modrm(3, 0, rd), byte(int8(v)))
+		return
+	}
+	if v >= math.MinInt32 && v <= math.MaxInt32 {
+		a.emit(rex(1, 0, 0, rd), 0x81, modrm(3, 0, rd))
+		a.emitU32(uint32(int32(v)))
+		return
+	}
+	a.movImm64(x64RCX, v)
+	a.addRR(rd, x64RCX)
+}
+func (a *x64Asm) subImm32(rd uint8, v int64) {
+	if v >= -128 && v <= 127 {
+		a.emit(rex(1, 0, 0, rd), 0x83, modrm(3, 5, rd), byte(int8(v)))
+		return
+	}
+	if v >= math.MinInt32 && v <= math.MaxInt32 {
+		a.emit(rex(1, 0, 0, rd), 0x81, modrm(3, 5, rd))
+		a.emitU32(uint32(int32(v)))
+		return
+	}
+	a.movImm64(x64RCX, v)
+	a.subRR(rd, x64RCX)
+}
+func (a *x64Asm) cmpImm32(rn uint8, v int64) {
+	if v >= -128 && v <= 127 {
+		a.emit(rex(1, 0, 0, rn), 0x83, modrm(3, 7, rn), byte(int8(v)))
+		return
+	}
+	if v >= math.MinInt32 && v <= math.MaxInt32 {
+		a.emit(rex(1, 0, 0, rn), 0x81, modrm(3, 7, rn))
+		a.emitU32(uint32(int32(v)))
+		return
+	}
+	a.movImm64(x64RCX, v)
+	a.cmpRR(rn, x64RCX)
+}
+func (a *x64Asm) imulImm(rd, rs uint8, v int32) {
+	if v >= -128 && v <= 127 {
+		a.emit(rex(1, rd, 0, rs), 0x6B, modrm(3, rd, rs), byte(int8(v)))
+		return
+	}
+	a.emit(rex(1, rd, 0, rs), 0x69, modrm(3, rd, rs))
+	a.emitU32(uint32(v))
+}
+func (a *x64Asm) leaAddScale(rd, base, idx, scale uint8) {
+	// Note: R13 (13&7==5) as base with mod=0 encodes disp32-only; use mod=2 with disp=0.
+	if (base & 7) == 5 {
+		a.emit(rex(1, rd, idx, base), 0x8D, modrm(2, rd, 4), (scale<<6)|((idx&7)<<3)|(base&7))
+		a.emitU32(0)
+		return
+	}
+	a.emit(rex(1, rd, idx, base), 0x8D, modrm(0, rd, 4), (scale<<6)|((idx&7)<<3)|(base&7))
+}
+func (a *x64Asm) popcnt(rd, rs uint8) {
+	a.emit(0xF3, rex(1, rd, 0, rs), 0x0F, 0xB8, modrm(3, rd, rs))
+}
+func (a *x64Asm) testImm32(rn uint8, imm uint32) {
+	a.emit(rex(1, 0, 0, rn), 0xF7, modrm(3, 0, rn))
+	a.emitU32(imm)
+}
 func (a *x64Asm) testRR(rn, rm uint8) {
 	a.emit(rex(1, rm, 0, rn), 0x85, modrm(3, rm, rn))
 }

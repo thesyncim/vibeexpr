@@ -541,10 +541,20 @@ func TestAMD64AVX2NullableParityAnd3VL(t *testing.T) {
 		}
 	}
 	{
-		vp := mustBuildVP(t, 5, func(b *Builder) (SinkKind, int32, int32) {
-			c0, c1, c2, c3, c4 := b.Col(0), b.Col(1), b.Col(2), b.Col(3), b.Col(4)
-			sum := b.Binary(OpAdd, b.Binary(OpAdd, c0, c1), b.Binary(OpAdd, c2, b.Binary(OpAdd, c3, c4)))
-			return SinkSumI64, -1, sum
+		vp := mustBuildVP(t, 12, func(b *Builder) (SinkKind, int32, int32) {
+			var cols [12]int32
+			for i := range cols {
+				cols[i] = b.Col(uint8(i))
+			}
+			// Keep all 12 nullable columns (24 live value+null YMMs) simultaneously live before combining.
+			var p [6]int32
+			for i := range 6 {
+				p[i] = b.Binary(OpAdd, cols[2*i], cols[2*i+1])
+			}
+			s0 := b.Binary(OpAdd, p[0], p[1])
+			s1 := b.Binary(OpAdd, p[2], p[3])
+			s2 := b.Binary(OpAdd, p[4], p[5])
+			return SinkSumI64, -1, b.Binary(OpAdd, b.Binary(OpAdd, s0, s1), s2)
 		})
 		if _, err := vp.EmitAMD64AVX2Nullable(); !errors.Is(err, ErrUnsupported) || err.Error() == ErrUnsupported.Error() {
 			t.Fatalf("expected descriptive ErrUnsupported for register exhaustion, got %v", err)

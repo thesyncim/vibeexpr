@@ -550,20 +550,16 @@ func TestAMD64SOTAF64GrpMultiAggAVX2(t *testing.T) {
 		t.Fatalf("expected descriptive ErrUnsupported for AggSumI64, got %v", err)
 	}
 	pOver := *p
-	pOver.Aggs = []AggSpec{
-		{Op: AggSumF64, ValueNode: 0},
-		{Op: AggMinF64, ValueNode: 0},
-		{Op: AggMaxF64, ValueNode: 0},
-		{Op: AggSumF64, ValueNode: 6},
-		{Op: AggMinF64, ValueNode: 6},
-		{Op: AggMaxF64, ValueNode: 6},
+	pOver.Aggs = make([]AggSpec, 15)
+	for i := range pOver.Aggs {
+		pOver.Aggs[i] = AggSpec{Op: AggMinF64, ValueNode: 0}
 	}
 	vpOver, err := VerifyIR(&pOver)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := vpOver.EmitAMD64F64MultiAggAVX2(); !errors.Is(err, ErrUnsupported) || err.Error() == ErrUnsupported.Error() {
-		t.Fatalf("expected descriptive ErrUnsupported for over-budget 6 value aggs, got %v", err)
+		t.Fatalf("expected descriptive ErrUnsupported for over-budget 15 value aggs, got %v", err)
 	}
 }
 

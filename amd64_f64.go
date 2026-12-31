@@ -273,18 +273,13 @@ func avx2F64OpRejectReason(n Node) string {
 	}
 }
 
-// allocAVX2F64Regs allocates YMM registers from [0..poolSize-1] for NOT-NULL
-// 4-wide float64 AVX2 evaluation using exact backward liveness.
-// For OpF64Between, n.B may be freed before allocating dst, while n.A and n.C
-// remain protected until dst is chosen so the two comparisons never clobber them.
-func allocAVX2F64Regs(p *Program, poolSize int, sinkRefs []int, pinConsts bool) (nodeReg []int, pinned []bool, lastUse []int, ok bool) {
+// computeAVX2F64Liveness computes exact backward last-use indices for nodes
+// reachable from sinkRefs.
+func computeAVX2F64Liveness(p *Program, sinkRefs []int) []int {
 	nodes := p.Nodes
 	n := len(nodes)
-	nodeReg = make([]int, n)
-	pinned = make([]bool, n)
-	lastUse = make([]int, n)
+	lastUse := make([]int, n)
 	for i := range n {
-		nodeReg[i] = -1
 		lastUse[i] = -1
 	}
 	sinkUse := n
@@ -316,7 +311,130 @@ func allocAVX2F64Regs(p *Program, poolSize int, sinkRefs []int, pinConsts bool) 
 			mark(nd.B)
 		}
 	}
-	freeMask := uint8((1 << uint(poolSize)) - 1)
+	return lastUse
+}
+
+// detectAVX2F64FMA finds single-use OpF64Mul nodes feeding OpF64Add or
+// OpF64Sub (mul as lhs, matching VFMSUB231PD: a*b - c) when FloatFast is set.
+func detectAVX2F64FMA(p *Program, sinkRefs []int) (fmaSkip []bool, fmaMulOf []int) {
+	if p.FloatMode != FloatFast {
+		return nil, nil
+	}
+	nodes := p.Nodes
+	n := len(nodes)
+	lastUse := computeAVX2F64Liveness(p, sinkRefs)
+	uses := make([]int, n)
+	for i, nd := range nodes {
+		if lastUse[i] < 0 {
+			continue
+		}
+		switch nd.Op {
+		case OpF64ColRef, OpF64Const, OpParamF64:
+		case OpF64Neg, OpF64Abs, OpNot, OpF64Coalesce:
+			if nd.A >= 0 {
+				uses[nd.A]++
+			}
+		case OpF64Between, OpF64Select:
+			for _, u := range [3]int32{nd.A, nd.B, nd.C} {
+				if u >= 0 {
+					uses[u]++
+				}
+			}
+		default:
+			if nd.A >= 0 {
+				uses[nd.A]++
+			}
+			if nd.B >= 0 {
+				uses[nd.B]++
+			}
+		}
+	}
+	for _, r := range sinkRefs {
+		if r >= 0 && r < n {
+			uses[r]++
+		}
+	}
+	fmaSkip = make([]bool, n)
+	fmaMulOf = make([]int, n)
+	for i := range n {
+		fmaMulOf[i] = -1
+	}
+	for i, nd := range nodes {
+		if lastUse[i] < 0 || (nd.Op != OpF64Add && nd.Op != OpF64Sub) {
+			continue
+		}
+		if nd.A >= 0 && nodes[nd.A].Op == OpF64Mul && uses[nd.A] == 1 && !fmaSkip[nd.A] {
+			fmaSkip[nd.A] = true
+			fmaMulOf[i] = int(nd.A)
+		} else if nd.Op == OpF64Add && nd.B >= 0 && nodes[nd.B].Op == OpF64Mul && uses[nd.B] == 1 && !fmaSkip[nd.B] {
+			fmaSkip[nd.B] = true
+			fmaMulOf[i] = int(nd.B)
+		}
+	}
+	return fmaSkip, fmaMulOf
+}
+
+// allocAVX2F64Regs allocates YMM registers from [0..poolSize-1] for NOT-NULL
+// 4-wide float64 AVX2 evaluation using exact backward liveness.
+// When fmaSkip/fmaMulOf are supplied, skipped OpF64Mul nodes consume 0 YMMs and
+// their operands remain live until the fused OpF64Add/OpF64Sub node.
+// For OpF64Between, n.B may be freed before allocating dst, while n.A and n.C
+// remain protected until dst is chosen so the two comparisons never clobber them.
+func allocAVX2F64Regs(p *Program, poolSize int, sinkRefs []int, pinConsts bool, fmaSkip []bool, fmaMulOf []int) (nodeReg []int, pinned []bool, lastUse []int, ok bool) {
+	nodes := p.Nodes
+	n := len(nodes)
+	nodeReg = make([]int, n)
+	pinned = make([]bool, n)
+	lastUse = make([]int, n)
+	for i := range n {
+		nodeReg[i] = -1
+		lastUse[i] = -1
+	}
+	sinkUse := n
+	for _, r := range sinkRefs {
+		if r >= 0 && r < n {
+			lastUse[r] = sinkUse
+		}
+	}
+	for i := n - 1; i >= 0; i-- {
+		if lastUse[i] < 0 {
+			continue
+		}
+		if fmaSkip != nil && fmaSkip[i] {
+			continue
+		}
+		nd := nodes[i]
+		mark := func(u int32) {
+			if u >= 0 && int(u) < i && lastUse[u] < i {
+				lastUse[u] = i
+			}
+		}
+		if fmaMulOf != nil && fmaMulOf[i] >= 0 {
+			mi := fmaMulOf[i]
+			mn := nodes[mi]
+			mark(mn.A)
+			mark(mn.B)
+			if int(nd.B) == mi {
+				mark(nd.A)
+			} else {
+				mark(nd.B)
+			}
+			continue
+		}
+		switch nd.Op {
+		case OpF64ColRef, OpF64Const, OpParamF64:
+		case OpF64Neg, OpF64Abs, OpNot, OpF64Coalesce:
+			mark(nd.A)
+		case OpF64Between, OpF64Select:
+			mark(nd.A)
+			mark(nd.B)
+			mark(nd.C)
+		default:
+			mark(nd.A)
+			mark(nd.B)
+		}
+	}
+	freeMask := uint16((1 << uint(poolSize)) - 1)
 	allocReg := func() int {
 		for r := range poolSize {
 			if (freeMask & (1 << uint(r))) != 0 {
@@ -345,31 +463,43 @@ func allocAVX2F64Regs(p *Program, poolSize int, sinkRefs []int, pinConsts bool) 
 		}
 	}
 	for i := range n {
-		if lastUse[i] < 0 || pinned[i] {
+		if lastUse[i] < 0 || pinned[i] || (fmaSkip != nil && fmaSkip[i]) {
 			continue
 		}
 		nd := nodes[i]
-		switch nd.Op {
-		case OpF64ColRef, OpF64Const, OpParamF64:
-		case OpF64Neg, OpF64Abs, OpNot, OpF64Coalesce:
-			tryFree(i, nd.A)
-		case OpF64Between:
-			// n.B is consumed by the first VCMPPD; keep n.A and n.C live until dst is chosen.
-			tryFree(i, nd.B)
-		case OpF64Select:
-			tryFree(i, nd.A)
-			tryFree(i, nd.B)
-			tryFree(i, nd.C)
-		default:
-			tryFree(i, nd.A)
-			tryFree(i, nd.B)
+		if fmaMulOf != nil && fmaMulOf[i] >= 0 {
+			mi := fmaMulOf[i]
+			mn := nodes[mi]
+			tryFree(i, mn.A)
+			tryFree(i, mn.B)
+			if int(nd.B) == mi {
+				tryFree(i, nd.A)
+			} else {
+				tryFree(i, nd.B)
+			}
+		} else {
+			switch nd.Op {
+			case OpF64ColRef, OpF64Const, OpParamF64:
+			case OpF64Neg, OpF64Abs, OpNot, OpF64Coalesce:
+				tryFree(i, nd.A)
+			case OpF64Between:
+				// n.B is consumed by the first VCMPPD; keep n.A and n.C live until dst is chosen.
+				tryFree(i, nd.B)
+			case OpF64Select:
+				tryFree(i, nd.A)
+				tryFree(i, nd.B)
+				tryFree(i, nd.C)
+			default:
+				tryFree(i, nd.A)
+				tryFree(i, nd.B)
+			}
 		}
 		r := allocReg()
 		if r < 0 {
 			return nil, nil, nil, false
 		}
 		nodeReg[i] = r
-		if nd.Op == OpF64Between {
+		if nd.Op == OpF64Between && (fmaMulOf == nil || fmaMulOf[i] < 0) {
 			tryFree(i, nd.A)
 			tryFree(i, nd.C)
 		}
@@ -395,77 +525,85 @@ func (a *x64Asm) emitAVX2F64HoistConsts(nodes []Node, nodeReg []int, pinned []bo
 	}
 }
 
+func (a *x64Asm) emitAVX2F64Node(i int, n Node, nodeReg []int, pinned []bool, colReg *[MaxCols]int8, yScr uint8) {
+	yd := uint8(nodeReg[i])
+	switch n.Op {
+	case OpF64ColRef:
+		if colReg != nil && colReg[n.Col] >= 0 {
+			a.vmovupdLoadSIB(yd, uint8(colReg[n.Col]), x64RSI)
+		} else {
+			a.loadDisp32(x64R9, x64RDI, offF64Cols+uint32(n.Col)*8)
+			a.vmovupdLoadSIB(yd, x64R9, x64RSI)
+		}
+	case OpF64Const:
+		if !pinned[i] {
+			a.movImm64(x64RCX, n.Imm)
+			a.vmovqFromGPR(yd, x64RCX)
+			a.vbroadcastsd(yd, yd)
+		}
+	case OpParamF64:
+		if !pinned[i] {
+			a.loadDisp32(x64RCX, x64RDI, uint32(offParams+int(n.Imm)*8))
+			a.vmovqFromGPR(yd, x64RCX)
+			a.vbroadcastsd(yd, yd)
+		}
+	case OpF64Neg:
+		a.movImm64(x64RCX, -1<<63)
+		a.vmovqFromGPR(yScr, x64RCX)
+		a.vpbroadcastq(yScr, yScr)
+		a.vxorpd(yd, uint8(nodeReg[n.A]), yScr)
+	case OpF64Abs:
+		a.movImm64(x64RCX, 0x7FFFFFFFFFFFFFFF)
+		a.vmovqFromGPR(yScr, x64RCX)
+		a.vpbroadcastq(yScr, yScr)
+		a.vandpd(yd, uint8(nodeReg[n.A]), yScr)
+	case OpF64Coalesce:
+		ya := uint8(nodeReg[n.A])
+		if yd != ya {
+			a.vpor(yd, ya, ya)
+		}
+	case OpF64Add:
+		a.vaddpd(yd, uint8(nodeReg[n.A]), uint8(nodeReg[n.B]))
+	case OpF64Sub:
+		a.vsubpd(yd, uint8(nodeReg[n.A]), uint8(nodeReg[n.B]))
+	case OpF64Mul:
+		a.vmulpd(yd, uint8(nodeReg[n.A]), uint8(nodeReg[n.B]))
+	case OpF64Div:
+		a.vdivpd(yd, uint8(nodeReg[n.A]), uint8(nodeReg[n.B]))
+	case OpF64Eq, OpF64Ne, OpF64Lt, OpF64Le, OpF64Gt, OpF64Ge:
+		a.vcmppd(yd, uint8(nodeReg[n.A]), uint8(nodeReg[n.B]), x64F64CmpPred(n.Op))
+	case OpF64Min2:
+		ya, yb := uint8(nodeReg[n.A]), uint8(nodeReg[n.B])
+		a.vcmppd(yScr, ya, yb, 2) // a <= b (false on NaN -> picks b)
+		a.vblendvpd(yd, yb, ya, yScr)
+	case OpF64Max2:
+		ya, yb := uint8(nodeReg[n.A]), uint8(nodeReg[n.B])
+		a.vcmppd(yScr, ya, yb, 13) // a >= b (false on NaN -> picks b)
+		a.vblendvpd(yd, yb, ya, yScr)
+	case OpF64Between:
+		ya, yb, yc := uint8(nodeReg[n.A]), uint8(nodeReg[n.B]), uint8(nodeReg[n.C])
+		a.vcmppd(yScr, ya, yb, 13) // a >= b
+		a.vcmppd(yd, ya, yc, 2)    // a <= c
+		a.vpand(yd, yd, yScr)
+	case OpF64Select:
+		// VBLENDVPD yd, yn(C=false), ym(B=true), mask(A)
+		a.vblendvpd(yd, uint8(nodeReg[n.C]), uint8(nodeReg[n.B]), uint8(nodeReg[n.A]))
+	case OpAnd:
+		a.vpand(yd, uint8(nodeReg[n.A]), uint8(nodeReg[n.B]))
+	case OpOr:
+		a.vpor(yd, uint8(nodeReg[n.A]), uint8(nodeReg[n.B]))
+	case OpNot:
+		a.vpcmpeqq(yScr, yScr, yScr)
+		a.vpxor(yd, uint8(nodeReg[n.A]), yScr)
+	}
+}
+
 func (a *x64Asm) emitAVX2F64LoopBody(nodes []Node, nodeReg []int, pinned []bool, lastUse []int, yScr uint8) {
 	for i, n := range nodes {
 		if lastUse[i] < 0 {
 			continue
 		}
-		yd := uint8(nodeReg[i])
-		switch n.Op {
-		case OpF64ColRef:
-			a.loadDisp32(x64R9, x64RDI, offF64Cols+uint32(n.Col)*8)
-			a.vmovupdLoadSIB(yd, x64R9, x64RSI)
-		case OpF64Const:
-			if !pinned[i] {
-				a.movImm64(x64RCX, n.Imm)
-				a.vmovqFromGPR(yd, x64RCX)
-				a.vbroadcastsd(yd, yd)
-			}
-		case OpParamF64:
-			if !pinned[i] {
-				a.loadDisp32(x64RCX, x64RDI, uint32(offParams+int(n.Imm)*8))
-				a.vmovqFromGPR(yd, x64RCX)
-				a.vbroadcastsd(yd, yd)
-			}
-		case OpF64Neg:
-			a.movImm64(x64RCX, -1<<63)
-			a.vmovqFromGPR(yScr, x64RCX)
-			a.vpbroadcastq(yScr, yScr)
-			a.vxorpd(yd, uint8(nodeReg[n.A]), yScr)
-		case OpF64Abs:
-			a.movImm64(x64RCX, 0x7FFFFFFFFFFFFFFF)
-			a.vmovqFromGPR(yScr, x64RCX)
-			a.vpbroadcastq(yScr, yScr)
-			a.vandpd(yd, uint8(nodeReg[n.A]), yScr)
-		case OpF64Coalesce:
-			ya := uint8(nodeReg[n.A])
-			if yd != ya {
-				a.vpor(yd, ya, ya)
-			}
-		case OpF64Add:
-			a.vaddpd(yd, uint8(nodeReg[n.A]), uint8(nodeReg[n.B]))
-		case OpF64Sub:
-			a.vsubpd(yd, uint8(nodeReg[n.A]), uint8(nodeReg[n.B]))
-		case OpF64Mul:
-			a.vmulpd(yd, uint8(nodeReg[n.A]), uint8(nodeReg[n.B]))
-		case OpF64Div:
-			a.vdivpd(yd, uint8(nodeReg[n.A]), uint8(nodeReg[n.B]))
-		case OpF64Eq, OpF64Ne, OpF64Lt, OpF64Le, OpF64Gt, OpF64Ge:
-			a.vcmppd(yd, uint8(nodeReg[n.A]), uint8(nodeReg[n.B]), x64F64CmpPred(n.Op))
-		case OpF64Min2:
-			ya, yb := uint8(nodeReg[n.A]), uint8(nodeReg[n.B])
-			a.vcmppd(yScr, ya, yb, 2) // a <= b (false on NaN -> picks b)
-			a.vblendvpd(yd, yb, ya, yScr)
-		case OpF64Max2:
-			ya, yb := uint8(nodeReg[n.A]), uint8(nodeReg[n.B])
-			a.vcmppd(yScr, ya, yb, 13) // a >= b (false on NaN -> picks b)
-			a.vblendvpd(yd, yb, ya, yScr)
-		case OpF64Between:
-			ya, yb, yc := uint8(nodeReg[n.A]), uint8(nodeReg[n.B]), uint8(nodeReg[n.C])
-			a.vcmppd(yScr, ya, yb, 13) // a >= b
-			a.vcmppd(yd, ya, yc, 2)    // a <= c
-			a.vpand(yd, yd, yScr)
-		case OpF64Select:
-			// VBLENDVPD yd, yn(C=false), ym(B=true), mask(A)
-			a.vblendvpd(yd, uint8(nodeReg[n.C]), uint8(nodeReg[n.B]), uint8(nodeReg[n.A]))
-		case OpAnd:
-			a.vpand(yd, uint8(nodeReg[n.A]), uint8(nodeReg[n.B]))
-		case OpOr:
-			a.vpor(yd, uint8(nodeReg[n.A]), uint8(nodeReg[n.B]))
-		case OpNot:
-			a.vpcmpeqq(yScr, yScr, yScr)
-			a.vpxor(yd, uint8(nodeReg[n.A]), yScr)
-		}
+		a.emitAVX2F64Node(i, n, nodeReg, pinned, nil, yScr)
 	}
 }
 
@@ -504,25 +642,25 @@ func (a *x64Asm) emitExtractFirstLane(yv, yScr uint8) {
 	a.patchRel32(done2, len(a.b))
 }
 
-func (vp *VerifiedProgram) amd64F64AVX2Plan() (nodeReg []int, pinned []bool, lastUse []int, poolSize int, reason string) {
+func (vp *VerifiedProgram) amd64F64AVX2Plan() (nodeReg []int, pinned []bool, lastUse []int, fmaSkip []bool, fmaMulOf []int, poolSize int, reason string) {
 	if vp == nil {
-		return nil, nil, nil, 0, "AMD64 F64 AVX2: nil program"
+		return nil, nil, nil, nil, nil, 0, "AMD64 F64 AVX2: nil program"
 	}
 	p := &vp.Program
 	switch p.Sink {
 	case SinkCount, SinkFilterBitmask, SinkFilterIndices, SinkProjectF64:
-		poolSize = 7 // YMM7 = scratch
+		poolSize = 15 // YMM0..YMM14, YMM15 = scratch
 	case SinkSumF64:
-		poolSize = 6 // YMM6 = vSum, YMM7 = scratch
+		poolSize = 14 // YMM0..YMM13, YMM14 = vSum, YMM15 = scratch
 	case SinkMinMaxSumCountF64:
-		poolSize = 4 // YMM4 = vMin, YMM5 = vMax, YMM6 = vSum, YMM7 = scratch
+		poolSize = 12 // YMM0..YMM11, YMM12 = vMin, YMM13 = vMax, YMM14 = vSum, YMM15 = scratch
 	default:
 		sm, _ := LookupSinkMeta(p.Sink)
-		return nil, nil, nil, 0, fmt.Sprintf("AMD64 F64 AVX2: unsupported sink %s", sm.Name)
+		return nil, nil, nil, nil, nil, 0, fmt.Sprintf("AMD64 F64 AVX2: unsupported sink %s", sm.Name)
 	}
 	for _, n := range p.Nodes {
 		if r := avx2F64OpRejectReason(n); r != "" {
-			return nil, nil, nil, 0, "AMD64 F64 AVX2: " + r
+			return nil, nil, nil, nil, nil, 0, "AMD64 F64 AVX2: " + r
 		}
 	}
 	var sinkRefs []int
@@ -532,35 +670,36 @@ func (vp *VerifiedProgram) amd64F64AVX2Plan() (nodeReg []int, pinned []bool, las
 	if p.Sink == SinkSumF64 || p.Sink == SinkMinMaxSumCountF64 || p.Sink == SinkProjectF64 {
 		sinkRefs = append(sinkRefs, p.ValueNode)
 	}
-	if nodeReg, pinned, lastUse, ok := allocAVX2F64Regs(p, poolSize, sinkRefs, true); ok {
-		return nodeReg, pinned, lastUse, poolSize, ""
+	fmaSkip, fmaMulOf = detectAVX2F64FMA(p, sinkRefs)
+	if nodeReg, pinned, lastUse, ok := allocAVX2F64Regs(p, poolSize, sinkRefs, true, fmaSkip, fmaMulOf); ok {
+		return nodeReg, pinned, lastUse, fmaSkip, fmaMulOf, poolSize, ""
 	}
-	if nodeReg, pinned, lastUse, ok := allocAVX2F64Regs(p, poolSize, sinkRefs, false); ok {
-		return nodeReg, pinned, lastUse, poolSize, ""
+	if nodeReg, pinned, lastUse, ok := allocAVX2F64Regs(p, poolSize, sinkRefs, false, fmaSkip, fmaMulOf); ok {
+		return nodeReg, pinned, lastUse, fmaSkip, fmaMulOf, poolSize, ""
 	}
-	return nil, nil, nil, 0, fmt.Sprintf("AMD64 F64 AVX2: live values exceed %d-YMM register budget", poolSize)
+	return nil, nil, nil, nil, nil, 0, fmt.Sprintf("AMD64 F64 AVX2: live values exceed %d-YMM register budget", poolSize)
 }
 
 func (vp *VerifiedProgram) amd64F64AVX2RejectReason() string {
-	_, _, _, _, reason := vp.amd64F64AVX2Plan()
+	_, _, _, _, _, _, reason := vp.amd64F64AVX2Plan()
 	return reason
 }
 
 // EligibleForAMD64F64AVX2 reports whether vp can execute on the 4-wide float64
-// AVX2 fast path (YMM0..YMM7 only, zero spills).
+// AVX2 fast path (YMM0..YMM15, zero spills).
 func (vp *VerifiedProgram) EligibleForAMD64F64AVX2() bool {
 	return vp.amd64F64AVX2RejectReason() == ""
 }
 
 // EmitAMD64F64AVX2 compiles an eligible NOT-NULL float64 program to 4-wide
-// AVX2 using a liveness-based YMM0..YMM7 register allocator, hoisted constants
-// and params, a 1-row scalar tail reusing emitF64Node, and mandatory VZEROUPPER
-// before RET.
+// AVX2 using a liveness-based YMM0..YMM15 register allocator, hoisted constants
+// and params, optional VFMADD231PD/VFMSUB231PD under FloatFast, a 1-row scalar
+// tail reusing emitF64Node, and mandatory VZEROUPPER before RET.
 //
 // Supported sinks: SinkCount, SinkSumF64, SinkMinMaxSumCountF64,
 // SinkFilterIndices, SinkFilterBitmask, SinkProjectF64.
 func (vp *VerifiedProgram) EmitAMD64F64AVX2() ([]byte, error) {
-	nodeReg, pinned, lastUse, _, reason := vp.amd64F64AVX2Plan()
+	nodeReg, pinned, lastUse, fmaSkip, fmaMulOf, _, reason := vp.amd64F64AVX2Plan()
 	if reason != "" {
 		return nil, fmt.Errorf("%w: %s", ErrUnsupported, reason)
 	}
@@ -571,14 +710,34 @@ func (vp *VerifiedProgram) EmitAMD64F64AVX2() ([]byte, error) {
 	const (
 		rCnt   uint8 = x64RAX
 		rHasMM uint8 = x64R10
-		yMin   uint8 = 4
-		yMax   uint8 = 5
-		ySum   uint8 = 6
-		yScr   uint8 = 7
+		yMin   uint8 = 12
+		yMax   uint8 = 13
+		ySum   uint8 = 14
+		yScr   uint8 = 15
 	)
 	isSum := p.Sink == SinkSumF64 || p.Sink == SinkMinMaxSumCountF64
 	isMinMax := p.Sink == SinkMinMaxSumCountF64
 	strictSeqSum := isSum && p.FloatMode != FloatFast
+
+	// Hoist up to 3 active F64 column pointers into callee-saved RBX, R12, R15.
+	var colReg [MaxCols]int8
+	for c := range colReg {
+		colReg[c] = -1
+	}
+	basePool := [...]uint8{x64RBX, x64R12, x64R15}
+	baseUsed := 0
+	for i, n := range nodes {
+		if lastUse[i] >= 0 && n.Op == OpF64ColRef && colReg[n.Col] < 0 && baseUsed < len(basePool) {
+			colReg[n.Col] = int8(basePool[baseUsed])
+			baseUsed++
+		}
+	}
+	hoistOutF64 := p.Sink == SinkProjectF64 && baseUsed < len(basePool)
+	outF64Reg := uint8(x64R9)
+	if hoistOutF64 {
+		outF64Reg = basePool[baseUsed]
+		baseUsed++
+	}
 
 	a.loadDisp32(x64R8, x64RDI, offRowCount)
 	a.testRR(x64R8, x64R8)
@@ -595,8 +754,22 @@ func (vp *VerifiedProgram) EmitAMD64F64AVX2() ([]byte, error) {
 	a.cmpRR(x64R8, x64R9)
 	skipVec := a.jccRel32(x64CondL)
 
-	if isSum && !strictSeqSum {
-		a.vxorpd(ySum, ySum, ySum)
+	for c := range p.NumCols {
+		if colReg[c] >= 0 {
+			a.loadDisp32(uint8(colReg[c]), x64RDI, offF64Cols+uint32(c)*8)
+		}
+	}
+	if hoistOutF64 {
+		a.loadDisp32(outF64Reg, x64RDI, offOutF64Ptr)
+	}
+	if isSum {
+		if strictSeqSum {
+			// Keep running scalar strict SUM accumulator in XMM ySum across the entire loop!
+			a.loadDisp32(x64RCX, x64RDI, offOutSum)
+			a.vmovqFromGPR(ySum, x64RCX)
+		} else {
+			a.vxorpd(ySum, ySum, ySum)
+		}
 	}
 	if isMinMax {
 		a.loadDisp32(rHasMM, x64RDI, offHasMin)
@@ -614,7 +787,38 @@ func (vp *VerifiedProgram) EmitAMD64F64AVX2() ([]byte, error) {
 	a.emitAVX2F64HoistConsts(nodes, nodeReg, pinned)
 
 	vecHead := len(a.b)
-	a.emitAVX2F64LoopBody(nodes, nodeReg, pinned, lastUse, yScr)
+	for i, n := range nodes {
+		if lastUse[i] < 0 || (fmaSkip != nil && fmaSkip[i]) {
+			continue
+		}
+		yd := uint8(nodeReg[i])
+		if fmaMulOf != nil && fmaMulOf[i] >= 0 {
+			mn := nodes[fmaMulOf[i]]
+			ya, yb := uint8(nodeReg[mn.A]), uint8(nodeReg[mn.B])
+			addIdx := int(n.B)
+			if int(n.B) == fmaMulOf[i] {
+				addIdx = int(n.A)
+			}
+			yc := uint8(nodeReg[addIdx])
+			dst := yd
+			if yd != yc && (yd == ya || yd == yb) {
+				dst = yScr
+			}
+			if dst != yc {
+				a.vpor(dst, yc, yc)
+			}
+			if n.Op == OpF64Sub {
+				a.vfmsub231pd(dst, ya, yb)
+			} else {
+				a.vfmadd231pd(dst, ya, yb)
+			}
+			if dst != yd {
+				a.vpor(yd, dst, dst)
+			}
+			continue
+		}
+		a.emitAVX2F64Node(i, n, nodeReg, pinned, &colReg, yScr)
+	}
 
 	switch p.Sink {
 	case SinkCount:
@@ -632,7 +836,7 @@ func (vp *VerifiedProgram) EmitAMD64F64AVX2() ([]byte, error) {
 			a.vmovmskpd(x64RDX, yf)
 			a.emitAVX2Popcount4Add(rCnt, x64RDX)
 			if strictSeqSum {
-				a.emitSeqSumF64(yv, ySum, yScr, x64RDI, offOutSum, true)
+				a.emitSeqSumF64Reg(yv, ySum, yScr, true)
 			} else {
 				a.vandpd(yScr, yf, yv)
 				a.vaddpd(ySum, ySum, yScr)
@@ -640,7 +844,7 @@ func (vp *VerifiedProgram) EmitAMD64F64AVX2() ([]byte, error) {
 		} else {
 			a.addImm8(rCnt, 4)
 			if strictSeqSum {
-				a.emitSeqSumF64(yv, ySum, yScr, x64RDI, offOutSum, false)
+				a.emitSeqSumF64Reg(yv, ySum, yScr, false)
 			} else {
 				a.vaddpd(ySum, ySum, yv)
 			}
@@ -656,7 +860,7 @@ func (vp *VerifiedProgram) EmitAMD64F64AVX2() ([]byte, error) {
 			a.testRR(x64RDX, x64RDX)
 			skipMM = a.jccRel32(x64CondE)
 			if strictSeqSum {
-				a.emitSeqSumF64(yv, ySum, yScr, x64RDI, offOutSum, true)
+				a.emitSeqSumF64Reg(yv, ySum, yScr, true)
 			} else {
 				a.vandpd(yScr, yf, yv)
 				a.vaddpd(ySum, ySum, yScr)
@@ -665,7 +869,7 @@ func (vp *VerifiedProgram) EmitAMD64F64AVX2() ([]byte, error) {
 			a.movImm64(x64RDX, 0xF)
 			a.addImm8(rCnt, 4)
 			if strictSeqSum {
-				a.emitSeqSumF64(yv, ySum, yScr, x64RDI, offOutSum, false)
+				a.emitSeqSumF64Reg(yv, ySum, yScr, false)
 			} else {
 				a.vaddpd(ySum, ySum, yv)
 			}
@@ -765,22 +969,12 @@ func (vp *VerifiedProgram) EmitAMD64F64AVX2() ([]byte, error) {
 
 	case SinkProjectF64:
 		yv := uint8(nodeReg[p.ValueNode])
-		a.loadDisp32(x64R9, x64RDI, offOutF64Ptr)
-		a.movRR(x64RCX, x64RSI)
-		a.vmovqToGPR(x64RDX, yv)
-		a.storeIdx8(x64R9, x64RCX, x64RDX)
-		a.addImm1(x64RCX)
-		a.vpunpckhqdq128(yScr, yv, yv)
-		a.vmovqToGPR(x64RDX, yScr)
-		a.storeIdx8(x64R9, x64RCX, x64RDX)
-		a.addImm1(x64RCX)
-		a.vextractf128(yScr, yv, 1)
-		a.vmovqToGPR(x64RDX, yScr)
-		a.storeIdx8(x64R9, x64RCX, x64RDX)
-		a.addImm1(x64RCX)
-		a.vpunpckhqdq128(yScr, yScr, yScr)
-		a.vmovqToGPR(x64RDX, yScr)
-		a.storeIdx8(x64R9, x64RCX, x64RDX)
+		if hoistOutF64 {
+			a.vmovupdStoreSIB(outF64Reg, x64RSI, yv)
+		} else {
+			a.loadDisp32(x64R9, x64RDI, offOutF64Ptr)
+			a.vmovupdStoreSIB(x64R9, x64RSI, yv)
+		}
 		a.addImm8(rCnt, 4)
 	}
 
@@ -801,16 +995,21 @@ func (vp *VerifiedProgram) EmitAMD64F64AVX2() ([]byte, error) {
 		a.loadDisp32(x64RCX, x64RDI, offOutCount)
 		a.addRR(x64RCX, rCnt)
 		a.storeDisp32(x64RDI, x64RCX, offOutCount)
-		if isSum && !strictSeqSum {
-			a.vextractf128(yScr, ySum, 1)
-			a.vaddpd(ySum, ySum, yScr)
-			a.vpunpckhqdq128(yScr, ySum, ySum)
-			a.vaddsd(ySum, ySum, yScr)
-			a.loadDisp32(x64RCX, x64RDI, offOutSum)
-			a.vmovqFromGPR(yScr, x64RCX)
-			a.vaddsd(yScr, yScr, ySum)
-			a.vmovqToGPR(x64RCX, yScr)
-			a.storeDisp32(x64RDI, x64RCX, offOutSum)
+		if isSum {
+			if strictSeqSum {
+				a.vmovqToGPR(x64RCX, ySum)
+				a.storeDisp32(x64RDI, x64RCX, offOutSum)
+			} else {
+				a.vextractf128(yScr, ySum, 1)
+				a.vaddpd(ySum, ySum, yScr)
+				a.vpunpckhqdq128(yScr, ySum, ySum)
+				a.vaddsd(ySum, ySum, yScr)
+				a.loadDisp32(x64RCX, x64RDI, offOutSum)
+				a.vmovqFromGPR(yScr, x64RCX)
+				a.vaddsd(yScr, yScr, ySum)
+				a.vmovqToGPR(x64RCX, yScr)
+				a.storeDisp32(x64RDI, x64RCX, offOutSum)
+			}
 		}
 		if isMinMax {
 			a.emitReduceF64Extremes(yMin, yScr, x64RDI, offOutMin, 1)
@@ -845,6 +1044,43 @@ func (vp *VerifiedProgram) EmitAMD64F64AVX2() ([]byte, error) {
 	a.emit(0xC3)
 
 	return a.finalize(VerifyAMD64Code, "amd64-f64-avx2")
+}
+
+// emitSeqSumF64Reg sequentially adds passing lanes 0..3 from yv directly into
+// the register-resident XMM accumulator yAcc, avoiding per-4-row memory reload/store.
+func (a *x64Asm) emitSeqSumF64Reg(yv, yAcc, yScr uint8, hasFilter bool) {
+	skipAll := -1
+	if hasFilter {
+		a.testRR(x64RDX, x64RDX)
+		skipAll = a.jccRel32(x64CondE)
+	}
+	for lane := range 4 {
+		skipLane := -1
+		if hasFilter {
+			a.testImm32(x64RDX, 1<<uint(lane))
+			skipLane = a.jccRel32(x64CondE)
+		}
+		switch lane {
+		case 0:
+			a.vaddsd(yAcc, yAcc, yv)
+		case 1:
+			a.vpunpckhqdq128(yScr, yv, yv)
+			a.vaddsd(yAcc, yAcc, yScr)
+		case 2:
+			a.vextractf128(yScr, yv, 1)
+			a.vaddsd(yAcc, yAcc, yScr)
+		case 3:
+			a.vextractf128(yScr, yv, 1)
+			a.vpunpckhqdq128(yScr, yScr, yScr)
+			a.vaddsd(yAcc, yAcc, yScr)
+		}
+		if skipLane >= 0 {
+			a.patchRel32(skipLane, len(a.b))
+		}
+	}
+	if skipAll >= 0 {
+		a.patchRel32(skipAll, len(a.b))
+	}
 }
 
 // emitSeqSumF64 sequentially extracts lanes 0..3 from yv and adds each passing
@@ -946,10 +1182,10 @@ func (vp *VerifiedProgram) EmitAMD64F64MultiAggAVX2() ([]byte, error) {
 		}
 	}
 	aggYMM := make([]int, len(p.Aggs))
-	nextAcc := 6 // YMM7 = scratch
+	nextAcc := 14 // YMM15 = scratch
 	if strictSeqSum && hasSum {
-		// Reserve YMM6 as shared scalar accumulator scratch for sequential VADDSD.
-		nextAcc = 5
+		// Reserve YMM14 as shared scalar accumulator scratch for sequential VADDSD.
+		nextAcc = 13
 	}
 	for ai, agg := range p.Aggs {
 		switch agg.Op {
@@ -985,19 +1221,19 @@ func (vp *VerifiedProgram) EmitAMD64F64MultiAggAVX2() ([]byte, error) {
 			sinkRefs = append(sinkRefs, int(agg.ValueNode))
 		}
 	}
-	nodeReg, pinned, lastUse, ok := allocAVX2F64Regs(p, nodePool, sinkRefs, true)
+	nodeReg, pinned, lastUse, ok := allocAVX2F64Regs(p, nodePool, sinkRefs, true, nil, nil)
 	if !ok {
-		nodeReg, pinned, lastUse, ok = allocAVX2F64Regs(p, nodePool, sinkRefs, false)
+		nodeReg, pinned, lastUse, ok = allocAVX2F64Regs(p, nodePool, sinkRefs, false, nil, nil)
 	}
 	if !ok {
-		return nil, fmt.Errorf("%w: AMD64 F64 AVX2 multiagg: live DAG values exceed %d-YMM budget with %d agg accumulators", ErrUnsupported, nodePool, 6-nextAcc)
+		return nil, fmt.Errorf("%w: AMD64 F64 AVX2 multiagg: live DAG values exceed %d-YMM budget with %d agg accumulators", ErrUnsupported, nodePool, 14-nextAcc)
 	}
 
 	const (
 		rCnt    uint8 = x64RAX
 		rHasMM  uint8 = x64R10
-		ySeqAcc uint8 = 6
-		yScr    uint8 = 7
+		ySeqAcc uint8 = 14
+		yScr    uint8 = 15
 	)
 	nodes := p.Nodes
 	var a x64Asm
