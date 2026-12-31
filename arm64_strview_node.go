@@ -722,3 +722,296 @@ func (a *a64Asm) emitStrView16Cmp(i int, n Node) error {
 	a.patchB(endFromOOB, finalPos)
 	return nil
 }
+
+// emitStrViewHashProbe emits a composable OpStrViewHashProbe node on ARM64
+// using caller-saved scratch X3..X5 and temporarily saving/restoring X6, X7,
+// and X9..X13 in tail spill slots (MaxOps-8..MaxOps-1). Leaves X0, X1, X2, X8,
+// and X14..X15 untouched.
+func (a *a64Asm) emitStrViewHashProbe(i int, n Node) error {
+	c := uint32(n.Col)
+	t := uint32(n.Imm)
+	if int(c) >= MaxStrViewCols || int(t) >= MaxStrProbeTables {
+		return ErrInvalidIR
+	}
+
+	colPtrOff := offStrViewColsPtr + c*8
+	arenaPtrOff := offStrViewArenaPtr + c*8
+	arenaLenOff := offStrViewArenaLen + c*8
+	nullsPtrOff := offStrViewNullsPtr + c*8
+
+	tblKeysOff := offStrProbeKeysPtr + t*8
+	tblArenaOff := offStrProbeArenaPtr + t*8
+	tblOccOff := offStrProbeOccPtr + t*8
+	tblCapOff := offStrProbeCap + t*8
+	tblArenaLenOff := offStrProbeArenaLen + t*8
+
+	const (
+		saveNullHiOff = uint32((MaxOps - 1) * 8)
+		saveNullLoOff = uint32((MaxOps - 2) * 8)
+		saveTailOff   = uint32((MaxOps - 3) * 8)
+		saveX9Off     = uint32((MaxOps - 4) * 8)
+		saveX10Off    = uint32((MaxOps - 5) * 8)
+		saveX11Off    = uint32((MaxOps - 6) * 8)
+		saveX12Off    = uint32((MaxOps - 7) * 8)
+		saveX13Off    = uint32((MaxOps - 8) * 8)
+
+		rRowLen  uint32 = 9
+		rSlot    uint32 = 10
+		rStep    uint32 = 11
+		rTblTail uint32 = 12
+		rPacked  uint32 = 13
+	)
+
+	// Optional NULL bitmap check before saving registers.
+	a.ldrOff(a64TmpA, a64Args, nullsPtrOff)
+	noNullPtr := a.pos()
+	a.cbz(a64TmpA, 0)
+	a.lsrImm(a64TmpB, a64Row, 6)
+	a.ldrIdx8(a64TmpA, a64TmpA, a64TmpB)
+	a.lsrv(a64TmpA, a64TmpA, a64Row)
+	a.movZ(a64TmpB, 1, 0)
+	a.and(a64TmpA, a64TmpA, a64TmpB)
+	rowIsNull := a.pos()
+	a.cbnz(a64TmpA, 0)
+	a.patchCBZ(noNullPtr, a64TmpA, a.pos())
+
+	// Empty probe table -> non-null false (0) without saving registers.
+	a.ldrOff(a64TmpB, a64Args, tblCapOff)
+	emptyTab := a.pos()
+	a.cbz(a64TmpB, 0)
+
+	// Save X6, X7, X9..X13 in reserved tail spill slots.
+	a.ldrOff(a64TmpC, a64Args, offSpill)
+	a.strOff(a64NullLo, a64TmpC, saveNullLoOff)
+	a.strOff(a64NullHi, a64TmpC, saveNullHiOff)
+	a.strOff(9, a64TmpC, saveX9Off)
+	a.strOff(10, a64TmpC, saveX10Off)
+	a.strOff(11, a64TmpC, saveX11Off)
+	a.strOff(12, a64TmpC, saveX12Off)
+	a.strOff(13, a64TmpC, saveX13Off)
+
+	restoreRegs := func() {
+		a.ldrOff(a64TmpC, a64Args, offSpill)
+		a.ldrOff(a64NullLo, a64TmpC, saveNullLoOff)
+		a.ldrOff(a64NullHi, a64TmpC, saveNullHiOff)
+		a.ldrOff(9, a64TmpC, saveX9Off)
+		a.ldrOff(10, a64TmpC, saveX10Off)
+		a.ldrOff(11, a64TmpC, saveX11Off)
+		a.ldrOff(12, a64TmpC, saveX12Off)
+		a.ldrOff(13, a64TmpC, saveX13Off)
+	}
+
+	// Load row descriptor: rPacked = col[row*2], spill[saveTailOff] = col[row*2+1].
+	a.ldrOff(a64TmpA, a64Args, colPtrOff)
+	a.lslImm(a64TmpB, a64Row, 1)
+	a.ldrIdx8(rPacked, a64TmpA, a64TmpB)
+	a.addImm(a64TmpB, a64TmpB, 1)
+	a.ldrIdx8(a64TmpA, a64TmpA, a64TmpB)
+	a.ldrOff(a64TmpC, a64Args, offSpill)
+	a.strOff(a64TmpA, a64TmpC, saveTailOff)
+	a.loadImm64(a64TmpB, 0xFFFFFFFF)
+	a.and(rRowLen, rPacked, a64TmpB)
+
+	// Hash computation matching strViewHash64 bit-for-bit -> X3.
+	var oobJumps []int
+	a.cmpImm(rRowLen, StringView16MaxInline)
+	hashLong := a.pos()
+	a.bCond(a64CondHI, 0)
+
+	// Short/inline hash: HashMix64(rPacked ^ HashMix64(rowTail)).
+	a.emitSplitMix64Regs(a64TmpA, a64TmpA, a64TmpB, a64TmpC, -1, -1)
+	a.eor(a64TmpA, rPacked, a64TmpA)
+	a.emitSplitMix64Regs(a64TmpA, a64TmpA, a64TmpB, a64TmpC, -1, -1)
+	hashDoneShort := a.pos()
+	a.b(0)
+
+	// Long hash (rowLen > 12): check rowArena bounds, load BE64(arena[rowTail+rowLen-8 : rowTail+rowLen]).
+	a.patchBCond(hashLong, a64CondHI, a.pos())
+	a.ldrOff(a64TmpB, a64Args, arenaLenOff)
+	a.cmp(a64TmpA, a64TmpB)
+	oobJumps = append(oobJumps, a.pos())
+	a.bCond(a64CondHI, 0)
+	a.sub(a64TmpB, a64TmpB, a64TmpA)
+	a.cmp(rRowLen, a64TmpB)
+	oobJumps = append(oobJumps, a.pos())
+	a.bCond(a64CondHI, 0)
+
+	// Integer offset = rowTail + rowLen - 8, then PTR = arenaPtr + offset.
+	a.add(a64TmpA, a64TmpA, rRowLen)
+	a.subImm(a64TmpA, a64TmpA, 8)
+	a.ldrOff(a64NullLo, a64Args, arenaPtrOff)
+	a.add(a64NullLo, a64NullLo, a64TmpA)
+	a.movZ(a64NullHi, 0, 0)
+	for k := uint32(0); k < 8; k++ {
+		a.movZ(a64TmpB, k, 0)
+		a.ldrbIdx(a64TmpB, a64NullLo, a64TmpB)
+		if k > 0 {
+			a.lslImm(a64NullHi, a64NullHi, 8)
+		}
+		a.orr(a64NullHi, a64NullHi, a64TmpB)
+	}
+	a.emitSplitMix64Regs(a64TmpA, a64NullHi, a64TmpB, a64TmpC, -1, -1)
+	a.eor(a64TmpA, rPacked, a64TmpA)
+	a.emitSplitMix64Regs(a64TmpA, a64TmpA, a64TmpB, a64TmpC, -1, -1)
+
+	a.patchB(hashDoneShort, a.pos())
+	// Initial slot = hash & (cap - 1), step = 0.
+	a.ldrOff(a64TmpB, a64Args, tblCapOff)
+	a.subImm(a64TmpB, a64TmpB, 1)
+	a.and(rSlot, a64TmpA, a64TmpB)
+	a.movZ(a64TmpC, 0, 0)
+
+	// Linear probe loop: X5 holds step on entry/back-edge, saved into rStep at probeHead.
+	probeHead := a.pos()
+	a.orr(rStep, a64XZR, a64TmpC)
+
+	// Check Occupied bit for rSlot.
+	a.ldrOff(a64TmpA, a64Args, tblOccOff)
+	a.lsrImm(a64TmpB, rSlot, 6)
+	a.ldrIdx8(a64TmpA, a64TmpA, a64TmpB)
+	a.lsrv(a64TmpA, a64TmpA, rSlot)
+	a.movZ(a64TmpB, 1, 0)
+	a.and(a64TmpA, a64TmpA, a64TmpB)
+	occEmpty := a.pos()
+	a.cbz(a64TmpA, 0)
+
+	// Load table key at rSlot*2: X3 = packedLenPfx, rTblTail = tail.
+	a.ldrOff(a64TmpA, a64Args, tblKeysOff)
+	a.lslImm(a64TmpB, rSlot, 1)
+	a.ldrIdx8(a64TmpC, a64TmpA, a64TmpB) // tblPacked
+	a.addImm(a64TmpB, a64TmpB, 1)
+	a.ldrIdx8(rTblTail, a64TmpA, a64TmpB) // tblTail
+	a.cmp(a64TmpC, rPacked)
+	var missSlot []int
+	missSlot = append(missSlot, a.pos())
+	a.bCond(a64CondNE, 0)
+
+	// Inline vs arena key comparison.
+	a.cmpImm(rRowLen, StringView16MaxInline)
+	cmpLong := a.pos()
+	a.bCond(a64CondHI, 0)
+
+	// Inline: tblTail == rowTail.
+	a.ldrOff(a64TmpC, a64Args, offSpill)
+	a.ldrOff(a64TmpA, a64TmpC, saveTailOff)
+	a.cmp(rTblTail, a64TmpA)
+	var hitJumps []int
+	hitJumps = append(hitJumps, a.pos())
+	a.bCond(a64CondEQ, 0)
+	inlineMiss := a.pos()
+	a.b(0)
+
+	// Arena compare (rowLen > 12, rowArena already bounds-checked).
+	a.patchBCond(cmpLong, a64CondHI, a.pos())
+	a.ldrOff(a64TmpB, a64Args, tblArenaLenOff)
+	a.cmp(rTblTail, a64TmpB)
+	missSlot = append(missSlot, a.pos())
+	a.bCond(a64CondHI, 0)
+	a.sub(a64TmpB, a64TmpB, rTblTail)
+	a.cmp(rRowLen, a64TmpB)
+	missSlot = append(missSlot, a.pos())
+	a.bCond(a64CondHI, 0)
+
+	a.ldrOff(a64TmpC, a64Args, offSpill)
+	a.ldrOff(a64TmpA, a64TmpC, saveTailOff)
+	a.ldrOff(a64NullLo, a64Args, arenaPtrOff)
+	a.add(a64NullLo, a64NullLo, a64TmpA)
+	a.ldrOff(a64NullHi, a64Args, tblArenaOff)
+	a.add(a64NullHi, a64NullHi, rTblTail)
+	a.movZ(a64TmpC, 4, 0)
+
+	innerHead := a.pos()
+	a.cmp(a64TmpC, rRowLen)
+	hitJumps = append(hitJumps, a.pos())
+	a.bCond(a64CondHS, 0)
+	a.ldrbIdx(a64TmpA, a64NullLo, a64TmpC)
+	a.ldrbIdx(a64TmpB, a64NullHi, a64TmpC)
+	a.cmp(a64TmpA, a64TmpB)
+	missSlot = append(missSlot, a.pos())
+	a.bCond(a64CondNE, 0)
+	a.ldrOff(a64TmpB, a64Args, arenaLenOff)
+	a.addImm(a64TmpC, a64TmpC, 1)
+	a.cmp(a64TmpC, a64TmpB)
+	a.bCond(a64CondLT, innerHead-a.pos())
+
+	// Exhausted inner loop up to arenaLen (>= rowLen) -> match.
+	innerHit := a.pos()
+	a.b(0)
+
+	// Next probe slot (exact verifier-recognized bounded probe loop tail).
+	probeNextPos := a.pos()
+	a.patchB(inlineMiss, probeNextPos)
+	for _, br := range missSlot {
+		a.patchBCond(br, a.words[br]&15, probeNextPos)
+	}
+	a.ldrOff(a64TmpB, a64Args, tblCapOff)
+	a.subImm(a64TmpA, a64TmpB, 1)
+	a.addImm(rSlot, rSlot, 1)
+	a.and(rSlot, rSlot, a64TmpA)
+	a.orr(a64TmpC, a64XZR, rStep)
+	a.addImm(a64TmpC, a64TmpC, 1)
+	a.cmp(a64TmpC, a64TmpB)
+	a.bCond(a64CondLT, probeHead-a.pos())
+
+	// Miss path (empty slot or full-table exhaustion).
+	missPos := a.pos()
+	a.patchCBZ(occEmpty, a64TmpA, missPos)
+	restoreRegs()
+	a.ldrOff(a64TmpC, a64Args, offSpill)
+	a.strOff(a64XZR, a64TmpC, uint32(i*8))
+	a.movZ(a64TmpA, 0, 0)
+	a.setNull(i, a64TmpA)
+	endMiss := a.pos()
+	a.b(0)
+
+	// Hit path.
+	hitPos := a.pos()
+	a.patchB(innerHit, hitPos)
+	for _, br := range hitJumps {
+		a.patchBCond(br, a.words[br]&15, hitPos)
+	}
+	restoreRegs()
+	a.movZ(a64TmpA, 1, 0)
+	a.ldrOff(a64TmpC, a64Args, offSpill)
+	a.strOff(a64TmpA, a64TmpC, uint32(i*8))
+	a.movZ(a64TmpA, 0, 0)
+	a.setNull(i, a64TmpA)
+	endHit := a.pos()
+	a.b(0)
+
+	// OOB row arena path (fail-closed NULL).
+	oobPos := a.pos()
+	for _, br := range oobJumps {
+		a.patchBCond(br, a64CondHI, oobPos)
+	}
+	restoreRegs()
+	a.ldrOff(a64TmpC, a64Args, offSpill)
+	a.strOff(a64XZR, a64TmpC, uint32(i*8))
+	a.movZ(a64TmpA, 1, 0)
+	a.setNull(i, a64TmpA)
+	endOOB := a.pos()
+	a.b(0)
+
+	// Empty table path (non-null false, registers untouched).
+	a.patchCBZ(emptyTab, a64TmpB, a.pos())
+	a.ldrOff(a64TmpC, a64Args, offSpill)
+	a.strOff(a64XZR, a64TmpC, uint32(i*8))
+	a.movZ(a64TmpA, 0, 0)
+	a.setNull(i, a64TmpA)
+	endEmpty := a.pos()
+	a.b(0)
+
+	// NULL row path (registers untouched).
+	a.patchCBNZ(rowIsNull, a64TmpA, a.pos())
+	a.ldrOff(a64TmpC, a64Args, offSpill)
+	a.strOff(a64XZR, a64TmpC, uint32(i*8))
+	a.movZ(a64TmpA, 1, 0)
+	a.setNull(i, a64TmpA)
+
+	finalPos := a.pos()
+	a.patchB(endMiss, finalPos)
+	a.patchB(endHit, finalPos)
+	a.patchB(endOOB, finalPos)
+	a.patchB(endEmpty, finalPos)
+	return nil
+}

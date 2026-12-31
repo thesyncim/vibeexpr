@@ -667,6 +667,42 @@ func (vp *VerifiedProgram) emitARM64MultiAggNEON() ([]uint32, []byte, error) {
 	return a.finalize(VerifyARM64Code, "multiagg-neon")
 }
 
+// filterReachableMask returns a bit-array marking all DAG nodes reachable from
+// p.FilterNode (including p.FilterNode itself).
+func filterReachableMask(p *Program) ([MaxOps]bool, bool) {
+	var inFilt [MaxOps]bool
+	if p == nil || p.FilterNode < 0 || p.FilterNode >= len(p.Nodes) {
+		return inFilt, false
+	}
+	var stack [MaxOps]int
+	sp := 0
+	stack[sp] = p.FilterNode
+	sp++
+	inFilt[p.FilterNode] = true
+	for sp > 0 {
+		sp--
+		idx := stack[sp]
+		n := &p.Nodes[idx]
+		arity := opMeta[n.Op].Arity
+		if arity >= 1 && n.A >= 0 && int(n.A) < len(p.Nodes) && !inFilt[n.A] {
+			inFilt[n.A] = true
+			stack[sp] = int(n.A)
+			sp++
+		}
+		if arity >= 2 && n.B >= 0 && int(n.B) < len(p.Nodes) && !inFilt[n.B] {
+			inFilt[n.B] = true
+			stack[sp] = int(n.B)
+			sp++
+		}
+		if arity >= 3 && n.C >= 0 && int(n.C) < len(p.Nodes) && !inFilt[n.C] {
+			inFilt[n.C] = true
+			stack[sp] = int(n.C)
+			sp++
+		}
+	}
+	return inFilt, true
+}
+
 func (vp *VerifiedProgram) emitARM64MultiAggVariant(checkNulls bool) ([]uint32, []byte, error) {
 	p := &vp.Program
 	var a a64Asm
@@ -687,20 +723,24 @@ func (vp *VerifiedProgram) emitARM64MultiAggVariant(checkNulls bool) ([]uint32, 
 		a.movZ(a64NullHi, 0, 0)
 	}
 
+	inFilt, hasFilt := filterReachableMask(p)
+
 	loopHead := a.pos()
 	if checkNulls {
 		a.movZ(a64NullLo, 0, 0)
 		a.movZ(a64NullHi, 0, 0)
 	}
 
-	for i, n := range p.Nodes {
-		if err := a.spillEmitNode(i, n, checkNulls); err != nil {
-			return nil, nil, err
-		}
-	}
-
 	skipFiltNull, skipFiltFalse := -1, -1
-	if p.FilterNode >= 0 {
+	if hasFilt {
+		for i, n := range p.Nodes {
+			if !inFilt[i] {
+				continue
+			}
+			if err := a.spillEmitNode(i, n, checkNulls); err != nil {
+				return nil, nil, err
+			}
+		}
 		if checkNulls {
 			a.getNull(a64TmpA, p.FilterNode)
 			skipFiltNull = a.pos()
@@ -709,6 +749,20 @@ func (vp *VerifiedProgram) emitARM64MultiAggVariant(checkNulls bool) ([]uint32, 
 		a.spillLoadNode(a64TmpA, p.FilterNode)
 		skipFiltFalse = a.pos()
 		a.cbz(a64TmpA, 0)
+		for i, n := range p.Nodes {
+			if inFilt[i] {
+				continue
+			}
+			if err := a.spillEmitNode(i, n, checkNulls); err != nil {
+				return nil, nil, err
+			}
+		}
+	} else {
+		for i, n := range p.Nodes {
+			if err := a.spillEmitNode(i, n, checkNulls); err != nil {
+				return nil, nil, err
+			}
+		}
 	}
 
 	for ai, agg := range p.Aggs {

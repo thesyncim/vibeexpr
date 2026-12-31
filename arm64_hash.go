@@ -505,10 +505,10 @@ func VerifyARM64HashCode(words []uint32) error {
 					e.isCapLoad = true
 					seenCapLoad = true
 				}
-				if isLoad && rd == a64TmpB && byteOff >= offProbeSlotCap && byteOff < offBloomBlocksPtr && byteOff%8 == 0 {
+				if isLoad && rd == a64TmpB && isProbeSlotCapOffset(byteOff) {
 					e.isProbeCapLoad = true
 				}
-				if isLoad && isStrViewTargetLenOffset(byteOff) {
+				if isLoad && (isStrViewTargetLenOffset(byteOff) || isStrViewArenaLenOffset(byteOff)) {
 					strViewLenMask |= 1 << rd
 				} else if isLoad {
 					strViewLenMask &^= 1 << rd
@@ -640,7 +640,7 @@ func VerifyARM64HashCode(words []uint32) error {
 				strViewBoundX4Valid = false
 			}
 		} else if e.clobMask != 0 {
-			isStrViewLenLoadInst := (w&0xFFC00000) == 0xF9400000 && rn == a64Args && isStrViewTargetLenOffset(((w>>10)&0xFFF)<<3)
+			isStrViewLenLoadInst := (w&0xFFC00000) == 0xF9400000 && rn == a64Args && (isStrViewTargetLenOffset(((w>>10)&0xFFF)<<3) || isStrViewArenaLenOffset(((w>>10)&0xFFF)<<3))
 			isStrViewMulBound := (w&0xFFE0FC00) == 0x9B007C00 && rd == a64TmpB
 			if !isStrViewLenLoadInst {
 				strViewLenMask &^= e.clobMask
@@ -843,6 +843,62 @@ func (a *a64Asm) emitGroupedAggSlot(ai int, agg AggSpec, rGrp uint32, checkNulls
 		a.csel(a64TmpC, a64TmpA, a64TmpC, cond)
 		a.strIdx8(a64TmpC, a64TmpB, rGrp)
 		a.patchB(doneMM, a.pos())
+	case AggArgMaxI64, AggArgMinI64:
+		argRowsOff := uint32(offHashAggArgRowsPtr + ai*8)
+		a.spillLoadNode(a64TmpA, int(agg.ValueNode))
+		a.ldrOff(a64TmpB, a64Args, cntOff)
+		a.ldrIdx8(a64TmpC, a64TmpB, rGrp)
+		hasInit := a.pos()
+		a.cbnz(a64TmpC, 0)
+		// First non-null score for this group: count=1, val=score, argRow=RowBase+row.
+		a.movZ(a64TmpC, 1, 0)
+		a.strIdx8(a64TmpC, a64TmpB, rGrp)
+		a.ldrOff(a64TmpB, a64Args, valOff)
+		a.strIdx8(a64TmpA, a64TmpB, rGrp)
+		a.ldrOff(a64TmpA, a64Args, offRowBase)
+		a.add(a64TmpA, a64TmpA, a64Row)
+		a.ldrOff(a64TmpB, a64Args, argRowsOff)
+		a.strIdx8(a64TmpA, a64TmpB, rGrp)
+		doneFirst := a.pos()
+		a.b(0)
+		// Existing group: count++, compare score vs bestScore; tie-break by lowest rowID.
+		a.patchCBNZ(hasInit, a64TmpC, a.pos())
+		a.addImm(a64TmpC, a64TmpC, 1)
+		a.strIdx8(a64TmpC, a64TmpB, rGrp)
+		a.ldrOff(a64TmpB, a64Args, valOff)
+		a.ldrIdx8(a64TmpC, a64TmpB, rGrp)
+		a.cmp(a64TmpA, a64TmpC)
+		tieBranch := a.pos()
+		a.bCond(a64CondEQ, 0)
+		worseCond := a64CondLE
+		if agg.Op == AggArgMinI64 {
+			worseCond = a64CondGE
+		}
+		skipUpdate := a.pos()
+		a.bCond(worseCond, 0)
+		// Strictly better score: update both val and argRow.
+		a.strIdx8(a64TmpA, a64TmpB, rGrp)
+		a.ldrOff(a64TmpA, a64Args, offRowBase)
+		a.add(a64TmpA, a64TmpA, a64Row)
+		a.ldrOff(a64TmpB, a64Args, argRowsOff)
+		a.strIdx8(a64TmpA, a64TmpB, rGrp)
+		doneBetter := a.pos()
+		a.b(0)
+		// Tied score: update argRow iff rowID < bestRow.
+		a.patchBCond(tieBranch, a64CondEQ, a.pos())
+		a.ldrOff(a64TmpA, a64Args, offRowBase)
+		a.add(a64TmpA, a64TmpA, a64Row)
+		a.ldrOff(a64TmpB, a64Args, argRowsOff)
+		a.ldrIdx8(a64TmpC, a64TmpB, rGrp)
+		a.cmp(a64TmpA, a64TmpC)
+		skipTie := a.pos()
+		a.bCond(a64CondGE, 0)
+		a.strIdx8(a64TmpA, a64TmpB, rGrp)
+		endPos := a.pos()
+		a.patchB(doneFirst, endPos)
+		a.patchBCond(skipUpdate, worseCond, endPos)
+		a.patchB(doneBetter, endPos)
+		a.patchBCond(skipTie, a64CondGE, endPos)
 	default:
 		return ErrInvalidIR
 	}
@@ -933,14 +989,7 @@ func (vp *VerifiedProgram) emitARM64HashMultiAggVariant(checkNulls bool) ([]uint
 
 	a.movZ(a64NullLo, 0, 0)
 	a.movZ(a64NullHi, 0, 0)
-	for i, n := range p.Nodes {
-		if err := a.spillEmitNode(i, n, checkNulls); err != nil {
-			return nil, nil, err
-		}
-	}
-	if vp.UsesStrView {
-		// Restore hoisted hash-table regs/provenance if an OpStrView16Cmp node
-		// spilled/reused X9..X14.
+	restoreHashRegs := func() {
 		a.ldrOff(rCap, a64Args, offHashCap)
 		a.subImm(rMask, rCap, 1)
 		a.ldrOff(rKeys, a64Args, offHashKeysPtr)
@@ -951,9 +1000,31 @@ func (vp *VerifiedProgram) emitARM64HashMultiAggVariant(checkNulls bool) ([]uint
 		}
 		a.ldrOff(rCnts, a64Args, offHashCountsPtr)
 	}
+	inFilt, hasFilt := filterReachableMask(p)
+	phase1StrView, phase2StrView := false, false
+	for i, n := range p.Nodes {
+		if n.Op == OpStrView16Cmp || n.Op == OpStrViewHashProbe {
+			if hasFilt && inFilt[i] {
+				phase1StrView = true
+			} else {
+				phase2StrView = true
+			}
+		}
+	}
 
 	skipFiltNull, skipFiltFalse, skipGrpNull, skipGrpNull2 := -1, -1, -1, -1
-	if p.FilterNode >= 0 {
+	if hasFilt {
+		for i, n := range p.Nodes {
+			if !inFilt[i] {
+				continue
+			}
+			if err := a.spillEmitNode(i, n, checkNulls); err != nil {
+				return nil, nil, err
+			}
+		}
+		if phase1StrView {
+			restoreHashRegs()
+		}
 		if checkNulls {
 			a.getNull(a64TmpA, p.FilterNode)
 			skipFiltNull = a.pos()
@@ -962,11 +1033,37 @@ func (vp *VerifiedProgram) emitARM64HashMultiAggVariant(checkNulls bool) ([]uint
 		a.spillLoadNode(a64TmpA, p.FilterNode)
 		skipFiltFalse = a.pos()
 		a.cbz(a64TmpA, 0)
-	}
-	if checkNulls {
-		skipGrpNull = a.spillEmitGroupNullCheck(gc)
-		if hasCol2 {
-			skipGrpNull2 = a.spillEmitGroupNullCheck(gc2)
+		if checkNulls {
+			skipGrpNull = a.spillEmitGroupNullCheck(gc)
+			if hasCol2 {
+				skipGrpNull2 = a.spillEmitGroupNullCheck(gc2)
+			}
+		}
+		for i, n := range p.Nodes {
+			if inFilt[i] {
+				continue
+			}
+			if err := a.spillEmitNode(i, n, checkNulls); err != nil {
+				return nil, nil, err
+			}
+		}
+		if phase2StrView {
+			restoreHashRegs()
+		}
+	} else {
+		if checkNulls {
+			skipGrpNull = a.spillEmitGroupNullCheck(gc)
+			if hasCol2 {
+				skipGrpNull2 = a.spillEmitGroupNullCheck(gc2)
+			}
+		}
+		for i, n := range p.Nodes {
+			if err := a.spillEmitNode(i, n, checkNulls); err != nil {
+				return nil, nil, err
+			}
+		}
+		if vp.UsesStrView {
+			restoreHashRegs()
 		}
 	}
 
@@ -1167,22 +1264,63 @@ func (vp *VerifiedProgram) EmitARM64GroupMultiAgg() ([]uint32, []byte, error) {
 	a.movZ(a64NullLo, 0, 0)
 	a.movZ(a64NullHi, 0, 0)
 
+	inFilt, hasFilt := filterReachableMask(p)
+	phase1StrView, phase2StrView := false, false
 	for i, n := range p.Nodes {
-		if err := a.spillEmitNode(i, n, true); err != nil {
-			return nil, nil, err
+		if n.Op == OpStrView16Cmp || n.Op == OpStrViewHashProbe {
+			if hasFilt && inFilt[i] {
+				phase1StrView = true
+			} else {
+				phase2StrView = true
+			}
 		}
 	}
 
-	skipFiltNull, skipFiltFalse := -1, -1
-	if p.FilterNode >= 0 {
+	skipFiltNull, skipFiltFalse, skipGrpNull := -1, -1, -1
+	if hasFilt {
+		for i, n := range p.Nodes {
+			if !inFilt[i] {
+				continue
+			}
+			if err := a.spillEmitNode(i, n, true); err != nil {
+				return nil, nil, err
+			}
+		}
+		if phase1StrView {
+			a.ldrOff(rGrpCol, a64Args, offCols+gc*8)
+			a.ldrOff(rMaxGrp, a64Args, offMaxGroups)
+		}
 		a.getNull(a64TmpA, p.FilterNode)
 		skipFiltNull = a.pos()
 		a.cbnz(a64TmpA, 0)
 		a.spillLoadNode(a64TmpA, p.FilterNode)
 		skipFiltFalse = a.pos()
 		a.cbz(a64TmpA, 0)
+		skipGrpNull = a.spillEmitGroupNullCheck(gc)
+		for i, n := range p.Nodes {
+			if inFilt[i] {
+				continue
+			}
+			if err := a.spillEmitNode(i, n, true); err != nil {
+				return nil, nil, err
+			}
+		}
+		if phase2StrView {
+			a.ldrOff(rGrpCol, a64Args, offCols+gc*8)
+			a.ldrOff(rMaxGrp, a64Args, offMaxGroups)
+		}
+	} else {
+		skipGrpNull = a.spillEmitGroupNullCheck(gc)
+		for i, n := range p.Nodes {
+			if err := a.spillEmitNode(i, n, true); err != nil {
+				return nil, nil, err
+			}
+		}
+		if vp.UsesStrView {
+			a.ldrOff(rGrpCol, a64Args, offCols+gc*8)
+			a.ldrOff(rMaxGrp, a64Args, offMaxGroups)
+		}
 	}
-	skipGrpNull := a.spillEmitGroupNullCheck(gc)
 
 	// Direct-indexed group lookup with single unsigned bounds check (0 <= g < MaxGroups).
 	a.ldrIdx8(rGrp, rGrpCol, a64Row)

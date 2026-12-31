@@ -284,6 +284,47 @@ func evalNode(n *Node, i, r, wordIdx int, bitMask uint64, in *EvalInput, bitsetB
 		} else {
 			vals[i], nulls[i] = 0, true
 		}
+	case OpJSONBHasKey:
+		c := int(n.Col)
+		if evalColNull(in.ColNulls[c], wordIdx, bitMask) {
+			vals[i], nulls[i] = 0, true
+		} else {
+			vals[i], nulls[i] = b2i64(evalJSONBHasKey(in.JSONBCols[c], r, in.JSONBKeys[n.Imm])), false
+		}
+	case OpJSONBTypeOf:
+		c := int(n.Col)
+		if evalColNull(in.ColNulls[c], wordIdx, bitMask) {
+			vals[i], nulls[i] = 0, true
+		} else {
+			vals[i], nulls[i] = evalJSONBTypeOf(in.JSONBCols[c], r, in.JSONBKeys[n.Imm]), false
+		}
+	case OpJSONBGetBool:
+		c := int(n.Col)
+		if evalColNull(in.ColNulls[c], wordIdx, bitMask) {
+			vals[i], nulls[i] = 0, true
+		} else if v, ok := evalJSONBGetBool(in.JSONBCols[c], r, in.JSONBKeys[n.Imm]); ok {
+			vals[i], nulls[i] = v, false
+		} else {
+			vals[i], nulls[i] = 0, true
+		}
+	case OpJSONBStrEq:
+		c := int(n.Col)
+		if evalColNull(in.ColNulls[c], wordIdx, bitMask) {
+			vals[i], nulls[i] = 0, true
+		} else if m, ok := evalJSONBStrEq(in.JSONBCols[c], r, in.JSONBKeys[n.Imm], in.JSONBTargets[n.Mask]); ok {
+			vals[i], nulls[i] = b2i64(m), false
+		} else {
+			vals[i], nulls[i] = 0, true
+		}
+	case OpJSONBStrPrefix:
+		c := int(n.Col)
+		if evalColNull(in.ColNulls[c], wordIdx, bitMask) {
+			vals[i], nulls[i] = 0, true
+		} else if m, ok := evalJSONBStrPrefix(in.JSONBCols[c], r, in.JSONBKeys[n.Imm], in.JSONBTargets[n.Mask]); ok {
+			vals[i], nulls[i] = b2i64(m), false
+		} else {
+			vals[i], nulls[i] = 0, true
+		}
 	case OpColRefRLE:
 		c := int(n.Col)
 		nulls[i] = evalColNull(in.ColNulls[c], wordIdx, bitMask)
@@ -329,6 +370,14 @@ func evalNode(n *Node, i, r, wordIdx int, bitMask uint64, in *EvalInput, bitsetB
 			vals[i], nulls[i] = 0, true
 		} else {
 			match, isNull := evalStrView16Node(in.StrViewCols[c][r], in.StrViewArenas[c], in.StrViewTargets[n.Imm], op)
+			vals[i], nulls[i] = b2i64(match), isNull
+		}
+	case OpStrViewHashProbe:
+		c := int(n.Col)
+		if evalColNull(in.StrViewNulls[c], wordIdx, bitMask) {
+			vals[i], nulls[i] = 0, true
+		} else {
+			match, isNull := evalStrViewHashProbe(in.StrViewCols[c][r], in.StrViewArenas[c], &in.StrProbeTables[n.Imm])
 			vals[i], nulls[i] = b2i64(match), isNull
 		}
 	case OpF64ColRef:
@@ -825,13 +874,13 @@ func (p *Program) applyRowSink(in *EvalInput, res *EvalResult, r, wordIdx int, b
 					in.HashTouched[res.HashTouchedLen] = uint32(slot)
 				}
 				res.HashTouchedLen++
-				applyGroupedMultiAgg(p.Aggs, in, int(slot), vals, nulls)
+				applyGroupedMultiAgg(p.Aggs, in, int(slot), int64(in.RowBase+r), vals, nulls)
 				res.Count++
 				return
 			}
 			if in.HashKeys[slot] == key && (!p.HasGroupCol2 || in.HashKeys2[slot] == key2) {
 				in.HashCounts[slot]++
-				applyGroupedMultiAgg(p.Aggs, in, int(slot), vals, nulls)
+				applyGroupedMultiAgg(p.Aggs, in, int(slot), int64(in.RowBase+r), vals, nulls)
 				res.Count++
 				return
 			}
@@ -846,7 +895,7 @@ func (p *Program) applyRowSink(in *EvalInput, res *EvalResult, r, wordIdx int, b
 		if g < 0 || g >= int64(p.MaxGroups) {
 			return
 		}
-		applyGroupedMultiAgg(p.Aggs, in, int(g), vals, nulls)
+		applyGroupedMultiAgg(p.Aggs, in, int(g), int64(in.RowBase+r), vals, nulls)
 		res.Count++
 	case SinkTopKF64:
 		if !nulls[valIdx] && in.TopK > 0 {
@@ -880,7 +929,47 @@ func (p *Program) applyRowSink(in *EvalInput, res *EvalResult, r, wordIdx int, b
 	}
 }
 
-func applyGroupedMultiAgg(aggs []AggSpec, in *EvalInput, slot int, vals *[MaxOps]int64, nulls *[MaxOps]bool) {
+func evalStrViewHashProbe(v StringView16, arena []byte, tbl *StrProbeTable) (match, isNull bool) {
+	n := len(tbl.Keys)
+	if n == 0 {
+		return false, false
+	}
+	h, ok := strViewHash64(v, arena)
+	if !ok {
+		return false, true
+	}
+	mask := uint64(n - 1)
+	slot := h & mask
+	tArenaLen := uint64(len(tbl.Arena))
+	for range n {
+		if (tbl.Occupied[slot>>6] & (uint64(1) << (slot & 63))) == 0 {
+			return false, false
+		}
+		k := tbl.Keys[slot]
+		if k.Len == v.Len && k.Prefix == v.Prefix {
+			if v.Len <= StringView16MaxInline {
+				if k.Tail == v.Tail {
+					return true, false
+				}
+			} else if k.Tail <= tArenaLen && uint64(k.Len) <= tArenaLen-k.Tail {
+				eq := true
+				for j := uint64(4); j < uint64(v.Len); j++ {
+					if arena[v.Tail+j] != tbl.Arena[k.Tail+j] {
+						eq = false
+						break
+					}
+				}
+				if eq {
+					return true, false
+				}
+			}
+		}
+		slot = (slot + 1) & mask
+	}
+	return false, false
+}
+
+func applyGroupedMultiAgg(aggs []AggSpec, in *EvalInput, slot int, rowID int64, vals *[MaxOps]int64, nulls *[MaxOps]bool) {
 	for ai, a := range aggs {
 		switch a.Op {
 		case AggCount:
@@ -930,6 +1019,24 @@ func applyGroupedMultiAgg(aggs []AggSpec, in *EvalInput, slot int, vals *[MaxOps
 				v := f64bits(vals[a.ValueNode])
 				if in.HashAggCounts[ai][slot] == 0 || v > math.Float64frombits(uint64(in.HashAggVals[ai][slot])) {
 					in.HashAggVals[ai][slot] = int64(math.Float64bits(v))
+				}
+				in.HashAggCounts[ai][slot]++
+			}
+		case AggArgMaxI64:
+			if !nulls[a.ValueNode] {
+				v := vals[a.ValueNode]
+				if in.HashAggCounts[ai][slot] == 0 || v > in.HashAggVals[ai][slot] || (v == in.HashAggVals[ai][slot] && rowID < in.HashAggArgRows[ai][slot]) {
+					in.HashAggVals[ai][slot] = v
+					in.HashAggArgRows[ai][slot] = rowID
+				}
+				in.HashAggCounts[ai][slot]++
+			}
+		case AggArgMinI64:
+			if !nulls[a.ValueNode] {
+				v := vals[a.ValueNode]
+				if in.HashAggCounts[ai][slot] == 0 || v < in.HashAggVals[ai][slot] || (v == in.HashAggVals[ai][slot] && rowID < in.HashAggArgRows[ai][slot]) {
+					in.HashAggVals[ai][slot] = v
+					in.HashAggArgRows[ai][slot] = rowID
 				}
 				in.HashAggCounts[ai][slot]++
 			}

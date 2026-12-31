@@ -53,6 +53,10 @@ const (
 	emuSVArenaBase     uint64 = 0x2_1000_0000
 	emuSVNullsBase     uint64 = 0x2_2000_0000
 	emuSVTargetBase    uint64 = 0x2_3000_0000
+	emuHashAggArgBase  uint64 = 0x2_4000_0000
+	emuSPKeysBase      uint64 = 0x2_5000_0000
+	emuSPArenaBase     uint64 = 0x2_6000_0000
+	emuSPOccBase       uint64 = 0x2_7000_0000
 	emuStride          uint64 = 0x0010_0000 // 1 MiB per column slot
 )
 
@@ -146,6 +150,35 @@ func (m *emuMem) readU64(addr uint64) (uint64, error) {
 			return 0, fmt.Errorf("OOB hashAggCounts read ai=%d off=%d", ai, off)
 		}
 		return m.in.HashAggCounts[ai][off/8], nil
+	case addr >= emuHashAggArgBase && addr < emuHashAggArgBase+MaxAggs*emuStride:
+		ai := (addr - emuHashAggArgBase) / emuStride
+		off := (addr - emuHashAggArgBase) % emuStride
+		if off%8 != 0 || int(off/8) >= len(m.in.HashAggArgRows[ai]) {
+			return 0, fmt.Errorf("OOB hashAggArgRows read ai=%d off=%d", ai, off)
+		}
+		return uint64(m.in.HashAggArgRows[ai][off/8]), nil
+	case addr >= emuSPKeysBase && addr < emuSPKeysBase+MaxStrProbeTables*emuStride:
+		s := (addr - emuSPKeysBase) / emuStride
+		off := (addr - emuSPKeysBase) % emuStride
+		if int(s) >= MaxStrProbeTables || off%8 != 0 {
+			return 0, fmt.Errorf("OOB strprobe key read s=%d off=%d", s, off)
+		}
+		row := int(off / 16)
+		if row >= len(m.in.StrProbeTables[s].Keys) {
+			return 0, fmt.Errorf("OOB strprobe key row=%d len=%d", row, len(m.in.StrProbeTables[s].Keys))
+		}
+		v := m.in.StrProbeTables[s].Keys[row]
+		if off%16 == 0 {
+			return (uint64(v.Prefix) << 32) | uint64(v.Len), nil
+		}
+		return v.Tail, nil
+	case addr >= emuSPOccBase && addr < emuSPOccBase+MaxStrProbeTables*emuStride:
+		s := (addr - emuSPOccBase) / emuStride
+		off := (addr - emuSPOccBase) % emuStride
+		if int(s) >= MaxStrProbeTables || off%8 != 0 || int(off/8) >= len(m.in.StrProbeTables[s].Occupied) {
+			return 0, fmt.Errorf("OOB strprobe occ read s=%d off=%d", s, off)
+		}
+		return m.in.StrProbeTables[s].Occupied[off/8], nil
 	case addr >= emuCompColsBase && addr < emuCompColsBase+MaxCols*emuStride:
 		c := (addr - emuCompColsBase) / emuStride
 		off := (addr - emuCompColsBase) % emuStride
@@ -244,6 +277,14 @@ func (m *emuMem) readU8(addr uint64) (byte, error) {
 			return 0, fmt.Errorf("OOB strview target read8 t=%d off=%d", t, off)
 		}
 		return m.in.StrViewTargets[t][off], nil
+	}
+	if addr >= emuSPArenaBase && addr < emuSPArenaBase+MaxStrProbeTables*emuStride {
+		s := (addr - emuSPArenaBase) / emuStride
+		off := (addr - emuSPArenaBase) % emuStride
+		if int(s) >= MaxStrProbeTables || int(off) >= len(m.in.StrProbeTables[s].Arena) {
+			return 0, fmt.Errorf("OOB strprobe arena read8 s=%d off=%d", s, off)
+		}
+		return m.in.StrProbeTables[s].Arena[off], nil
 	}
 	return 0, fmt.Errorf("OOB read8 addr=%#x", addr)
 }
@@ -353,6 +394,14 @@ func (m *emuMem) writeU64(addr, val uint64) error {
 			return fmt.Errorf("OOB hashAggCounts write ai=%d off=%d", ai, off)
 		}
 		m.in.HashAggCounts[ai][off/8] = val
+		return nil
+	case addr >= emuHashAggArgBase && addr < emuHashAggArgBase+MaxAggs*emuStride:
+		ai := (addr - emuHashAggArgBase) / emuStride
+		off := (addr - emuHashAggArgBase) % emuStride
+		if off%8 != 0 || int(off/8) >= len(m.in.HashAggArgRows[ai]) {
+			return fmt.Errorf("OOB hashAggArgRows write ai=%d off=%d", ai, off)
+		}
+		m.in.HashAggArgRows[ai][off/8] = int64(val)
 		return nil
 	}
 	return fmt.Errorf("OOB/forbidden write64 addr=%#x", addr)
@@ -499,6 +548,9 @@ func newEmuMem(p *Program, in *EvalInput, res *EvalResult) *emuMem {
 			if len(in.HashAggCounts[ai]) > 0 {
 				put(offHashAggCountsPtr+ai*8, emuHashAggCntsBase+uint64(ai)*emuStride)
 			}
+			if len(in.HashAggArgRows[ai]) > 0 {
+				put(offHashAggArgRowsPtr+ai*8, emuHashAggArgBase+uint64(ai)*emuStride)
+			}
 		}
 	}
 	if p.Sink == SinkMultiAgg {
@@ -568,6 +620,18 @@ func newEmuMem(p *Program, in *EvalInput, res *EvalResult) *emuMem {
 			pfx, tail := encodeStringView16PrefixTail(tgt)
 			put(offStrViewTargetPrefix+s*8, uint64(pfx))
 			put(offStrViewTargetTail+s*8, tail)
+		}
+	}
+	for s := range MaxStrProbeTables {
+		tbl := &in.StrProbeTables[s]
+		if len(tbl.Keys) > 0 {
+			put(offStrProbeKeysPtr+s*8, emuSPKeysBase+uint64(s)*emuStride)
+			put(offStrProbeOccPtr+s*8, emuSPOccBase+uint64(s)*emuStride)
+			put(offStrProbeCap+s*8, uint64(len(tbl.Keys)))
+		}
+		if len(tbl.Arena) > 0 {
+			put(offStrProbeArenaPtr+s*8, emuSPArenaBase+uint64(s)*emuStride)
+			put(offStrProbeArenaLen+s*8, uint64(len(tbl.Arena)))
 		}
 	}
 	put(offSpill, emuSpillBase)
@@ -2147,7 +2211,7 @@ func TestAMD64CoversAllOpsAndSinks(t *testing.T) {
 			if _, err := EmitAMD64FSSTMatch(pat, op == OpColRefFSSTPrefix); err != nil {
 				t.Fatalf("op %s EmitAMD64FSSTMatch failed: %v", m.Name, err)
 			}
-		case OpJSONBGetI64, OpJSONBGetF64:
+		case OpJSONBGetI64, OpJSONBGetF64, OpJSONBHasKey, OpJSONBTypeOf, OpJSONBGetBool, OpJSONBStrEq, OpJSONBStrPrefix:
 			if _, err := vp.EmitAMD64(); err == nil {
 				t.Fatalf("op %s EmitAMD64 unexpectedly succeeded", m.Name)
 			}

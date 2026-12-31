@@ -362,6 +362,62 @@ func (a *x64Asm) emitApplyGroupedMultiAgg(p *Program) error {
 			a.storeIdx8(x64R9, x64RCX, x64RDX)
 			a.patchRel32(doneFirst, len(a.b))
 
+		case AggArgMaxI64, AggArgMinI64:
+			argRowsOff := uint32(offHashAggArgRowsPtr + ai*8)
+			a.getNull(x64RAX, int(agg.ValueNode))
+			a.testRR(x64RAX, x64RAX)
+			skipAgg = a.jccRel32(x64CondNE)
+			a.loadNode(x64RAX, int(agg.ValueNode))
+			a.loadDisp32(x64R9, x64RDI, cntsPtrOff)
+			a.loadIdx8(x64RDX, x64R9, x64RCX)
+			a.testRR(x64RDX, x64RDX)
+			hasVal := a.jccRel32(x64CondNE)
+			// First non-null score for this group.
+			a.loadDisp32(x64R9, x64RDI, valsPtrOff)
+			a.storeIdx8(x64R9, x64RCX, x64RAX)
+			a.loadDisp32(x64R9, x64RDI, cntsPtrOff)
+			a.movImm64(x64RDX, 1)
+			a.storeIdx8(x64R9, x64RCX, x64RDX)
+			a.loadDisp32(x64RAX, x64RDI, offRowBase)
+			a.addRR(x64RAX, x64RSI)
+			a.loadDisp32(x64R9, x64RDI, argRowsOff)
+			a.storeIdx8(x64R9, x64RCX, x64RAX)
+			doneFirst := a.jmpRel32()
+			// Existing group: count++, compare score vs bestScore, tie-break lowest rowID.
+			a.patchRel32(hasVal, len(a.b))
+			a.addImm1(x64RDX)
+			a.storeIdx8(x64R9, x64RCX, x64RDX)
+			a.loadDisp32(x64R9, x64RDI, valsPtrOff)
+			a.loadIdx8(x64RDX, x64R9, x64RCX)
+			a.cmpRR(x64RAX, x64RDX)
+			tieJmp := a.jccRel32(x64CondE)
+			worseCond := uint8(x64CondLE)
+			if agg.Op == AggArgMinI64 {
+				worseCond = x64CondGE
+			}
+			skipWorse := a.jccRel32(worseCond)
+			// Strictly better score: update both val and argRow.
+			a.storeIdx8(x64R9, x64RCX, x64RAX)
+			a.loadDisp32(x64RAX, x64RDI, offRowBase)
+			a.addRR(x64RAX, x64RSI)
+			a.loadDisp32(x64R9, x64RDI, argRowsOff)
+			a.storeIdx8(x64R9, x64RCX, x64RAX)
+			doneBetter := a.jmpRel32()
+			// Tied score: update argRow iff rowID < bestRow.
+			a.patchRel32(tieJmp, len(a.b))
+			a.loadDisp32(x64RAX, x64RDI, offRowBase)
+			a.addRR(x64RAX, x64RSI)
+			a.loadDisp32(x64R9, x64RDI, argRowsOff)
+			a.loadIdx8(x64RDX, x64R9, x64RCX)
+			a.cmpRR(x64RAX, x64RDX)
+			skipTie := a.jccRel32(x64CondGE)
+			a.storeIdx8(x64R9, x64RCX, x64RAX)
+			endPos := len(a.b)
+			a.patchRel32(doneFirst, endPos)
+			a.patchRel32(skipWorse, endPos)
+			a.patchRel32(doneBetter, endPos)
+			a.patchRel32(skipTie, endPos)
+
 		default:
 			return ErrInvalidIR
 		}
@@ -1006,8 +1062,8 @@ func VerifyAMD64HashCode(code []byte) error {
 						inst.kind, inst.dst, inst.isPtrLoad = x64KindLoadArgs, reg, isArgsPtrOffset(disp)
 						if reg == x64RDX {
 							rdxIsCap = disp == offHashCap
-							rdxIsProbeCap = disp >= offProbeSlotCap && disp < offBloomBlocksPtr && disp%8 == 0
-							rdxIsStrViewLen = isStrViewTargetLenOffset(disp)
+							rdxIsProbeCap = isProbeSlotCapOffset(disp)
+							rdxIsStrViewLen = isStrViewTargetLenOffset(disp) || isStrViewArenaLenOffset(disp)
 							rdxIsStrViewBound = false
 						}
 					}

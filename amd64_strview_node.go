@@ -651,3 +651,288 @@ func (a *x64Asm) emitStrView16Cmp(i int, n Node) error {
 	a.patchRel32(endFromOOB, finalPos)
 	return nil
 }
+
+// emitStrViewHashProbe emits a composable OpStrViewHashProbe node on AMD64
+// using only caller-saved GPRs {RAX, RCX, RDX, R9, R10, R11}, temporarily
+// saving/restoring scalar null words R10/R11 and scratch state in
+// args.Spill[MaxOps-8..MaxOps-1]. Leaves RDI, RSI, and R8 untouched.
+func (a *x64Asm) emitStrViewHashProbe(i int, n Node) error {
+	c := uint32(n.Col)
+	t := uint32(n.Imm)
+	if int(c) >= MaxStrViewCols || int(t) >= MaxStrProbeTables {
+		return ErrInvalidIR
+	}
+
+	colPtrOff := uint32(offStrViewColsPtr) + c*8
+	arenaPtrOff := uint32(offStrViewArenaPtr) + c*8
+	arenaLenOff := uint32(offStrViewArenaLen) + c*8
+	nullsPtrOff := uint32(offStrViewNullsPtr) + c*8
+
+	tblKeysOff := uint32(offStrProbeKeysPtr) + t*8
+	tblArenaOff := uint32(offStrProbeArenaPtr) + t*8
+	tblOccOff := uint32(offStrProbeOccPtr) + t*8
+	tblCapOff := uint32(offStrProbeCap) + t*8
+	tblArenaLenOff := uint32(offStrProbeArenaLen) + t*8
+
+	const (
+		saveNullHiOff = uint32((MaxOps - 1) * 8)
+		saveNullLoOff = uint32((MaxOps - 2) * 8)
+		saveTailOff   = uint32((MaxOps - 3) * 8)
+		saveRowLenOff = uint32((MaxOps - 4) * 8)
+		savePackedOff = uint32((MaxOps - 5) * 8)
+		saveSlotOff   = uint32((MaxOps - 6) * 8)
+		saveStepOff   = uint32((MaxOps - 7) * 8)
+		saveTblTOff   = uint32((MaxOps - 8) * 8)
+	)
+
+	// Optional NULL bitmap check before saving R10/R11.
+	a.loadDisp32(x64R9, x64RDI, nullsPtrOff)
+	a.testRR(x64R9, x64R9)
+	noNullPtr := a.jccRel32(x64CondE)
+	a.movRR(x64RCX, x64RSI)
+	a.shrImm(x64RCX, 6)
+	a.loadIdx8(x64RAX, x64R9, x64RCX)
+	a.movRR(x64RCX, x64RSI)
+	a.shrCL(x64RAX)
+	a.movImm64(x64RDX, 1)
+	a.andRR(x64RAX, x64RDX)
+	a.testRR(x64RAX, x64RAX)
+	rowIsNull := a.jccRel32(x64CondNE)
+	a.patchRel32(noNullPtr, len(a.b))
+
+	// Empty probe table -> non-null false (0) without saving R10/R11.
+	a.loadDisp32(x64RDX, x64RDI, tblCapOff)
+	a.testRR(x64RDX, x64RDX)
+	emptyTab := a.jccRel32(x64CondE)
+
+	// Save R10/R11.
+	a.loadDisp32(x64R9, x64RDI, offSpill)
+	a.storeDisp32(x64R9, x64R10, saveNullLoOff)
+	a.storeDisp32(x64R9, x64R11, saveNullHiOff)
+
+	restoreR10R11 := func() {
+		a.loadDisp32(x64R9, x64RDI, offSpill)
+		a.loadDisp32(x64R10, x64R9, saveNullLoOff)
+		a.loadDisp32(x64R11, x64R9, saveNullHiOff)
+	}
+
+	// Load row descriptor: RAX = packedLenPfx, RDX = rowTail.
+	a.loadDisp32(x64R9, x64RDI, colPtrOff)
+	a.movRR(x64RCX, x64RSI)
+	a.shlImm(x64RCX, 1)
+	a.loadIdx8(x64RAX, x64R9, x64RCX)
+	a.addImm1(x64RCX)
+	a.loadIdx8(x64RDX, x64R9, x64RCX)
+	a.loadDisp32(x64R9, x64RDI, offSpill)
+	a.storeDisp32(x64R9, x64RAX, savePackedOff)
+	a.storeDisp32(x64R9, x64RDX, saveTailOff)
+	a.movImm64(x64RCX, 0xFFFFFFFF)
+	a.andRR(x64RCX, x64RAX)
+	a.storeDisp32(x64R9, x64RCX, saveRowLenOff)
+
+	var oobJumps []int
+	a.movImm64(x64RAX, StringView16MaxInline)
+	a.cmpRR(x64RCX, x64RAX)
+	hashLong := a.jccRel32(x64CondA)
+
+	// Inline hash: HashMix64(packed ^ HashMix64(rowTail)).
+	a.movRR(x64RAX, x64RDX)
+	a.emitSplitMix64(x64RAX, x64RCX)
+	a.loadDisp32(x64R9, x64RDI, offSpill)
+	a.loadDisp32(x64RCX, x64R9, savePackedOff)
+	a.xorRR(x64RAX, x64RCX)
+	a.emitSplitMix64(x64RAX, x64RCX)
+	hashDoneShort := a.jmpRel32()
+
+	// Long hash (rowLen > 12): check rowArena bounds, load BE64(arena[rowTail+rowLen-8 : rowTail+rowLen]).
+	a.patchRel32(hashLong, len(a.b))
+	a.loadDisp32(x64RAX, x64RDI, arenaLenOff)
+	a.cmpRR(x64RDX, x64RAX)
+	oobJumps = append(oobJumps, a.jccRel32(x64CondA))
+	a.subRR(x64RAX, x64RDX)
+	a.cmpRR(x64RCX, x64RAX)
+	oobJumps = append(oobJumps, a.jccRel32(x64CondA))
+
+	// Integer offset = rowTail + rowLen - 8 -> RDX, then R9 = arenaPtr + offset.
+	a.addRR(x64RDX, x64RCX)
+	a.movImm64(x64RAX, 8)
+	a.subRR(x64RDX, x64RAX)
+	a.loadDisp32(x64R9, x64RDI, arenaPtrOff)
+	a.addRR(x64R9, x64RDX)
+	a.xorRR(x64R11, x64R11)
+	for k := uint64(0); k < 8; k++ {
+		a.movImm64(x64RDX, int64(k))
+		a.loadZXByteSIB(x64RAX, x64R9, x64RDX)
+		if k > 0 {
+			a.shlImm(x64R11, 8)
+		}
+		a.orRR(x64R11, x64RAX)
+	}
+	a.movRR(x64RAX, x64R11)
+	a.emitSplitMix64(x64RAX, x64RCX)
+	a.loadDisp32(x64R9, x64RDI, offSpill)
+	a.loadDisp32(x64RCX, x64R9, savePackedOff)
+	a.xorRR(x64RAX, x64RCX)
+	a.emitSplitMix64(x64RAX, x64RCX)
+
+	a.patchRel32(hashDoneShort, len(a.b))
+	// slot = hash & (cap - 1), step = 0.
+	a.loadDisp32(x64RDX, x64RDI, tblCapOff)
+	a.movImm64(x64RCX, -1)
+	a.addRR(x64RDX, x64RCX)
+	a.andRR(x64RAX, x64RDX)
+	a.loadDisp32(x64R9, x64RDI, offSpill)
+	a.storeDisp32(x64R9, x64RAX, saveSlotOff)
+	a.xorRR(x64R10, x64R10)
+
+	// Linear probe loop: R10 holds step on entry/back-edge, saved into saveStepOff.
+	probeHead := len(a.b)
+	a.loadDisp32(x64R9, x64RDI, offSpill)
+	a.storeDisp32(x64R9, x64R10, saveStepOff)
+	a.loadDisp32(x64R11, x64R9, saveSlotOff)
+
+	// Check Occupied bit for slot (R11).
+	a.loadDisp32(x64R9, x64RDI, tblOccOff)
+	a.movRR(x64RCX, x64R11)
+	a.shrImm(x64RCX, 6)
+	a.loadIdx8(x64RAX, x64R9, x64RCX)
+	a.movRR(x64RCX, x64R11)
+	a.shrCL(x64RAX)
+	a.movImm64(x64RDX, 1)
+	a.andRR(x64RAX, x64RDX)
+	a.testRR(x64RAX, x64RAX)
+	occEmpty := a.jccRel32(x64CondE)
+
+	// Load table key at slot*2: RAX = tblPacked, RDX = tblTail.
+	a.loadDisp32(x64R9, x64RDI, tblKeysOff)
+	a.movRR(x64RCX, x64R11)
+	a.shlImm(x64RCX, 1)
+	a.loadIdx8(x64RAX, x64R9, x64RCX)
+	a.addImm1(x64RCX)
+	a.loadIdx8(x64RDX, x64R9, x64RCX)
+	a.loadDisp32(x64R9, x64RDI, offSpill)
+	a.storeDisp32(x64R9, x64RDX, saveTblTOff)
+	a.loadDisp32(x64RCX, x64R9, savePackedOff)
+	a.cmpRR(x64RAX, x64RCX)
+	var missSlot []int
+	missSlot = append(missSlot, a.jccRel32(x64CondNE))
+
+	// Inline vs arena key compare.
+	a.loadDisp32(x64RCX, x64R9, saveRowLenOff)
+	a.movImm64(x64RAX, StringView16MaxInline)
+	a.cmpRR(x64RCX, x64RAX)
+	cmpLong := a.jccRel32(x64CondA)
+
+	// Inline: tblTail == rowTail.
+	a.loadDisp32(x64RAX, x64R9, saveTailOff)
+	a.cmpRR(x64RDX, x64RAX)
+	var hitJumps []int
+	hitJumps = append(hitJumps, a.jccRel32(x64CondE))
+	inlineMiss := a.jmpRel32()
+
+	// Arena compare (rowLen > 12, rowArena already bounds-checked).
+	a.patchRel32(cmpLong, len(a.b))
+	a.loadDisp32(x64RAX, x64RDI, tblArenaLenOff)
+	a.cmpRR(x64RDX, x64RAX)
+	missSlot = append(missSlot, a.jccRel32(x64CondA))
+	a.subRR(x64RAX, x64RDX)
+	a.cmpRR(x64RCX, x64RAX)
+	missSlot = append(missSlot, a.jccRel32(x64CondA))
+
+	a.movImm64(x64R10, 4)
+	innerHead := len(a.b)
+	a.loadDisp32(x64R9, x64RDI, offSpill)
+	a.loadDisp32(x64RAX, x64R9, saveRowLenOff)
+	a.cmpRR(x64R10, x64RAX)
+	hitJumps = append(hitJumps, a.jccRel32(x64CondAE))
+
+	a.loadDisp32(x64RCX, x64R9, saveTailOff)
+	a.loadDisp32(x64R9, x64RDI, arenaPtrOff)
+	a.addRR(x64R9, x64RCX)
+	a.loadZXByteSIB(x64RAX, x64R9, x64R10)
+
+	a.loadDisp32(x64R9, x64RDI, offSpill)
+	a.loadDisp32(x64RCX, x64R9, saveTblTOff)
+	a.loadDisp32(x64R9, x64RDI, tblArenaOff)
+	a.addRR(x64R9, x64RCX)
+	a.loadZXByteSIB(x64RCX, x64R9, x64R10)
+	a.cmpRR(x64RAX, x64RCX)
+	missSlot = append(missSlot, a.jccRel32(x64CondNE))
+
+	a.loadDisp32(x64RDX, x64RDI, arenaLenOff)
+	a.addImm1(x64R10)
+	a.cmpRR(x64R10, x64RDX)
+	backInner := a.jccRel32(x64CondB)
+	a.patchRel32(backInner, innerHead)
+	innerHit := a.jmpRel32()
+
+	// Next probe slot (exact verifier-recognized bounded probe loop tail).
+	probeNextPos := len(a.b)
+	a.patchRel32(inlineMiss, probeNextPos)
+	for _, j := range missSlot {
+		a.patchRel32(j, probeNextPos)
+	}
+	a.loadDisp32(x64R9, x64RDI, offSpill)
+	a.loadDisp32(x64RCX, x64R9, saveSlotOff)
+	a.addImm1(x64RCX)
+	a.loadDisp32(x64RDX, x64RDI, tblCapOff)
+	a.movImm64(x64RAX, -1)
+	a.addRR(x64RAX, x64RDX)
+	a.andRR(x64RCX, x64RAX)
+	a.storeDisp32(x64R9, x64RCX, saveSlotOff)
+	a.loadDisp32(x64R10, x64R9, saveStepOff)
+	a.addImm1(x64R10)
+	a.cmpRR(x64R10, x64RDX)
+	backProbe := a.jccRel32(x64CondB)
+	a.patchRel32(backProbe, probeHead)
+
+	// Miss path (empty slot or full table exhaustion).
+	a.patchRel32(occEmpty, len(a.b))
+	restoreR10R11()
+	a.xorRR(x64RAX, x64RAX)
+	a.storeNode(i, x64RAX)
+	endMiss := a.jmpRel32()
+
+	// Hit path.
+	hitPos := len(a.b)
+	a.patchRel32(innerHit, hitPos)
+	for _, j := range hitJumps {
+		a.patchRel32(j, hitPos)
+	}
+	restoreR10R11()
+	a.movImm64(x64RAX, 1)
+	a.storeNode(i, x64RAX)
+	endHit := a.jmpRel32()
+
+	// OOB row arena path (fail-closed NULL).
+	oobPos := len(a.b)
+	for _, j := range oobJumps {
+		a.patchRel32(j, oobPos)
+	}
+	restoreR10R11()
+	a.xorRR(x64RAX, x64RAX)
+	a.storeNode(i, x64RAX)
+	a.movImm64(x64RAX, 1)
+	a.setNullBit(i, x64RAX)
+	endOOB := a.jmpRel32()
+
+	// Empty table path (non-null false, R10/R11 untouched).
+	a.patchRel32(emptyTab, len(a.b))
+	a.xorRR(x64RAX, x64RAX)
+	a.storeNode(i, x64RAX)
+	endEmpty := a.jmpRel32()
+
+	// NULL row path (R10/R11 untouched).
+	a.patchRel32(rowIsNull, len(a.b))
+	a.xorRR(x64RAX, x64RAX)
+	a.storeNode(i, x64RAX)
+	a.movImm64(x64RAX, 1)
+	a.setNullBit(i, x64RAX)
+
+	finalPos := len(a.b)
+	a.patchRel32(endMiss, finalPos)
+	a.patchRel32(endHit, finalPos)
+	a.patchRel32(endOOB, finalPos)
+	a.patchRel32(endEmpty, finalPos)
+	return nil
+}

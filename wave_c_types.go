@@ -240,6 +240,86 @@ func evalJSONBGetF64(col JSONBCol, row int, key []byte) (float64, bool) {
 	return v.Float64()
 }
 
+func evalJSONBHasKey(col JSONBCol, row int, key []byte) bool {
+	if row < 0 || row+1 >= len(col.Offsets) {
+		return false
+	}
+	start, end := int(col.Offsets[row]), int(col.Offsets[row+1])
+	if start < 0 || end < start || end > len(col.Data) {
+		return false
+	}
+	_, ok := jsonbLookupInline(col.Data[start:end], key)
+	return ok
+}
+
+func evalJSONBTypeOf(col JSONBCol, row int, key []byte) int64 {
+	if row < 0 || row+1 >= len(col.Offsets) {
+		return JSONBTypeMissing
+	}
+	start, end := int(col.Offsets[row]), int(col.Offsets[row+1])
+	if start < 0 || end < start || end > len(col.Data) {
+		return JSONBTypeMissing
+	}
+	sub, ok := jsonbLookupInline(col.Data[start:end], key)
+	if !ok {
+		return JSONBTypeMissing
+	}
+	return jsonbDecodeTypeOfInline(sub)
+}
+
+func evalJSONBGetBool(col JSONBCol, row int, key []byte) (int64, bool) {
+	if row < 0 || row+1 >= len(col.Offsets) {
+		return 0, false
+	}
+	start, end := int(col.Offsets[row]), int(col.Offsets[row+1])
+	if start < 0 || end < start || end > len(col.Data) {
+		return 0, false
+	}
+	sub, ok := jsonbLookupInline(col.Data[start:end], key)
+	if !ok {
+		return 0, false
+	}
+	return jsonbDecodeBoolInline(sub)
+}
+
+func evalJSONBStrEq(col JSONBCol, row int, key, target []byte) (match bool, ok bool) {
+	if row < 0 || row+1 >= len(col.Offsets) {
+		return false, false
+	}
+	start, end := int(col.Offsets[row]), int(col.Offsets[row+1])
+	if start < 0 || end < start || end > len(col.Data) {
+		return false, false
+	}
+	sub, found := jsonbLookupInline(col.Data[start:end], key)
+	if !found {
+		return false, false
+	}
+	s, isStr := jsonbDecodeStrInline(sub)
+	if !isStr {
+		return false, false
+	}
+	return bytes.Equal(s, target), true
+}
+
+func evalJSONBStrPrefix(col JSONBCol, row int, key, target []byte) (match bool, ok bool) {
+	if row < 0 || row+1 >= len(col.Offsets) {
+		return false, false
+	}
+	start, end := int(col.Offsets[row]), int(col.Offsets[row+1])
+	if start < 0 || end < start || end > len(col.Data) {
+		return false, false
+	}
+	sub, found := jsonbLookupInline(col.Data[start:end], key)
+	if !found {
+		return false, false
+	}
+	s, isStr := jsonbDecodeStrInline(sub)
+	if !isStr {
+		return false, false
+	}
+	return bytes.HasPrefix(s, target), true
+}
+
 // evalJSONBGetStrView16 extracts key as a German string StringView16. Short
 // strings (<= 12 bytes) are inlined directly with zero arena dependency.
 func evalJSONBGetStrView16(col JSONBCol, row int, key []byte) (StringView16, bool) {

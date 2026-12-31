@@ -325,7 +325,10 @@ func buildTopKSubProgs(scoreProg *Program, isF64, minMode, tieBreak bool, paramS
 	fRoot := int(fCmpIdx)
 	if origFilt >= 0 {
 		fRoot = len(fNodes)
-		fNodes = append(fNodes, Binary(OpAnd, origFilt, fCmpIdx))
+		// Place the cheap numeric cutoff comparison as the LEFT (first) conjunct
+		// so short-circuiting skips expensive string/probe predicates when a row
+		// cannot enter the heap.
+		fNodes = append(fNodes, Binary(OpAnd, fCmpIdx, origFilt))
 	}
 	filtProg = Program{
 		Nodes:      fNodes,
@@ -350,7 +353,8 @@ func buildTopKSubProgs(scoreProg *Program, isF64, minMode, tieBreak bool, paramS
 	pRoot := int(pCmpIdx)
 	if origFilt >= 0 {
 		pRoot = len(pNodes)
-		pNodes = append(pNodes, Binary(OpAnd, origFilt, pCmpIdx))
+		// Keep cutoff comparison as the LEFT (first) conjunct for parity with filtProg.
+		pNodes = append(pNodes, Binary(OpAnd, pCmpIdx, origFilt))
 	}
 	pruneProg = Program{
 		Nodes:      pNodes,
@@ -421,6 +425,10 @@ func sliceEvalMorsel(in *EvalInput, mIn *EvalInput, start, mLen, numCols int, sc
 		if len(in.F64Cols[c]) >= end {
 			mIn.F64Cols[c] = in.F64Cols[c][start:end]
 		}
+		// CompressedCols are byte-packed with bit widths in {2,4,8,16,32}; callers
+		// using stripe-aligned morsels (start%8==0) with width metadata must slice
+		// CompressedCols at (start*width)>>3. When sliceEvalMorsel is called without
+		// per-column width metadata, keep the original slice untouched.
 		nl, err := sliceNullBitmap(in.ColNulls[c], &sc.nullBuf[c], &sc.shiftNull[c], wordStart, wordsNeeded, bitOff)
 		if err != nil {
 			return err

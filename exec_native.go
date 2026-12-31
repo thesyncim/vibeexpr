@@ -1403,6 +1403,12 @@ func init() {
 		unsafe.Offsetof(a.StrViewTargetLen) != offStrViewTargetLen ||
 		unsafe.Offsetof(a.StrViewTargetPrefix) != offStrViewTargetPrefix ||
 		unsafe.Offsetof(a.StrViewTargetTail) != offStrViewTargetTail ||
+		unsafe.Offsetof(a.StrProbeKeysPtr) != offStrProbeKeysPtr ||
+		unsafe.Offsetof(a.StrProbeArenaPtr) != offStrProbeArenaPtr ||
+		unsafe.Offsetof(a.StrProbeOccPtr) != offStrProbeOccPtr ||
+		unsafe.Offsetof(a.StrProbeCap) != offStrProbeCap ||
+		unsafe.Offsetof(a.StrProbeArenaLen) != offStrProbeArenaLen ||
+		unsafe.Offsetof(a.HashAggArgRowsPtr) != offHashAggArgRowsPtr ||
 		unsafe.Sizeof(a) != batchArgsSize {
 		panic("exprjit: batchArgs ABI offset mismatch")
 	}
@@ -1707,6 +1713,23 @@ func evalNativeCore(entry *execEntry, vp *VerifiedProgram, in *EvalInput, res *E
 			}
 		}
 	}
+	if vp.StrProbeSlotMask != 0 {
+		for s := range MaxStrProbeTables {
+			if (vp.StrProbeSlotMask & (1 << uint8(s))) == 0 {
+				continue
+			}
+			tbl := &in.StrProbeTables[s]
+			if len(tbl.Keys) > 0 {
+				args.StrProbeKeysPtr[s] = uintptr(unsafe.Pointer(&tbl.Keys[0]))
+				args.StrProbeOccPtr[s] = uintptr(unsafe.Pointer(&tbl.Occupied[0]))
+				args.StrProbeCap[s] = uint64(len(tbl.Keys))
+			}
+			if len(tbl.Arena) > 0 {
+				args.StrProbeArenaPtr[s] = uintptr(unsafe.Pointer(&tbl.Arena[0]))
+				args.StrProbeArenaLen[s] = uint64(len(tbl.Arena))
+			}
+		}
+	}
 	if vp.BitsetSlotMask != 0 {
 		for s := range MaxBitsets {
 			if (vp.BitsetSlotMask&(1<<uint8(s))) != 0 && len(in.Bitsets[s]) > 0 {
@@ -1759,6 +1782,9 @@ func evalNativeCore(entry *execEntry, vp *VerifiedProgram, in *EvalInput, res *E
 			}
 			if len(in.HashAggCounts[ai]) > 0 {
 				args.HashAggCountsPtr[ai] = uintptr(unsafe.Pointer(&in.HashAggCounts[ai][0]))
+			}
+			if len(in.HashAggArgRows[ai]) > 0 {
+				args.HashAggArgRowsPtr[ai] = uintptr(unsafe.Pointer(&in.HashAggArgRows[ai][0]))
 			}
 		}
 	}

@@ -42,8 +42,8 @@ func TestAllBackendsCoverAllOpsAndSinks(t *testing.T) {
 			if _, err := EmitAMD64FSSTMatch(pat, op == OpColRefFSSTPrefix); err != nil {
 				t.Fatalf("op %s EmitAMD64FSSTMatch failed: %v", m.Name, err)
 			}
-		case OpJSONBGetI64, OpJSONBGetF64:
-			// JSONB key lookup runs via zero-alloc EvalJSONBGet{I64,F64}Batch / EvalInterpreted.
+		case OpJSONBGetI64, OpJSONBGetF64, OpJSONBHasKey, OpJSONBTypeOf, OpJSONBGetBool, OpJSONBStrEq, OpJSONBStrPrefix:
+			// JSONB key lookup runs via zero-alloc EvalJSONB*Batch / EvalInterpreted.
 			if _, _, err := vp.EmitARM64(); err == nil {
 				t.Fatalf("op %s EmitARM64 unexpectedly succeeded", m.Name)
 			}
@@ -253,6 +253,9 @@ func buildCanonicalOpProgram(op Op) *Program {
 	case OpStrView16Cmp:
 		nodes = append(nodes, StrView16Cmp(0, StrOpEq, 0))
 		opIdx = 0
+	case OpStrViewHashProbe:
+		nodes = append(nodes, StrViewHashProbe(0, 0))
+		opIdx = 0
 	case OpConstI64:
 		nodes = append(nodes, ConstI64(7))
 		opIdx = 0
@@ -278,7 +281,7 @@ func buildCanonicalOpProgram(op Op) *Program {
 		a := getI64(0)
 		nodes = append(nodes, BitsetSlot(3, a))
 		opIdx = len(nodes) - 1
-	case OpColRefFSSTEq, OpColRefFSSTPrefix, OpJSONBGetI64, OpJSONBGetF64, OpColRefRLE, OpColRefByteSlice:
+	case OpColRefFSSTEq, OpColRefFSSTPrefix, OpJSONBGetI64, OpJSONBGetF64, OpJSONBHasKey, OpJSONBTypeOf, OpJSONBGetBool, OpJSONBStrEq, OpJSONBStrPrefix, OpColRefRLE, OpColRefByteSlice:
 		nodes = append(nodes, Node{Op: op, Col: 0, A: -1, B: -1, C: -1, Imm: 0})
 		opIdx = len(nodes) - 1
 	case OpSelect:

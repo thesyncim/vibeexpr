@@ -405,7 +405,38 @@ func (vp *VerifiedProgram) EmitARM64() ([]uint32, []byte, error) {
 		return vp.EmitARM64StarJoin()
 	}
 	var a a64Scalar
-	a.allocate(p)
+	var orderBuf [MaxOps]int
+	var inLeft [MaxOps]bool
+	hasLeft := false
+	leftIdx := -1
+	orderLen := len(p.Nodes)
+	if (p.Sink == SinkFilterIndices || p.Sink == SinkFilterBitmask || p.Sink == SinkCount) &&
+		p.FilterNode >= 0 && p.Nodes[p.FilterNode].Op == OpAnd {
+		leftIdx = int(p.Nodes[p.FilterNode].A)
+		leftProg := Program{Nodes: p.Nodes, FilterNode: leftIdx}
+		inLeft, hasLeft = filterReachableMask(&leftProg)
+		if hasLeft {
+			k := 0
+			for i := range p.Nodes {
+				if inLeft[i] {
+					orderBuf[k] = i
+					k++
+				}
+			}
+			for i := range p.Nodes {
+				if !inLeft[i] {
+					orderBuf[k] = i
+					k++
+				}
+			}
+		}
+	}
+	if !hasLeft {
+		for i := range p.Nodes {
+			orderBuf[i] = i
+		}
+	}
+	a.allocateOrder(p, orderBuf[:orderLen])
 	// Prologue: load rowCount; if rowCount == 0 return immediately.
 	a.ldrOff(a64Count, a64Args, offRowCount)
 	earlyRet := a.pos()
@@ -416,12 +447,49 @@ func (vp *VerifiedProgram) EmitARM64() ([]uint32, []byte, error) {
 	a.movZ(a64NullLo, 0, 0)
 	a.movZ(a64NullHi, 0, 0)
 
-	for i, n := range p.Nodes {
-		if err := a.emitNode(i, n); err != nil {
-			return nil, nil, err
+	skipLeftNull, skipLeftFalse := -1, -1
+	if hasLeft {
+		for _, idx := range orderBuf[:orderLen] {
+			if !inLeft[idx] {
+				break
+			}
+			if err := a.emitNode(idx, p.Nodes[idx]); err != nil {
+				return nil, nil, err
+			}
+		}
+		a.getNull(a64TmpA, leftIdx)
+		skipLeftNull = a.pos()
+		a.cbnz(a64TmpA, 0)
+		rl := a.loadVal(leftIdx, a64TmpA)
+		skipLeftFalse = a.pos()
+		a.cbz(rl, 0)
+		for _, idx := range orderBuf[:orderLen] {
+			if inLeft[idx] {
+				continue
+			}
+			if err := a.emitNode(idx, p.Nodes[idx]); err != nil {
+				return nil, nil, err
+			}
+		}
+	} else {
+		for i, n := range p.Nodes {
+			if err := a.emitNode(i, n); err != nil {
+				return nil, nil, err
+			}
 		}
 	}
 	a.emitSink(p)
+
+	if skipLeftNull >= 0 || skipLeftFalse >= 0 {
+		nextRow := a.pos()
+		if skipLeftNull >= 0 {
+			a.patchCBNZ(skipLeftNull, a64TmpA, nextRow)
+		}
+		if skipLeftFalse >= 0 {
+			// Patch using the register stored in the CBZ instruction itself.
+			a.patchCBZ(skipLeftFalse, a.words[skipLeftFalse]&31, nextRow)
+		}
+	}
 
 	// Loop tail: strict advance ADD X1, X1, #1; CMP X1, X2; B.LT loopHead.
 	a.addImm(a64Row, a64Row, 1)
@@ -443,53 +511,67 @@ type a64Scalar struct {
 }
 
 func (a *a64Scalar) allocate(p *Program) {
+	var order [MaxOps]int
+	for i := range p.Nodes {
+		order[i] = i
+	}
+	a.allocateOrder(p, order[:len(p.Nodes)])
+}
+
+func (a *a64Scalar) allocateOrder(p *Program, order []int) {
 	nodes := p.Nodes
 
-	// Assign register slots X8..X15 to nodes via simple linear scan; excess spill.
-	var lastUse [MaxOps]int
-	for i := range nodes {
-		lastUse[i] = i
+	// Assign register slots X8..X15 to nodes along actual emission order; excess spill.
+	var posOf [MaxOps]int
+	for step, idx := range order {
+		posOf[idx] = step
 	}
-	for i, n := range nodes {
-		if n.A >= 0 && lastUse[n.A] < i {
-			lastUse[n.A] = i
+	var lastUse [MaxOps]int
+	for step, idx := range order {
+		lastUse[idx] = step
+	}
+	for _, idx := range order {
+		n := nodes[idx]
+		step := posOf[idx]
+		if n.A >= 0 && lastUse[n.A] < step {
+			lastUse[n.A] = step
 		}
-		if n.B >= 0 && lastUse[n.B] < i {
-			lastUse[n.B] = i
+		if n.B >= 0 && lastUse[n.B] < step {
+			lastUse[n.B] = step
 		}
-		if n.C >= 0 && lastUse[n.C] < i {
-			lastUse[n.C] = i
+		if n.C >= 0 && lastUse[n.C] < step {
+			lastUse[n.C] = step
 		}
 	}
 	if p.FilterNode >= 0 {
-		lastUse[p.FilterNode] = len(nodes)
+		lastUse[p.FilterNode] = len(order)
 	}
 	if p.ValueNode >= 0 {
-		lastUse[p.ValueNode] = len(nodes)
+		lastUse[p.ValueNode] = len(order)
 	}
 	var freeMask uint8 = 0xFF
 	regOwner := [a64ValCount]int{-1, -1, -1, -1, -1, -1, -1, -1}
 	spillSlot := 0
-	for i := range nodes {
-		// Free regs whose last use was strictly before i (and allocate for i).
+	for step, idx := range order {
+		// Free regs whose last use was strictly before step (and allocate for idx).
 		for r := range a64ValCount {
-			if owner := regOwner[r]; owner >= 0 && lastUse[owner] < i {
+			if owner := regOwner[r]; owner >= 0 && lastUse[owner] < step {
 				regOwner[r] = -1
 				freeMask |= 1 << r
 			}
 		}
-		a.loc[i] = -1
+		a.loc[idx] = -1
 		for r := range a64ValCount {
 			if freeMask&(1<<r) != 0 {
 				freeMask &^= 1 << r
-				regOwner[r] = i
-				a.loc[i] = int8(r)
+				regOwner[r] = idx
+				a.loc[idx] = int8(r)
 				break
 			}
 		}
-		if a.loc[i] < 0 {
+		if a.loc[idx] < 0 {
 			spillSlot++
-			a.loc[i] = -int8(spillSlot)
+			a.loc[idx] = -int8(spillSlot)
 		}
 	}
 }

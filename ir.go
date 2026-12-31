@@ -22,6 +22,9 @@ const (
 	// MaxStrViewCols bounds the number of composable German-style string column
 	// and target slots referenced by OpStrView16Cmp inside Program.
 	MaxStrViewCols = 8
+	// MaxStrProbeTables bounds the number of read-only string hash-set slots
+	// referenced by OpStrViewHashProbe inside Program.
+	MaxStrProbeTables = 4
 	// MaxParams bounds the number of runtime scalar parameter slots per program.
 	MaxParams = 16
 	// MaxAggs bounds the number of fused aggregates in a SinkMultiAgg program.
@@ -169,9 +172,15 @@ const (
 	OpColRefFSSTPrefix    // zero-decompression FSST prefix match (Col=slot, Imm=pattern slot)
 	OpJSONBGetI64         // native binary JSONB field extract as int64 (Col=doc slot, Imm=key slot)
 	OpJSONBGetF64         // native binary JSONB field extract as float64 (Col=doc slot, Imm=key slot)
+	OpJSONBHasKey         // native binary JSONB key existence check -> bool (Col=doc slot, Imm=key slot)
+	OpJSONBTypeOf         // native binary JSONB value kind -> int64 0..6 (Col=doc slot, Imm=key slot)
+	OpJSONBGetBool        // native binary JSONB bool extract -> int64 0/1 (Col=doc slot, Imm=key slot)
+	OpJSONBStrEq          // native binary JSONB string equality -> bool (Col=doc slot, Imm=key slot, Mask=target slot)
+	OpJSONBStrPrefix      // native binary JSONB string prefix -> bool (Col=doc slot, Imm=key slot, Mask=target slot)
 	OpColRefRLE           // run-length encoded int64 column (Col=rle slot)
 	OpColRefByteSlice     // vertical MSB-first 64-bit ByteSlice column (Col=byteslice slot)
 	OpStrView16Cmp        // composable 16-byte German-style string comparison (Col=col slot, Mask=StrView16Op, Imm=target slot)
+	OpStrViewHashProbe    // composable read-only string hash-set membership probe (Col=strview col slot, Imm=probe table slot)
 	opMax
 )
 
@@ -316,9 +325,15 @@ var opMeta = [opMax]OpMeta{
 	OpColRefFSSTPrefix:    {Name: "ColRefFSSTPrefix", Arity: 0, RetType: TypeBool, Pure: true, NullRule: NullSpecial},
 	OpJSONBGetI64:         {Name: "JSONBGetI64", Arity: 0, RetType: TypeInt64, Pure: true, NullRule: NullSpecial},
 	OpJSONBGetF64:         {Name: "JSONBGetF64", Arity: 0, RetType: TypeFloat64, Pure: true, NullRule: NullSpecial, FPEligible: true},
+	OpJSONBHasKey:         {Name: "JSONBHasKey", Arity: 0, RetType: TypeBool, Pure: true, NullRule: NullSpecial},
+	OpJSONBTypeOf:         {Name: "JSONBTypeOf", Arity: 0, RetType: TypeInt64, Pure: true, NullRule: NullSpecial},
+	OpJSONBGetBool:        {Name: "JSONBGetBool", Arity: 0, RetType: TypeInt64, Pure: true, NullRule: NullSpecial},
+	OpJSONBStrEq:          {Name: "JSONBStrEq", Arity: 0, RetType: TypeBool, Pure: true, NullRule: NullSpecial},
+	OpJSONBStrPrefix:      {Name: "JSONBStrPrefix", Arity: 0, RetType: TypeBool, Pure: true, NullRule: NullSpecial},
 	OpColRefRLE:           {Name: "ColRefRLE", Arity: 0, RetType: TypeInt64, Pure: true, NullRule: NullSpecial},
 	OpColRefByteSlice:     {Name: "ColRefByteSlice", Arity: 0, RetType: TypeInt64, Pure: true, NullRule: NullSpecial},
 	OpStrView16Cmp:        {Name: "StrView16Cmp", Arity: 0, RetType: TypeBool, Pure: true, NullRule: NullSpecial},
+	OpStrViewHashProbe:    {Name: "StrViewHashProbe", Arity: 0, RetType: TypeBool, Pure: true, NullRule: NullSpecial},
 }
 
 var sinkMeta = [sinkMax]SinkMeta{
@@ -356,6 +371,8 @@ const (
 	AggSumF64
 	AggMinF64
 	AggMaxF64
+	AggArgMaxI64 // winning (bestScore, bestRowIdx) per group in SinkHashGroupMultiAgg / SinkGroupMultiAgg (lowest rowIdx breaks ties)
+	AggArgMinI64 // winning (bestScore, bestRowIdx) per group in SinkHashGroupMultiAgg / SinkGroupMultiAgg (lowest rowIdx breaks ties)
 )
 
 // AggSpec specifies one aggregate output computed in a single SinkMultiAgg pass.
@@ -464,6 +481,7 @@ type EvalInput struct {
 	HashTouched       []uint32                 // optional touched-slot indices for O(groups) clearing
 	HashAggVals       [MaxAggs][]int64         // per-agg values (f64 bits for F64 aggs) for SinkHashGroupMultiAgg / SinkGroupMultiAgg
 	HashAggCounts     [MaxAggs][]uint64        // per-agg non-null counts (0 = unset) for SinkHashGroupMultiAgg / SinkGroupMultiAgg
+	HashAggArgRows    [MaxAggs][]int64         // winning global row index per group for AggArgMaxI64 / AggArgMinI64
 	OutI64            []int64                  // output column for SinkProjectI64 (len >= RowCount)
 	OutF64            []float64                // output column for SinkProjectF64 (len >= RowCount)
 	OutNulls          []uint64                 // optional LSB-first null bitmap for SinkProjectI64/F64
@@ -474,7 +492,8 @@ type EvalInput struct {
 	FSSTCols          [MaxFSSTCols]FSSTCol     // borrowed FSST compressed string columns
 	FSSTPatterns      [MaxFSSTCols]FSSTPattern // precompiled FSST literal/prefix patterns
 	JSONBCols         [MaxJSONBCols]JSONBCol   // borrowed vibeexpr/jsonb binary document columns
-	JSONBKeys         [MaxJSONBCols][]byte     // object field keys indexed by OpJSONBGet*.Imm
+	JSONBKeys         [MaxJSONBCols][]byte     // object field keys indexed by OpJSONB*.Imm
+	JSONBTargets      [MaxJSONBCols][]byte     // target string bytes indexed by OpJSONBStr{Eq,Prefix}.Mask
 	RLECols           [MaxRLECols]RLECol       // borrowed RLE-encoded int64 columns
 	ByteSliceCols     [MaxByteSliceCols]ByteSliceCol
 	RadixBits         uint8     // partition count = 1 << RadixBits (1..8)
@@ -489,6 +508,17 @@ type EvalInput struct {
 	StrViewArenas  [MaxStrViewCols][]byte
 	StrViewNulls   [MaxStrViewCols][]uint64
 	StrViewTargets [MaxStrViewCols][]byte
+	// Read-only power-of-2 string hash sets probed by OpStrViewHashProbe.
+	StrProbeTables [MaxStrProbeTables]StrProbeTable
+}
+
+// StrProbeTable is a read-only power-of-2 open-addressed hash table of
+// StringView16 entries used by OpStrViewHashProbe for O(1) string/UUID
+// membership probes (IN / = ANY) with zero warm allocations.
+type StrProbeTable struct {
+	Keys     []StringView16 // length must be 0 or a power of 2
+	Arena    []byte         // backing bytes for entries with Len > StringView16MaxInline
+	Occupied []uint64       // occupancy bitset (1 bit/slot, len >= (len(Keys)+63)>>6)
 }
 
 // EvalResult receives scalar aggregate outputs or written index count.
@@ -513,72 +543,78 @@ type EvalResult struct {
 // batchArgs matches the fixed ABI layout shared by emit_arm64.go, emit_amd64.go,
 // and exec_unix.go. Every field is 8-byte aligned and contains zero Go pointers.
 type batchArgs struct {
-	RowCount            uint64                  // offset 0
-	RowBase             uint64                  // offset 8
-	Cols                [MaxCols]uintptr        // offset 16 (256 B)
-	ColNulls            [MaxCols]uintptr        // offset 272 (256 B)
-	OutCount            uint64                  // offset 528
-	OutSum              int64                   // offset 536
-	OutMin              int64                   // offset 544
-	OutMax              int64                   // offset 552
-	OutIndices          uintptr                 // offset 560
-	GroupSums           uintptr                 // offset 568
-	GroupCounts         uintptr                 // offset 576
-	MaxGroups           uint64                  // offset 584
-	Spill               uintptr                 // offset 592
-	NullFlagPtr         uintptr                 // offset 600 (unused when bitmask)
-	ColHasNull          uint64                  // offset 608 (bit c = 1 iff ColNulls[c] != 0)
-	HasMin              uint64                  // offset 616 (1 iff OutMin/OutMax initialized)
-	GroupMins           uintptr                 // offset 624
-	GroupMaxs           uintptr                 // offset 632
-	BitsetPtr           uintptr                 // offset 640 (read-only semi-join bitmap)
-	BitsetBits          uint64                  // offset 648 (bounds limit in bits)
-	F64Cols             [MaxCols]uintptr        // offset 656 (256 B)
-	HashKeysPtr         uintptr                 // offset 912 (SinkHashGroupSum)
-	HashSumsPtr         uintptr                 // offset 920 (SinkHashGroupSum)
-	HashCountsPtr       uintptr                 // offset 928 (SinkHashGroupSum)
-	HashCap             uint64                  // offset 936 (power of 2)
-	HashOverflow        uint64                  // offset 944 (1 if table full)
-	OutI64Ptr           uintptr                 // offset 952 (SinkProjectI64)
-	OutF64Ptr           uintptr                 // offset 960 (SinkProjectF64)
-	OutNullsPtr         uintptr                 // offset 968 (optional SinkProjectI64/F64 null bitmap)
-	OutBitmaskPtr       uintptr                 // offset 976 (SinkFilterBitmask)
-	BitsetSlotsPtr      [MaxBitsets]uintptr     // offset 984 (64 B, OpBitsetSlot)
-	BitsetSlotsBits     [MaxBitsets]uint64      // offset 1048 (64 B, OpBitsetSlot)
-	Params              [MaxParams]uint64       // offset 1112 (128 B, OpParamI64/OpParamF64)
-	HashGroups          uint64                  // offset 1240 (incremental distinct group count)
-	HashTouchedPtr      uintptr                 // offset 1248 (optional []uint32 touched-slot log)
-	HashTouchedLen      uint64                  // offset 1256
-	HashTouchedCap      uint64                  // offset 1264
-	HashMinsPtr         uintptr                 // offset 1272 (SinkHashGroupMinMaxSumCount)
-	HashMaxsPtr         uintptr                 // offset 1280 (SinkHashGroupMinMaxSumCount)
-	MultiAggOutPtr      uintptr                 // offset 1288 ([MaxAggs]multiAggSlot)
-	HashKeys2Ptr        uintptr                 // offset 1296 (optional 2nd key column when HasGroupCol2)
-	HashAggValsPtr      [MaxAggs]uintptr        // offset 1304 (128 B, per-agg values for grouped multi-agg)
-	HashAggCountsPtr    [MaxAggs]uintptr        // offset 1432 (128 B, per-agg counts for grouped multi-agg)
-	CompressedCols      [MaxCols]uintptr        // offset 1560 (256 B, OpColRefBitPacked/ZigZagW/FOR)
-	ProbeKeysPtr        uintptr                 // offset 1816 (OpHashProbe*)
-	ProbeValsPtr        uintptr                 // offset 1824 (OpHashProbeI64)
-	ProbeOccupiedPtr    uintptr                 // offset 1832 (OpHashProbe*)
-	ProbeCap            uint64                  // offset 1840 (power of 2, scalar — NOT a pointer!)
-	ProbeSlotKeysPtr    [MaxProbeTables]uintptr // offset 1848 (32 B, OpHashProbeSlot*)
-	ProbeSlotValsPtr    [MaxProbeTables]uintptr // offset 1880 (32 B, OpHashProbeSlotI64)
-	ProbeSlotOccPtr     [MaxProbeTables]uintptr // offset 1912 (32 B, OpHashProbeSlot*)
-	ProbeSlotCap        [MaxProbeTables]uint64  // offset 1944 (32 B, power of 2, scalar — NOT pointers!)
-	BloomBlocksPtr      [MaxBlooms]uintptr      // offset 1976 (32 B, OpBloomProbe)
-	BloomBlockMask      [MaxBlooms]uint64       // offset 2008 (32 B, scalar — NOT pointers!)
-	ALPScale            [MaxCols]uint64         // offset 2040 (256 B, float64 bits, scalar — NOT pointers!)
-	ALPExcBitmapPtr     [MaxCols]uintptr        // offset 2296 (256 B, OpColRefALP)
-	ALPExcValsPtr       [MaxCols]uintptr        // offset 2552 (256 B, OpColRefALP)
-	CompressedBase      [MaxCols]int64          // offset 2808 (256 B, scalar — NOT pointers!)
-	StrViewColsPtr      [MaxStrViewCols]uintptr // offset 3064 (64 B, OpStrView16Cmp)
-	StrViewArenaPtr     [MaxStrViewCols]uintptr // offset 3128 (64 B, OpStrView16Cmp)
-	StrViewNullsPtr     [MaxStrViewCols]uintptr // offset 3192 (64 B, OpStrView16Cmp)
-	StrViewTargetPtr    [MaxStrViewCols]uintptr // offset 3256 (64 B, OpStrView16Cmp)
-	StrViewArenaLen     [MaxStrViewCols]uint64  // offset 3320 (64 B, scalar — NOT pointers!)
-	StrViewTargetLen    [MaxStrViewCols]uint64  // offset 3384 (64 B, scalar — NOT pointers!)
-	StrViewTargetPrefix [MaxStrViewCols]uint64  // offset 3448 (64 B, uint32 BE zero-extended, scalar)
-	StrViewTargetTail   [MaxStrViewCols]uint64  // offset 3512 (64 B, bytes 4..11 BE, scalar)
+	RowCount            uint64                     // offset 0
+	RowBase             uint64                     // offset 8
+	Cols                [MaxCols]uintptr           // offset 16 (256 B)
+	ColNulls            [MaxCols]uintptr           // offset 272 (256 B)
+	OutCount            uint64                     // offset 528
+	OutSum              int64                      // offset 536
+	OutMin              int64                      // offset 544
+	OutMax              int64                      // offset 552
+	OutIndices          uintptr                    // offset 560
+	GroupSums           uintptr                    // offset 568
+	GroupCounts         uintptr                    // offset 576
+	MaxGroups           uint64                     // offset 584
+	Spill               uintptr                    // offset 592
+	NullFlagPtr         uintptr                    // offset 600 (unused when bitmask)
+	ColHasNull          uint64                     // offset 608 (bit c = 1 iff ColNulls[c] != 0)
+	HasMin              uint64                     // offset 616 (1 iff OutMin/OutMax initialized)
+	GroupMins           uintptr                    // offset 624
+	GroupMaxs           uintptr                    // offset 632
+	BitsetPtr           uintptr                    // offset 640 (read-only semi-join bitmap)
+	BitsetBits          uint64                     // offset 648 (bounds limit in bits)
+	F64Cols             [MaxCols]uintptr           // offset 656 (256 B)
+	HashKeysPtr         uintptr                    // offset 912 (SinkHashGroupSum)
+	HashSumsPtr         uintptr                    // offset 920 (SinkHashGroupSum)
+	HashCountsPtr       uintptr                    // offset 928 (SinkHashGroupSum)
+	HashCap             uint64                     // offset 936 (power of 2)
+	HashOverflow        uint64                     // offset 944 (1 if table full)
+	OutI64Ptr           uintptr                    // offset 952 (SinkProjectI64)
+	OutF64Ptr           uintptr                    // offset 960 (SinkProjectF64)
+	OutNullsPtr         uintptr                    // offset 968 (optional SinkProjectI64/F64 null bitmap)
+	OutBitmaskPtr       uintptr                    // offset 976 (SinkFilterBitmask)
+	BitsetSlotsPtr      [MaxBitsets]uintptr        // offset 984 (64 B, OpBitsetSlot)
+	BitsetSlotsBits     [MaxBitsets]uint64         // offset 1048 (64 B, OpBitsetSlot)
+	Params              [MaxParams]uint64          // offset 1112 (128 B, OpParamI64/OpParamF64)
+	HashGroups          uint64                     // offset 1240 (incremental distinct group count)
+	HashTouchedPtr      uintptr                    // offset 1248 (optional []uint32 touched-slot log)
+	HashTouchedLen      uint64                     // offset 1256
+	HashTouchedCap      uint64                     // offset 1264
+	HashMinsPtr         uintptr                    // offset 1272 (SinkHashGroupMinMaxSumCount)
+	HashMaxsPtr         uintptr                    // offset 1280 (SinkHashGroupMinMaxSumCount)
+	MultiAggOutPtr      uintptr                    // offset 1288 ([MaxAggs]multiAggSlot)
+	HashKeys2Ptr        uintptr                    // offset 1296 (optional 2nd key column when HasGroupCol2)
+	HashAggValsPtr      [MaxAggs]uintptr           // offset 1304 (128 B, per-agg values for grouped multi-agg)
+	HashAggCountsPtr    [MaxAggs]uintptr           // offset 1432 (128 B, per-agg counts for grouped multi-agg)
+	CompressedCols      [MaxCols]uintptr           // offset 1560 (256 B, OpColRefBitPacked/ZigZagW/FOR)
+	ProbeKeysPtr        uintptr                    // offset 1816 (OpHashProbe*)
+	ProbeValsPtr        uintptr                    // offset 1824 (OpHashProbeI64)
+	ProbeOccupiedPtr    uintptr                    // offset 1832 (OpHashProbe*)
+	ProbeCap            uint64                     // offset 1840 (power of 2, scalar — NOT a pointer!)
+	ProbeSlotKeysPtr    [MaxProbeTables]uintptr    // offset 1848 (32 B, OpHashProbeSlot*)
+	ProbeSlotValsPtr    [MaxProbeTables]uintptr    // offset 1880 (32 B, OpHashProbeSlotI64)
+	ProbeSlotOccPtr     [MaxProbeTables]uintptr    // offset 1912 (32 B, OpHashProbeSlot*)
+	ProbeSlotCap        [MaxProbeTables]uint64     // offset 1944 (32 B, power of 2, scalar — NOT pointers!)
+	BloomBlocksPtr      [MaxBlooms]uintptr         // offset 1976 (32 B, OpBloomProbe)
+	BloomBlockMask      [MaxBlooms]uint64          // offset 2008 (32 B, scalar — NOT pointers!)
+	ALPScale            [MaxCols]uint64            // offset 2040 (256 B, float64 bits, scalar — NOT pointers!)
+	ALPExcBitmapPtr     [MaxCols]uintptr           // offset 2296 (256 B, OpColRefALP)
+	ALPExcValsPtr       [MaxCols]uintptr           // offset 2552 (256 B, OpColRefALP)
+	CompressedBase      [MaxCols]int64             // offset 2808 (256 B, scalar — NOT pointers!)
+	StrViewColsPtr      [MaxStrViewCols]uintptr    // offset 3064 (64 B, OpStrView16Cmp)
+	StrViewArenaPtr     [MaxStrViewCols]uintptr    // offset 3128 (64 B, OpStrView16Cmp)
+	StrViewNullsPtr     [MaxStrViewCols]uintptr    // offset 3192 (64 B, OpStrView16Cmp)
+	StrViewTargetPtr    [MaxStrViewCols]uintptr    // offset 3256 (64 B, OpStrView16Cmp)
+	StrViewArenaLen     [MaxStrViewCols]uint64     // offset 3320 (64 B, scalar — NOT pointers!)
+	StrViewTargetLen    [MaxStrViewCols]uint64     // offset 3384 (64 B, scalar — NOT pointers!)
+	StrViewTargetPrefix [MaxStrViewCols]uint64     // offset 3448 (64 B, uint32 BE zero-extended, scalar)
+	StrViewTargetTail   [MaxStrViewCols]uint64     // offset 3512 (64 B, bytes 4..11 BE, scalar)
+	StrProbeKeysPtr     [MaxStrProbeTables]uintptr // offset 3576 (32 B, OpStrViewHashProbe)
+	StrProbeArenaPtr    [MaxStrProbeTables]uintptr // offset 3608 (32 B, OpStrViewHashProbe)
+	StrProbeOccPtr      [MaxStrProbeTables]uintptr // offset 3640 (32 B, OpStrViewHashProbe)
+	StrProbeCap         [MaxStrProbeTables]uint64  // offset 3672 (32 B, power of 2, scalar — NOT pointers!)
+	StrProbeArenaLen    [MaxStrProbeTables]uint64  // offset 3704 (32 B, scalar — NOT pointers!)
+	HashAggArgRowsPtr   [MaxAggs]uintptr           // offset 3736 (128 B, AggArgMaxI64/AggArgMinI64)
 }
 
 const (
@@ -647,7 +683,13 @@ const (
 	offStrViewTargetLen    = 3384
 	offStrViewTargetPrefix = 3448
 	offStrViewTargetTail   = 3512
-	batchArgsSize          = 3576
+	offStrProbeKeysPtr     = 3576
+	offStrProbeArenaPtr    = 3608
+	offStrProbeOccPtr      = 3640
+	offStrProbeCap         = 3672
+	offStrProbeArenaLen    = 3704
+	offHashAggArgRowsPtr   = 3736
+	batchArgsSize          = 3864
 )
 
 // isBatchArgsPointerOffset is the single authoritative predicate identifying
@@ -674,11 +716,22 @@ func isBatchArgsPointerOffset(off uint32) bool {
 		(off >= offProbeSlotKeysPtr && off < offProbeSlotCap) ||
 		(off >= offBloomBlocksPtr && off < offBloomBlockMask) ||
 		(off >= offALPExcBitmapPtr && off < offCompressedBase) ||
-		(off >= offStrViewColsPtr && off < offStrViewArenaLen)
+		(off >= offStrViewColsPtr && off < offStrViewArenaLen) ||
+		(off >= offStrProbeKeysPtr && off < offStrProbeCap) ||
+		(off >= offHashAggArgRowsPtr && off < batchArgsSize)
 }
 
 func isStrViewTargetLenOffset(off uint32) bool {
 	return off >= offStrViewTargetLen && off < offStrViewTargetPrefix && off%8 == 0
+}
+
+func isStrViewArenaLenOffset(off uint32) bool {
+	return off >= offStrViewArenaLen && off < offStrViewTargetLen && off%8 == 0
+}
+
+func isProbeSlotCapOffset(off uint32) bool {
+	return ((off >= offProbeSlotCap && off < offBloomBlocksPtr) ||
+		(off >= offStrProbeCap && off < offStrProbeArenaLen)) && off%8 == 0
 }
 
 // Fingerprint returns a canonical 64-bit xxHash64 digest of the IR program.
@@ -777,6 +830,7 @@ func (p *Program) CheckBounds(in *EvalInput) error {
 	var probeSlotValMask uint8
 	var bloomSlotMask uint8
 	var strViewColMask uint8
+	var strProbeSlotMask uint8
 	var alpMask uint32
 	usesBitset := false
 	usesProbe := false
@@ -838,6 +892,16 @@ func (p *Program) CheckBounds(in *EvalInput) error {
 				return ErrInvalidIR
 			}
 			bloomSlotMask |= 1 << uint8(s)
+		case OpJSONBGetI64, OpJSONBGetF64, OpJSONBHasKey, OpJSONBTypeOf, OpJSONBGetBool:
+			n := p.Nodes[i]
+			if int(n.Col) >= MaxJSONBCols || n.Imm < 0 || n.Imm >= MaxJSONBCols {
+				return ErrInvalidIR
+			}
+		case OpJSONBStrEq, OpJSONBStrPrefix:
+			n := p.Nodes[i]
+			if int(n.Col) >= MaxJSONBCols || n.Imm < 0 || n.Imm >= MaxJSONBCols || n.Mask >= MaxJSONBCols {
+				return ErrInvalidIR
+			}
 		case OpStrView16Cmp:
 			c := p.Nodes[i].Col
 			t := p.Nodes[i].Imm
@@ -846,6 +910,14 @@ func (p *Program) CheckBounds(in *EvalInput) error {
 				return ErrInvalidIR
 			}
 			strViewColMask |= 1 << c
+		case OpStrViewHashProbe:
+			c := p.Nodes[i].Col
+			t := p.Nodes[i].Imm
+			if int(c) >= MaxStrViewCols || t < 0 || t >= MaxStrProbeTables {
+				return ErrInvalidIR
+			}
+			strViewColMask |= 1 << c
+			strProbeSlotMask |= 1 << uint8(t)
 		}
 	}
 	if p.GroupCol >= 0 && p.GroupCol < p.NumCols && p.GroupCol < MaxCols {
@@ -854,7 +926,7 @@ func (p *Program) CheckBounds(in *EvalInput) error {
 	if p.HasGroupCol2 && p.GroupCol2 >= 0 && p.GroupCol2 < p.NumCols && p.GroupCol2 < MaxCols {
 		usedColMask |= uint32(1) << uint(p.GroupCol2)
 	}
-	return p.checkBoundsWithMetaV3(in, usedColMask, f64Mask, compMask, alpMask, compWidth, usesBitset, slotMask, usesProbe, usesProbeVals, probeSlotMask, probeSlotValMask, bloomSlotMask, strViewColMask)
+	return p.checkBoundsWithMetaV4(in, usedColMask, f64Mask, compMask, alpMask, compWidth, usesBitset, slotMask, usesProbe, usesProbeVals, probeSlotMask, probeSlotValMask, bloomSlotMask, strViewColMask, strProbeSlotMask)
 }
 
 func isValidPackedWidth(w uint64) bool {
@@ -875,6 +947,10 @@ func (p *Program) checkBoundsWithMetaV2(in *EvalInput, usedColMask, f64Mask, com
 }
 
 func (p *Program) checkBoundsWithMetaV3(in *EvalInput, usedColMask, f64Mask, compMask, alpMask uint32, compWidth [MaxCols]uint8, usesBitset bool, slotMask uint8, usesProbe, usesProbeVals bool, probeSlotMask, probeSlotValMask, bloomSlotMask, strViewColMask uint8) error {
+	return p.checkBoundsWithMetaV4(in, usedColMask, f64Mask, compMask, alpMask, compWidth, usesBitset, slotMask, usesProbe, usesProbeVals, probeSlotMask, probeSlotValMask, bloomSlotMask, strViewColMask, 0)
+}
+
+func (p *Program) checkBoundsWithMetaV4(in *EvalInput, usedColMask, f64Mask, compMask, alpMask uint32, compWidth [MaxCols]uint8, usesBitset bool, slotMask uint8, usesProbe, usesProbeVals bool, probeSlotMask, probeSlotValMask, bloomSlotMask, strViewColMask, strProbeSlotMask uint8) error {
 	needWords := (in.RowCount + 63) >> 6
 	for c := range p.NumCols {
 		bit := uint32(1) << uint(c)
@@ -964,6 +1040,24 @@ func (p *Program) checkBoundsWithMetaV3(in *EvalInput, usedColMask, f64Mask, com
 				return ErrBounds
 			}
 			if len(in.StrViewNulls[s]) > 0 && len(in.StrViewNulls[s]) < needWords {
+				return ErrBounds
+			}
+		}
+	}
+	if strProbeSlotMask != 0 {
+		for s := range MaxStrProbeTables {
+			if (strProbeSlotMask & (1 << uint8(s))) == 0 {
+				continue
+			}
+			tbl := &in.StrProbeTables[s]
+			pc := len(tbl.Keys)
+			if pc == 0 {
+				continue
+			}
+			if (pc & (pc - 1)) != 0 {
+				return ErrBounds
+			}
+			if len(tbl.Occupied) < (pc+63)>>6 {
 				return ErrBounds
 			}
 		}
@@ -1075,6 +1169,9 @@ func (p *Program) checkBoundsWithMetaV3(in *EvalInput, usedColMask, f64Mask, com
 			if a.Op != AggCount && len(in.HashAggVals[ai]) < hc {
 				return ErrBounds
 			}
+			if (a.Op == AggArgMaxI64 || a.Op == AggArgMinI64) && len(in.HashAggArgRows[ai]) < hc {
+				return ErrBounds
+			}
 		}
 	case SinkGroupMultiAgg:
 		if len(p.Aggs) == 0 || len(p.Aggs) > MaxAggs {
@@ -1089,6 +1186,9 @@ func (p *Program) checkBoundsWithMetaV3(in *EvalInput, usedColMask, f64Mask, com
 				return ErrBounds
 			}
 			if a.Op != AggCount && len(in.HashAggVals[ai]) < p.MaxGroups {
+				return ErrBounds
+			}
+			if (a.Op == AggArgMaxI64 || a.Op == AggArgMinI64) && len(in.HashAggArgRows[ai]) < p.MaxGroups {
 				return ErrBounds
 			}
 		}
@@ -1207,6 +1307,116 @@ func ColRefALP(col uint8, width uint64, base int64) Node {
 // SQL 3VL semantics: NULL row produces NULL bool.
 func StrView16Cmp(col uint8, op StrView16Op, targetSlot int) Node {
 	return Node{Op: OpStrView16Cmp, Col: col, Mask: uint64(op), Imm: int64(targetSlot), A: -1, B: -1, C: -1}
+}
+
+// StrViewHashProbe returns a composable read-only string hash-set membership
+// probe node testing EvalInput.StrViewCols[col] against EvalInput.StrProbeTables[tableSlot].
+// SQL 3VL semantics: NULL row produces NULL bool.
+func StrViewHashProbe(col uint8, tableSlot int) Node {
+	return Node{Op: OpStrViewHashProbe, Col: col, Imm: int64(tableSlot), A: -1, B: -1, C: -1}
+}
+
+// JSONBHasKey returns a binary JSONB key-existence predicate node (bool, SQL NULL iff doc is NULL).
+func JSONBHasKey(col uint8, keySlot int) Node {
+	return Node{Op: OpJSONBHasKey, Col: col, Imm: int64(keySlot), A: -1, B: -1, C: -1}
+}
+
+// JSONBTypeOf returns a binary JSONB value-kind node (int64: 0=missing, 1=null, 2=bool, 3=number, 4=string, 5=array, 6=object; SQL NULL iff doc is NULL).
+func JSONBTypeOf(col uint8, keySlot int) Node {
+	return Node{Op: OpJSONBTypeOf, Col: col, Imm: int64(keySlot), A: -1, B: -1, C: -1}
+}
+
+// JSONBGetBool returns a binary JSONB boolean-extract node (int64 0/1; SQL NULL if doc is NULL or key missing/non-bool).
+func JSONBGetBool(col uint8, keySlot int) Node {
+	return Node{Op: OpJSONBGetBool, Col: col, Imm: int64(keySlot), A: -1, B: -1, C: -1}
+}
+
+// JSONBStrEq returns a binary JSONB string-equality predicate node (bool; SQL NULL if doc is NULL or key missing/non-string).
+func JSONBStrEq(col uint8, keySlot, targetSlot int) Node {
+	return Node{Op: OpJSONBStrEq, Col: col, Imm: int64(keySlot), Mask: uint64(targetSlot), A: -1, B: -1, C: -1}
+}
+
+// JSONBStrPrefix returns a binary JSONB string-prefix predicate node (bool; SQL NULL if doc is NULL or key missing/non-string).
+func JSONBStrPrefix(col uint8, keySlot, targetSlot int) Node {
+	return Node{Op: OpJSONBStrPrefix, Col: col, Imm: int64(keySlot), Mask: uint64(targetSlot), A: -1, B: -1, C: -1}
+}
+
+// strViewHash64 computes the canonical 64-bit hash used identically by
+// BuildStrProbeTable, EvalInterpreted, ARM64, and AMD64 OpStrViewHashProbe:
+//   - Len <= 12: HashMix64(packedLenPfx ^ HashMix64(tail))
+//   - Len >  12: HashMix64(packedLenPfx ^ HashMix64(BE64(s[len-8:len])))
+func strViewHash64(v StringView16, arena []byte) (uint64, bool) {
+	packed := (uint64(v.Prefix) << 32) | uint64(v.Len)
+	if v.Len <= StringView16MaxInline {
+		return HashMix64(packed ^ HashMix64(v.Tail)), true
+	}
+	aLen := uint64(len(arena))
+	if v.Tail > aLen || uint64(v.Len) > aLen-v.Tail {
+		return 0, false
+	}
+	end := v.Tail + uint64(v.Len)
+	tail8 := binary.BigEndian.Uint64(arena[end-8 : end])
+	return HashMix64(packed ^ HashMix64(tail8)), true
+}
+
+// BuildStrProbeTable builds a read-only power-of-2 open-addressed hash table
+// (load factor <= 0.5) over strs matching OpStrViewHashProbe bit-for-bit.
+// Duplicate entries are deduplicated. Empty input returns a zero StrProbeTable.
+func BuildStrProbeTable(strs [][]byte) StrProbeTable {
+	if len(strs) == 0 {
+		return StrProbeTable{}
+	}
+	want := len(strs) * 2
+	capPow2 := 1
+	for capPow2 < want {
+		capPow2 <<= 1
+	}
+	mask := uint64(capPow2 - 1)
+	keys := make([]StringView16, capPow2)
+	occupied := make([]uint64, (capPow2+63)>>6)
+	var arena []byte
+	for _, s := range strs {
+		var sv StringView16
+		sv.Len = uint32(len(s))
+		pfx, tail := encodeStringView16PrefixTail(s)
+		sv.Prefix = pfx
+		if len(s) <= StringView16MaxInline {
+			sv.Tail = tail
+		} else {
+			sv.Tail = uint64(len(arena))
+			arena = append(arena, s...)
+		}
+		h, ok := strViewHash64(sv, arena)
+		if !ok {
+			continue
+		}
+		slot := h & mask
+		for {
+			w := slot >> 6
+			bit := uint64(1) << (slot & 63)
+			if (occupied[w] & bit) == 0 {
+				occupied[w] |= bit
+				keys[slot] = sv
+				break
+			}
+			cur := keys[slot]
+			if cur.Len == sv.Len && cur.Prefix == sv.Prefix {
+				if sv.Len <= StringView16MaxInline {
+					if cur.Tail == sv.Tail {
+						break
+					}
+				} else if string(arena[cur.Tail:cur.Tail+uint64(cur.Len)]) == string(s) {
+					break
+				}
+			}
+			slot = (slot + 1) & mask
+		}
+	}
+	return StrProbeTable{
+		Keys:     keys,
+		Arena:    arena,
+		Occupied: occupied,
+	}
 }
 
 // BuildBlockedBloom builds a cache-line-aligned blocked Bloom filter (8 uint32 words
