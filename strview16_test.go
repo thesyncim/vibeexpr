@@ -294,6 +294,9 @@ func emuARM64StrView16(t *testing.T, words []uint32, m *s16EmuMem) {
 		case (w & 0xFFE0FC00) == 0xCB000000: // SUB reg
 			r[rd] = r[rn] - r[rm]
 			pc++
+		case (w & 0xFFE0FC00) == 0x9B007C00: // MUL reg
+			r[rd] = r[rn] * r[rm]
+			pc++
 		case (w & 0xFFE0FC1F) == 0xEB00001F: // CMP reg
 			setSubFlags(r[rn], r[rm])
 			pc++
@@ -591,6 +594,8 @@ func emuAMD64StrView16(t *testing.T, code []byte, m *s16EmuMem) {
 				if emuCondAMD64(op2&0xF, zf, cf, sf, of) {
 					r[reg2] = r[rm2]
 				}
+			case rexW == 1 && op2 == 0xAF && mod2 == 3:
+				r[reg2] = r[reg2] * r[rm2]
 			default:
 				t.Fatalf("AMD64 emu unknown 0F %#02x at pos=%d", op2, pos)
 			}

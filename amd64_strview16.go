@@ -21,6 +21,200 @@ func (a *x64Asm) loadQDisp8(rd, base uint8, disp int8) {
 	a.emit(rex(1, rd, 0, base), 0x8B, modrm(1, rd, base), byte(disp))
 }
 
+// swarLower64 folds ASCII 'A'..'Z' bytes to 'a'..'z' in src -> dst using
+// t1, t2, t3 as scratch (all 4 registers distinct from dst if needed; src may equal dst).
+// Non-ASCII bytes (0x80..0xFF) and all other bytes are untouched.
+func (a *x64Asm) swarLower64(dst, src, t1, t2, t3 uint8) {
+	if dst != src {
+		a.movRR(dst, src)
+	}
+	a.movImm64(t3, 0x7F7F7F7F7F7F7F7F)
+	a.movRR(t1, dst)
+	a.andRR(t1, t3) // t1 = low = x & 0x7F...
+	a.movImm64(t2, 0x3F3F3F3F3F3F3F3F)
+	a.addRR(t2, t1) // t2 = low + 0x3F... (bit7 set iff low >= 'A')
+	a.movImm64(t3, 0x2525252525252525)
+	a.addRR(t1, t3) // t1 = low + 0x25... (bit7 set iff low >= '[')
+	a.movImm64(t3, -1)
+	a.xorRR(t1, t3) // t1 = ^t2_hi
+	a.andRR(t2, t1) // t2 = t1_hi & ^t2_hi
+	a.movRR(t1, dst)
+	a.xorRR(t1, t3) // t1 = ^src
+	a.andRR(t2, t1)
+	a.movImm64(t3, -9187201950435737472) // 0x8080808080808080
+	a.andRR(t2, t3)                      // t2 = isUpper
+	a.shrImm(t2, 2)
+	a.orRR(dst, t2)
+}
+
+// asciiLowerByte folds ASCII 'A'..'Z' in reg in place using a single scratch reg tmp.
+func (a *x64Asm) asciiLowerByte(reg, tmp uint8) {
+	a.movRR(tmp, reg)
+	a.subImm8(tmp, 0x41)
+	a.cmpImm8(tmp, 26)
+	a.setCC(x64CondB, tmp)
+	a.shlImm(tmp, 5)
+	a.orRR(reg, tmp)
+}
+
+// asciiLowerByteNode folds ASCII 'A'..'Z' in reg using t1, t2 without SUB/CMP imm8
+// so both VerifyAMD64Code and VerifyAMD64HashCode accept it.
+func (a *x64Asm) asciiLowerByteNode(reg, t1, t2 uint8) {
+	a.movImm64(t1, 0x41)
+	a.movRR(t2, reg)
+	a.subRR(t2, t1)
+	a.movImm64(t1, 26)
+	a.cmpRR(t2, t1)
+	a.setCC(x64CondB, t1)
+	a.shlImm(t1, 5)
+	a.orRR(reg, t1)
+}
+
+// emitInlineContainsAMD64 emits a zero-loop, zero-memory inline substring check
+// for StringView16 rows with R9=rLen <= 12, R10=rPrefix, R11=rTail, and 0 < targetLen <= rLen.
+// Uses {RAX, RCX, RDX, R9, R10, R11}; preserves RDI, RSI, R8. Leaves match (0/1) in RAX.
+func (a *x64Asm) emitInlineContainsAMD64(ci bool) {
+	reloadRowLen := func(dst uint8) {
+		a.loadDisp32(x64RAX, x64RDI, offStr16ColPtr)
+		a.movRR(x64RCX, x64RSI)
+		a.shlImm(x64RCX, 4)
+		a.addRR(x64RAX, x64RCX)
+		a.loadWDisp8(dst, x64RAX, 0)
+	}
+	a.emitInlineContainsAMD64Off(ci, offStr16TargetLen, offStr16TargetPrefix, offStr16TargetTail, reloadRowLen, true)
+}
+
+func (a *x64Asm) emitInlineContainsAMD64Off(ci bool, tgtLenOff, tgtPfxOff, tgtTailOff uint32, reloadRowLen func(dst uint8), allowImm8 bool) {
+	// Pack 96-bit BE haystack into (R9=hayLo, R10=hayHi) and stash maxStart in R11.
+	a.movRR(x64RAX, x64R10) // rPrefix
+	a.shlImm(x64RAX, 32)
+	a.movRR(x64RDX, x64R11) // rTail
+	a.shrImm(x64RDX, 32)
+	a.orRR(x64RAX, x64RDX) // RAX = hayLo
+	a.shlImm(x64R11, 32)   // R11 = hayHi
+	a.loadDisp32(x64RCX, x64RDI, tgtLenOff)
+	a.subRR(x64R9, x64RCX) // R9 = maxStart = rLen - targetLen
+	a.movRR(x64R10, x64R11)
+	a.movRR(x64R11, x64R9) // R11 = maxStart
+	a.movRR(x64R9, x64RAX) // R9 = hayLo, R10 = hayHi
+	if ci {
+		a.swarLower64(x64R9, x64R9, x64RAX, x64RCX, x64RDX)
+		a.swarLower64(x64R10, x64R10, x64RAX, x64RCX, x64RDX)
+	}
+
+	var hits []int
+	var misses []int
+	for pos := uint8(0); pos <= 11; pos++ {
+		if pos > 0 {
+			if allowImm8 {
+				a.cmpImm8(x64R11, int8(pos))
+			} else {
+				a.movImm64(x64RCX, int64(pos))
+				a.cmpRR(x64R11, x64RCX)
+			}
+			misses = append(misses, a.jccRel32(x64CondB))
+		}
+		a.loadDisp32(x64RAX, x64RDI, tgtPfxOff)
+		a.shlImm(x64RAX, 32)
+		a.loadDisp32(x64RDX, x64RDI, tgtTailOff)
+		a.shrImm(x64RDX, 32)
+		a.orRR(x64RAX, x64RDX) // RAX = tgtLo
+		if ci {
+			a.swarLower64(x64RAX, x64RAX, x64RCX, x64RDX, x64R11)
+		}
+		// Build maskLo in RDX for min(targetLen, 8) bytes.
+		a.loadDisp32(x64RDX, x64RDI, tgtLenOff)
+		a.movImm64(x64RCX, 8)
+		a.cmpRR(x64RDX, x64RCX)
+		loFull := a.jccRel32(x64CondAE)
+		a.shlImm(x64RDX, 3)
+		a.movImm64(x64RCX, 64)
+		a.subRR(x64RCX, x64RDX)
+		a.movImm64(x64RDX, -1)
+		a.shlCL(x64RDX)
+		loDone := a.jmpRel32()
+		a.patchRel32(loFull, len(a.b))
+		a.movImm64(x64RDX, -1)
+		a.patchRel32(loDone, len(a.b))
+
+		switch {
+		case pos == 0:
+			a.movRR(x64RCX, x64R9)
+		case pos < 8:
+			sh := pos * 8
+			a.movRR(x64RCX, x64R9)
+			a.shlImm(x64RCX, sh)
+			a.movRR(x64R11, x64R10)
+			a.shrImm(x64R11, 64-sh)
+			a.orRR(x64RCX, x64R11)
+		case pos == 8:
+			a.movRR(x64RCX, x64R10)
+		default: // 9..11
+			a.movRR(x64RCX, x64R10)
+			a.shlImm(x64RCX, (pos-8)*8)
+		}
+		a.andRR(x64RCX, x64RDX)
+		a.cmpRR(x64RCX, x64RAX)
+		noLo := a.jccRel32(x64CondNE)
+
+		// Compare high 32 bits (bytes 8..11) if targetLen > 8.
+		a.loadDisp32(x64RDX, x64RDI, tgtLenOff)
+		if allowImm8 {
+			a.cmpImm8(x64RDX, 8)
+		} else {
+			a.movImm64(x64RCX, 8)
+			a.cmpRR(x64RDX, x64RCX)
+		}
+		hits = append(hits, a.jccRel32(x64CondBE))
+		if pos <= 3 {
+			a.loadDisp32(x64RAX, x64RDI, tgtTailOff)
+			a.shlImm(x64RAX, 32)
+			if ci {
+				a.swarLower64(x64RAX, x64RAX, x64RCX, x64RDX, x64R11)
+			}
+			a.loadDisp32(x64RDX, x64RDI, tgtLenOff)
+			if allowImm8 {
+				a.subImm8(x64RDX, 8)
+			} else {
+				a.movImm64(x64RCX, 8)
+				a.subRR(x64RDX, x64RCX)
+			}
+			a.shlImm(x64RDX, 3)
+			a.movImm64(x64RCX, 64)
+			a.subRR(x64RCX, x64RDX)
+			a.movImm64(x64RDX, -1)
+			a.shlCL(x64RDX)
+			a.movRR(x64RCX, x64R10)
+			if pos > 0 {
+				a.shlImm(x64RCX, pos*8)
+			}
+			a.andRR(x64RCX, x64RDX)
+			a.cmpRR(x64RCX, x64RAX)
+			hits = append(hits, a.jccRel32(x64CondE))
+		}
+		a.patchRel32(noLo, len(a.b))
+		if pos < 11 {
+			reloadRowLen(x64R11)
+			a.loadDisp32(x64RCX, x64RDI, tgtLenOff)
+			a.subRR(x64R11, x64RCX)
+		}
+	}
+
+	missPos := len(a.b)
+	for _, j := range misses {
+		a.patchRel32(j, missPos)
+	}
+	a.xorRR(x64RAX, x64RAX)
+	endPos := a.jmpRel32()
+
+	hitPos := len(a.b)
+	for _, j := range hits {
+		a.patchRel32(j, hitPos)
+	}
+	a.movImm64(x64RAX, 1)
+	a.patchRel32(endPos, len(a.b))
+}
+
 // EmitAMD64StrView16 compiles a native StringView16 predicate into verified
 // AMD64 machine code using only caller-saved {RAX, RCX, RDX, RSI, RDI, R8..R11}
 // (RDI read-only argsPtr).
@@ -321,6 +515,246 @@ func EmitAMD64StrView16(q StrView16Query) ([]byte, error) {
 		a.patchRel32(tooShort, len(a.b))
 		a.patchRel32(nePfx, len(a.b))
 		a.patchRel32(neByte, len(a.b))
+		a.xorRR(x64RAX, x64RAX)
+
+	case StrOpIEq:
+		a.loadDisp32(x64RAX, x64RDI, offStr16TargetLen)
+		a.cmpRR(x64R9, x64RAX)
+		neLen := a.jccRel32(x64CondNE)
+
+		a.testRR(x64RAX, x64RAX)
+		emptyEq := a.jccRel32(x64CondE)
+
+		a.cmpImm8(x64R9, StringView16MaxInline)
+		goArena := a.jccRel32(x64CondA)
+
+		// Inline ASCII case-insensitive equality (1 <= rowLen == targetLen <= 12).
+		a.swarLower64(x64R10, x64R10, x64RCX, x64RDX, x64R9)
+		a.loadDisp32(x64RAX, x64RDI, offStr16TargetPrefix)
+		a.swarLower64(x64RAX, x64RAX, x64RCX, x64RDX, x64R9)
+		a.cmpRR(x64R10, x64RAX)
+		nePfx := a.jccRel32(x64CondNE)
+
+		a.loadDisp32(x64RAX, x64RDI, offStr16TargetLen)
+		a.cmpImm8(x64RAX, 4)
+		eqShort := a.jccRel32(x64CondBE)
+
+		a.swarLower64(x64R11, x64R11, x64RCX, x64RDX, x64R9)
+		a.loadDisp32(x64RAX, x64RDI, offStr16TargetTail)
+		a.swarLower64(x64RAX, x64RAX, x64RCX, x64RDX, x64R9)
+		a.cmpRR(x64R11, x64RAX)
+		a.setCC(x64CondE, x64RAX)
+		toSink = append(toSink, a.jmpRel32())
+
+		// Arena ASCII case-insensitive equality (rowLen == targetLen > 12).
+		a.patchRel32(goArena, len(a.b))
+		emitArenaBoundsCheck()
+		a.loadDisp32(x64R9, x64RDI, offStr16ArenaPtr)
+		a.addRR(x64R9, x64R11)
+		a.loadDisp32(x64RCX, x64RDI, offStr16TargetLen)
+		a.xorRR(x64R11, x64R11)
+		innerHead := len(a.b)
+		a.loadZXByteSIB(x64RAX, x64R9, x64R11)
+		a.asciiLowerByte(x64RAX, x64RDX)
+		a.loadDisp32(x64R10, x64RDI, offStr16TargetPtr)
+		a.loadZXByteSIB(x64RDX, x64R10, x64R11)
+		a.asciiLowerByte(x64RDX, x64R10)
+		a.cmpRR(x64RAX, x64RDX)
+		neByte := a.jccRel32(x64CondNE)
+		a.addImm1(x64R11)
+		a.cmpRR(x64R11, x64RCX)
+		backInner := a.jccRel32(x64CondB)
+		a.patchRel32(backInner, innerHead)
+
+		a.patchRel32(emptyEq, len(a.b))
+		a.patchRel32(eqShort, len(a.b))
+		a.movImm64(x64RAX, 1)
+		toSink = append(toSink, a.jmpRel32())
+
+		missPos := len(a.b)
+		a.patchRel32(neLen, missPos)
+		a.patchRel32(nePfx, missPos)
+		a.patchRel32(neByte, missPos)
+		a.xorRR(x64RAX, x64RAX)
+
+	case StrOpIPrefix:
+		a.loadDisp32(x64RAX, x64RDI, offStr16TargetLen)
+		a.cmpRR(x64R9, x64RAX)
+		tooShort := a.jccRel32(x64CondB)
+
+		a.testRR(x64RAX, x64RAX)
+		emptyPat := a.jccRel32(x64CondE)
+
+		a.cmpImm8(x64R9, StringView16MaxInline)
+		goArena := a.jccRel32(x64CondA)
+
+		// Inline ASCII case-insensitive prefix (rowLen <= 12, 1 <= targetLen <= rowLen).
+		a.swarLower64(x64R10, x64R10, x64RCX, x64RDX, x64R9)
+		a.movImm64(x64RDX, 4)
+		a.cmpRR(x64RAX, x64RDX)
+		a.cmovCC(x64CondB, x64RDX, x64RAX)
+		a.shlImm(x64RDX, 3)
+		a.movImm64(x64RCX, 32)
+		a.subRR(x64RCX, x64RDX)
+		a.movImm64(x64RDX, 0xFFFFFFFF)
+		a.shlCL(x64RDX)
+		a.movImm64(x64RCX, 0xFFFFFFFF)
+		a.andRR(x64RDX, x64RCX)
+		a.andRR(x64R10, x64RDX)
+		a.loadDisp32(x64RAX, x64RDI, offStr16TargetPrefix)
+		a.swarLower64(x64RAX, x64RAX, x64RCX, x64RDX, x64R9)
+		a.cmpRR(x64R10, x64RAX)
+		nePfx := a.jccRel32(x64CondNE)
+
+		a.loadDisp32(x64RAX, x64RDI, offStr16TargetLen)
+		a.cmpImm8(x64RAX, 4)
+		shortPat := a.jccRel32(x64CondBE)
+
+		a.swarLower64(x64R11, x64R11, x64RCX, x64RDX, x64R9)
+		a.loadDisp32(x64RAX, x64RDI, offStr16TargetLen)
+		a.subImm8(x64RAX, 4)
+		a.shlImm(x64RAX, 3)
+		a.movImm64(x64RCX, 64)
+		a.subRR(x64RCX, x64RAX)
+		a.movImm64(x64RDX, -1)
+		a.shlCL(x64RDX)
+		a.andRR(x64R11, x64RDX)
+		a.loadDisp32(x64RAX, x64RDI, offStr16TargetTail)
+		a.swarLower64(x64RAX, x64RAX, x64RCX, x64RDX, x64R9)
+		a.cmpRR(x64R11, x64RAX)
+		a.setCC(x64CondE, x64RAX)
+		toSink = append(toSink, a.jmpRel32())
+
+		// Arena ASCII case-insensitive prefix (rowLen > 12, 1 <= targetLen <= rowLen).
+		a.patchRel32(goArena, len(a.b))
+		emitArenaBoundsCheck()
+		a.loadDisp32(x64R9, x64RDI, offStr16ArenaPtr)
+		a.addRR(x64R9, x64R11)
+		a.loadDisp32(x64RCX, x64RDI, offStr16TargetLen)
+		a.xorRR(x64R11, x64R11)
+		innerHead := len(a.b)
+		a.loadZXByteSIB(x64RAX, x64R9, x64R11)
+		a.asciiLowerByte(x64RAX, x64RDX)
+		a.loadDisp32(x64R10, x64RDI, offStr16TargetPtr)
+		a.loadZXByteSIB(x64RDX, x64R10, x64R11)
+		a.asciiLowerByte(x64RDX, x64R10)
+		a.cmpRR(x64RAX, x64RDX)
+		neByte := a.jccRel32(x64CondNE)
+		a.addImm1(x64R11)
+		a.cmpRR(x64R11, x64RCX)
+		backInner := a.jccRel32(x64CondB)
+		a.patchRel32(backInner, innerHead)
+
+		a.patchRel32(emptyPat, len(a.b))
+		a.patchRel32(shortPat, len(a.b))
+		a.movImm64(x64RAX, 1)
+		toSink = append(toSink, a.jmpRel32())
+
+		missPos := len(a.b)
+		a.patchRel32(tooShort, missPos)
+		a.patchRel32(nePfx, missPos)
+		a.patchRel32(neByte, missPos)
+		a.xorRR(x64RAX, x64RAX)
+
+	case StrOpContains, StrOpIContains:
+		ci := q.Op == StrOpIContains
+		a.loadDisp32(x64RAX, x64RDI, offStr16TargetLen)
+		a.cmpRR(x64R9, x64RAX)
+		tooShort := a.jccRel32(x64CondB)
+
+		a.testRR(x64RAX, x64RAX)
+		emptyPat := a.jccRel32(x64CondE)
+
+		a.cmpImm8(x64R9, StringView16MaxInline)
+		goArena := a.jccRel32(x64CondA)
+
+		// Inline zero-loop contains check (rowLen <= 12).
+		a.emitInlineContainsAMD64(ci)
+		toSink = append(toSink, a.jmpRel32())
+
+		// Arena single flattened loop (rowLen > 12, 1 <= targetLen <= rowLen).
+		// R11 = step (0..bound-1, immutable in body), RCX = bound (immutable in body),
+		// R9 = packed (j << 32) | pos, RAX/RDX/R10 = scratch.
+		a.patchRel32(goArena, len(a.b))
+		emitArenaBoundsCheck()
+		a.loadDisp32(x64RCX, x64RDI, offStr16TargetLen)
+		a.movRR(x64RAX, x64R9)
+		a.subRR(x64RAX, x64RCX)  // maxStart = rowLen - tgtLen
+		a.addImm1(x64RAX)        // maxStart + 1
+		a.imulRR(x64RCX, x64RAX) // RCX = bound
+		a.xorRR(x64R11, x64R11)  // step = 0
+		a.xorRR(x64R9, x64R9)    // pos = 0, j = 0
+
+		innerHead := len(a.b)
+		// Load hb = arena[rowTail + pos + j] into RAX.
+		a.loadDisp32(x64R10, x64RDI, offStr16ColPtr)
+		a.movRR(x64RAX, x64RSI)
+		a.shlImm(x64RAX, 4)
+		a.addRR(x64R10, x64RAX)
+		a.loadQDisp8(x64RDX, x64R10, 8) // rowTail
+		a.loadDisp32(x64R10, x64RDI, offStr16ArenaPtr)
+		a.addRR(x64R10, x64RDX) // R10 = arenaPtr + rowTail (s16ProvArenaElem)
+		a.movImm64(x64RDX, 0xFFFFFFFF)
+		a.andRR(x64RDX, x64R9) // pos
+		a.movRR(x64RAX, x64R9)
+		a.shrImm(x64RAX, 32)    // j
+		a.addRR(x64RDX, x64RAX) // pos + j
+		a.loadZXByteSIB(x64RAX, x64R10, x64RDX)
+		if ci {
+			a.asciiLowerByte(x64RAX, x64RDX)
+		}
+		// Load nb = target[j] into RDX.
+		a.loadDisp32(x64R10, x64RDI, offStr16TargetPtr)
+		a.movRR(x64RDX, x64R9)
+		a.shrImm(x64RDX, 32) // j
+		a.loadZXByteSIB(x64RDX, x64R10, x64RDX)
+		if ci {
+			a.asciiLowerByte(x64RDX, x64R10)
+		}
+		a.cmpRR(x64RAX, x64RDX)
+		byteNe := a.jccRel32(x64CondNE)
+
+		// Byte matched: j++; if j == tgtLen -> HIT.
+		a.movImm64(x64R10, 1<<32)
+		a.addRR(x64R9, x64R10)
+		a.movRR(x64RAX, x64R9)
+		a.shrImm(x64RAX, 32)
+		a.loadDisp32(x64RDX, x64RDI, offStr16TargetLen)
+		a.cmpRR(x64RAX, x64RDX)
+		foundHit := a.jccRel32(x64CondE)
+		toTail := a.jmpRel32()
+
+		// Byte mismatched: j = 0; pos++; if pos > maxStart -> MISS.
+		a.patchRel32(byteNe, len(a.b))
+		a.movImm64(x64RDX, 0xFFFFFFFF)
+		a.andRR(x64R9, x64RDX)
+		a.addImm1(x64R9)
+		a.loadDisp32(x64R10, x64RDI, offStr16ColPtr)
+		a.movRR(x64RAX, x64RSI)
+		a.shlImm(x64RAX, 4)
+		a.addRR(x64R10, x64RAX)
+		a.loadWDisp8(x64RAX, x64R10, 0) // rowLen
+		a.loadDisp32(x64RDX, x64RDI, offStr16TargetLen)
+		a.subRR(x64RAX, x64RDX) // maxStart
+		a.cmpRR(x64R9, x64RAX)
+		exhausted := a.jccRel32(x64CondA)
+
+		a.patchRel32(toTail, len(a.b))
+		a.addImm1(x64R11)
+		a.cmpRR(x64R11, x64RCX)
+		backInner := a.jccRel32(x64CondB)
+		a.patchRel32(backInner, innerHead)
+
+		a.patchRel32(exhausted, len(a.b))
+		a.xorRR(x64RAX, x64RAX)
+		toSink = append(toSink, a.jmpRel32())
+
+		a.patchRel32(foundHit, len(a.b))
+		a.patchRel32(emptyPat, len(a.b))
+		a.movImm64(x64RAX, 1)
+		toSink = append(toSink, a.jmpRel32())
+
+		a.patchRel32(tooShort, len(a.b))
 		a.xorRR(x64RAX, x64RAX)
 	}
 
@@ -855,8 +1289,8 @@ func VerifyAMD64StrView16Code(code []byte) error {
 				}
 				insts = append(insts, s16X64Inst{pc: start, next: pos, kind: kLoadZXByteSIB, dst: reg2, src: base, idx: idx})
 
-			// CMOVcc r64, r64
-			case rexW == 1 && (op2&0xF0) == 0x40 && mod2 == 3:
+			// CMOVcc / IMUL r64, r64
+			case rexW == 1 && ((op2&0xF0) == 0x40 || op2 == 0xAF) && mod2 == 3:
 				if err := checkWrite(start, reg2); err != nil {
 					return err
 				}

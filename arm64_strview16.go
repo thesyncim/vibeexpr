@@ -8,6 +8,182 @@ func (a *a64Asm) ldrWOff(rt, rn, byteOff uint32) {
 	a.emit(0xB9400000 | (imm << 10) | ((rn & 31) << 5) | (rt & 31))
 }
 
+// swarLower64 folds ASCII 'A'..'Z' bytes to 'a'..'z' in src -> dst using
+// tmpA and tmpB as scratch. Requires dst != src (and distinct from tmpA/tmpB).
+// Non-ASCII bytes (0x80..0xFF) and all other bytes are untouched.
+func (a *a64Asm) swarLower64(dst, src, tmpA, tmpB uint32) {
+	if dst == src {
+		a.setErr(fmt.Errorf("%w: swarLower64 requires dst != src", ErrVerifyRejected))
+		return
+	}
+	// tmpA = src & 0x7F7F...
+	a.loadImm64(tmpB, 0x7F7F7F7F7F7F7F7F)
+	a.and(tmpA, src, tmpB)
+	// dst = (src & 0x7F...) + 0x3F... -> bit 7 set iff (b&0x7F) >= 'A'
+	a.loadImm64(tmpB, 0x3F3F3F3F3F3F3F3F)
+	a.add(dst, tmpA, tmpB)
+	// tmpA = (src & 0x7F...) + 0x25... -> bit 7 set iff (b&0x7F) >= '['
+	a.loadImm64(tmpB, 0x2525252525252525)
+	a.add(tmpA, tmpA, tmpB)
+	// tmpA = ^t2
+	a.movN(tmpB, 0, 0)
+	a.eor(tmpA, tmpA, tmpB)
+	// dst = t1 & ^t2
+	a.and(dst, dst, tmpA)
+	// tmpA = ^src
+	a.eor(tmpA, src, tmpB)
+	// dst = t1 & ^t2 & ^src & 0x8080...
+	a.and(dst, dst, tmpA)
+	a.loadImm64(tmpB, -9187201950435737472) // 0x8080808080808080
+	a.and(dst, dst, tmpB)
+	// dst = src | (isUpper >> 2)
+	a.lsrImm(dst, dst, 2)
+	a.orr(dst, src, dst)
+}
+
+// asciiLowerByteARM64 folds ASCII 'A'..'Z' in reg in place using tmp as scratch.
+func (a *a64Asm) asciiLowerByte(reg, tmp uint32) {
+	a.subImm(tmp, reg, 0x41)
+	a.cmpImm(tmp, 26)
+	a.movZ(tmp, 0x20, 0)
+	a.orr(tmp, reg, tmp)
+	a.csel(reg, tmp, reg, a64CondCC)
+}
+
+// emitInlineContainsARM64 emits a zero-loop, zero-memory inline substring check
+// for StringView16 rows with rLen <= 12 and 0 < rTgtLen <= rLen.
+// Preserves rOutCnt, a64Args, a64Row, a64Count. Clobbers rLen, rPrefix, rTail,
+// rMatch, rTmp, plus caller-saved temps t1..t4. Leaves match (0/1) in rMatch.
+// Note: rMatch/miss jumps are patched internally.
+func (a *a64Asm) emitInlineContainsARM64(rLen, rPrefix, rTail, rTgtLen, rTgtPfx, rTgtTil, rMatch, rTmp, t1, t2, t3, t4 uint32, ci bool) {
+	// maxStart = rLen - rTgtLen -> stored in t4 (wait: use rLen after packing hayLo/hayHi!).
+	// Pack 96-bit BE haystack into (rPrefix=hayLo, rTail=hayHi).
+	a.lslImm(rMatch, rPrefix, 32)
+	a.lsrImm(rTmp, rTail, 32)
+	a.orr(rPrefix, rMatch, rTmp) // hayLo = bytes 0..7 BE
+	a.lslImm(rTail, rTail, 32)   // hayHi = bytes 8..11 BE in high 32 bits
+
+	// Pack 96-bit BE needle into (t1=tgtLo, t2=tgtHi).
+	a.lslImm(rMatch, rTgtPfx, 32)
+	a.lsrImm(rTmp, rTgtTil, 32)
+	a.orr(t1, rMatch, rTmp) // tgtLo = bytes 0..7 BE
+	a.lslImm(t2, rTgtTil, 32)
+
+	if ci {
+		a.swarLower64(t3, rPrefix, rMatch, rTmp)
+		a.orr(rPrefix, t3, t3)
+		a.swarLower64(t3, rTail, rMatch, rTmp)
+		a.orr(rTail, t3, t3)
+		a.swarLower64(t3, t1, rMatch, rTmp)
+		a.orr(t1, t3, t3)
+		a.swarLower64(t3, t2, rMatch, rTmp)
+		a.orr(t2, t3, t3)
+	}
+
+	// Build maskLo in t3 for min(rTgtLen, 8) bytes; maskHi in t4 for max(0, rTgtLen-8) bytes.
+	a.cmpImm(rTgtLen, 8)
+	maskLoFull := a.pos()
+	a.bCond(a64CondHS, 0)
+	// rTgtLen < 8: maskLo = ^0 << (64 - rTgtLen*8), maskHi = 0
+	a.lslImm(rMatch, rTgtLen, 3)
+	a.movZ(rTmp, 64, 0)
+	a.sub(rMatch, rTmp, rMatch)
+	a.movN(rTmp, 0, 0)
+	a.lslv(t3, rTmp, rMatch)
+	a.movZ(t4, 0, 0)
+	maskDone := a.pos()
+	a.b(0)
+
+	// rTgtLen >= 8 (and <= 12): maskLo = ^0, maskHi = (rTgtLen==8 ? 0 : ^0 << (64 - (rTgtLen-8)*8))
+	a.patchBCond(maskLoFull, a64CondHS, a.pos())
+	a.movN(t3, 0, 0)
+	a.movZ(t4, 0, 0)
+	maskHiZero := a.pos()
+	a.bCond(a64CondEQ, 0)
+	a.subImm(rMatch, rTgtLen, 8)
+	a.lslImm(rMatch, rMatch, 3)
+	a.movZ(rTmp, 64, 0)
+	a.sub(rMatch, rTmp, rMatch)
+	a.movN(rTmp, 0, 0)
+	a.lslv(t4, rTmp, rMatch)
+	a.patchBCond(maskHiZero, a64CondEQ, a.pos())
+	a.patchB(maskDone, a.pos())
+
+	// maxStart = rLen - rTgtLen (keep in rLen).
+	a.sub(rLen, rLen, rTgtLen)
+
+	var hits []int
+	var misses []int
+	for pos := uint32(0); pos <= 11; pos++ {
+		if pos > 0 {
+			a.cmpImm(rLen, pos)
+			misses = append(misses, a.pos())
+			a.bCond(a64CondCC, 0)
+		}
+		switch {
+		case pos == 0:
+			a.and(rMatch, rPrefix, t3)
+			a.cmp(rMatch, t1)
+			noLo := a.pos()
+			a.bCond(a64CondNE, 0)
+			a.and(rMatch, rTail, t4)
+			a.cmp(rMatch, t2)
+			hits = append(hits, a.pos())
+			a.bCond(a64CondEQ, 0)
+			a.patchBCond(noLo, a64CondNE, a.pos())
+		case pos < 8:
+			sh := pos * 8
+			a.lslImm(rMatch, rPrefix, sh)
+			a.lsrImm(rTmp, rTail, 64-sh)
+			a.orr(rMatch, rMatch, rTmp)
+			a.and(rMatch, rMatch, t3)
+			a.cmp(rMatch, t1)
+			noLo := a.pos()
+			a.bCond(a64CondNE, 0)
+			a.lslImm(rMatch, rTail, sh)
+			a.and(rMatch, rMatch, t4)
+			a.cmp(rMatch, t2)
+			hits = append(hits, a.pos())
+			a.bCond(a64CondEQ, 0)
+			a.patchBCond(noLo, a64CondNE, a.pos())
+		case pos == 8:
+			a.and(rMatch, rTail, t3)
+			a.cmp(rMatch, t1)
+			noLo := a.pos()
+			a.bCond(a64CondNE, 0)
+			a.cmpImm(t2, 0)
+			hits = append(hits, a.pos())
+			a.bCond(a64CondEQ, 0)
+			a.patchBCond(noLo, a64CondNE, a.pos())
+		default: // 9..11
+			a.lslImm(rMatch, rTail, (pos-8)*8)
+			a.and(rMatch, rMatch, t3)
+			a.cmp(rMatch, t1)
+			noLo := a.pos()
+			a.bCond(a64CondNE, 0)
+			a.cmpImm(t2, 0)
+			hits = append(hits, a.pos())
+			a.bCond(a64CondEQ, 0)
+			a.patchBCond(noLo, a64CondNE, a.pos())
+		}
+	}
+
+	missPos := a.pos()
+	for _, b := range misses {
+		a.patchBCond(b, a64CondCC, missPos)
+	}
+	a.movZ(rMatch, 0, 0)
+	endPos := a.pos()
+	a.b(0)
+
+	hitPos := a.pos()
+	for _, b := range hits {
+		a.patchBCond(b, a64CondEQ, hitPos)
+	}
+	a.movZ(rMatch, 1, 0)
+	a.patchB(endPos, a.pos())
+}
+
 // EmitARM64StrView16 compiles a native StringView16 predicate into verified
 // ARM64 machine code using only caller-saved X0..X15 (X0 read-only argsPtr).
 //   - Strings with Len <= 12 execute strictly inline with zero arena access.
@@ -338,6 +514,255 @@ func EmitARM64StrView16(q StrView16Query) ([]uint32, []byte, error) {
 		a.patchBCond(nePfx, a64CondNE, a.pos())
 		a.patchBCond(neByte, a64CondNE, a.pos())
 		a.movZ(rMatch, 0, 0)
+
+	case StrOpIEq:
+		a.cmp(rLen, rTgtLen)
+		neLen := a.pos()
+		a.bCond(a64CondNE, 0)
+
+		emptyEq := a.pos()
+		a.cbz(rTgtLen, 0)
+
+		a.cmpImm(rLen, StringView16MaxInline)
+		goArena := a.pos()
+		a.bCond(a64CondHI, 0)
+
+		// Inline ASCII case-insensitive equality (1 <= rowLen == tgtLen <= 12).
+		a.swarLower64(rLen, rPrefix, rMatch, rTmp)
+		a.swarLower64(rPrefix, rTgtPfx, rMatch, rTmp)
+		a.cmp(rLen, rPrefix)
+		nePfx := a.pos()
+		a.bCond(a64CondNE, 0)
+		a.cmpImm(rTgtLen, 4)
+		eqShort := a.pos()
+		a.bCond(a64CondLS, 0)
+		a.swarLower64(rLen, rTail, rMatch, rTmp)
+		a.swarLower64(rPrefix, rTgtTil, rMatch, rTmp)
+		a.cmp(rLen, rPrefix)
+		a.cset(rMatch, a64CondEQ)
+		toSink = append(toSink, a.pos())
+		a.b(0)
+
+		// Arena ASCII case-insensitive equality (rowLen == tgtLen > 12).
+		a.patchBCond(goArena, a64CondHI, a.pos())
+		a.cmp(rTail, rArLen)
+		oobBranches = append(oobBranches, a.pos())
+		a.bCond(a64CondHI, 0)
+		a.sub(rMatch, rArLen, rTail)
+		a.cmp(rLen, rMatch)
+		oobBranches = append(oobBranches, a.pos())
+		a.bCond(a64CondHI, 0)
+
+		a.add(rTail, rArena, rTail)
+		a.movZ(rTmp, 0, 0)
+		innerHead := a.pos()
+		a.ldrBIdx(rLen, rTail, rTmp)
+		a.ldrBIdx(rPrefix, rTgtPtr, rTmp)
+		a.asciiLowerByte(rLen, rMatch)
+		a.asciiLowerByte(rPrefix, rMatch)
+		a.cmp(rLen, rPrefix)
+		neByte := a.pos()
+		a.bCond(a64CondNE, 0)
+		a.addImm(rTmp, rTmp, 1)
+		a.cmp(rTmp, rTgtLen)
+		a.bCond(a64CondLT, innerHead-a.pos())
+
+		a.patchCBZ(emptyEq, rTgtLen, a.pos())
+		a.patchBCond(eqShort, a64CondLS, a.pos())
+		a.movZ(rMatch, 1, 0)
+		toSink = append(toSink, a.pos())
+		a.b(0)
+
+		missPos := a.pos()
+		a.patchBCond(neLen, a64CondNE, missPos)
+		a.patchBCond(nePfx, a64CondNE, missPos)
+		a.patchBCond(neByte, a64CondNE, missPos)
+		a.movZ(rMatch, 0, 0)
+
+	case StrOpIPrefix:
+		a.cmp(rLen, rTgtLen)
+		tooShort := a.pos()
+		a.bCond(a64CondCC, 0)
+
+		emptyPat := a.pos()
+		a.cbz(rTgtLen, 0)
+
+		a.cmpImm(rLen, StringView16MaxInline)
+		goArena := a.pos()
+		a.bCond(a64CondHI, 0)
+
+		// Inline ASCII case-insensitive prefix (rowLen <= 12, 1 <= tgtLen <= rowLen).
+		a.swarLower64(rLen, rPrefix, rMatch, rTmp)
+		a.movZ(rMatch, 4, 0)
+		a.cmp(rTgtLen, rMatch)
+		a.csel(rMatch, rTgtLen, rMatch, a64CondCC)
+		a.lslImm(rMatch, rMatch, 3)
+		a.movZ(rTmp, 32, 0)
+		a.sub(rMatch, rTmp, rMatch)
+		a.movZ(rTmp, 0xFFFF, 0)
+		a.movK(rTmp, 0xFFFF, 1)
+		a.lslv(rMatch, rTmp, rMatch)
+		a.and(rMatch, rMatch, rTmp)
+		a.and(rLen, rLen, rMatch)
+		a.swarLower64(rPrefix, rTgtPfx, rMatch, rTmp)
+		a.cmp(rLen, rPrefix)
+		nePfx := a.pos()
+		a.bCond(a64CondNE, 0)
+
+		a.cmpImm(rTgtLen, 4)
+		shortPat := a.pos()
+		a.bCond(a64CondLS, 0)
+
+		a.swarLower64(rLen, rTail, rMatch, rTmp)
+		a.swarLower64(rPrefix, rTgtTil, rMatch, rTmp)
+		a.subImm(rMatch, rTgtLen, 4)
+		a.lslImm(rMatch, rMatch, 3)
+		a.movZ(rTmp, 64, 0)
+		a.sub(rMatch, rTmp, rMatch)
+		a.movN(rTmp, 0, 0)
+		a.lslv(rMatch, rTmp, rMatch)
+		a.and(rLen, rLen, rMatch)
+		a.cmp(rLen, rPrefix)
+		a.cset(rMatch, a64CondEQ)
+		toSink = append(toSink, a.pos())
+		a.b(0)
+
+		// Arena ASCII case-insensitive prefix (rowLen > 12, 1 <= tgtLen <= rowLen).
+		a.patchBCond(goArena, a64CondHI, a.pos())
+		a.cmp(rTail, rArLen)
+		oobBranches = append(oobBranches, a.pos())
+		a.bCond(a64CondHI, 0)
+		a.sub(rMatch, rArLen, rTail)
+		a.cmp(rLen, rMatch)
+		oobBranches = append(oobBranches, a.pos())
+		a.bCond(a64CondHI, 0)
+
+		a.add(rTail, rArena, rTail)
+		a.movZ(rTmp, 0, 0)
+		innerHead := a.pos()
+		a.ldrBIdx(rLen, rTail, rTmp)
+		a.ldrBIdx(rPrefix, rTgtPtr, rTmp)
+		a.asciiLowerByte(rLen, rMatch)
+		a.asciiLowerByte(rPrefix, rMatch)
+		a.cmp(rLen, rPrefix)
+		neByte := a.pos()
+		a.bCond(a64CondNE, 0)
+		a.addImm(rTmp, rTmp, 1)
+		a.cmp(rTmp, rTgtLen)
+		a.bCond(a64CondLT, innerHead-a.pos())
+
+		a.patchCBZ(emptyPat, rTgtLen, a.pos())
+		a.patchBCond(shortPat, a64CondLS, a.pos())
+		a.movZ(rMatch, 1, 0)
+		toSink = append(toSink, a.pos())
+		a.b(0)
+
+		missPos := a.pos()
+		a.patchBCond(tooShort, a64CondCC, missPos)
+		a.patchBCond(nePfx, a64CondNE, missPos)
+		a.patchBCond(neByte, a64CondNE, missPos)
+		a.movZ(rMatch, 0, 0)
+
+	case StrOpContains, StrOpIContains:
+		ci := q.Op == StrOpIContains
+		a.cmp(rLen, rTgtLen)
+		tooShort := a.pos()
+		a.bCond(a64CondCC, 0)
+
+		emptyPat := a.pos()
+		a.cbz(rTgtLen, 0)
+
+		a.cmpImm(rLen, StringView16MaxInline)
+		goArena := a.pos()
+		a.bCond(a64CondHI, 0)
+
+		// Inline zero-loop contains check (rLen <= 12).
+		a.emitInlineContainsARM64(rLen, rPrefix, rTail, rTgtLen, rTgtPfx, rTgtTil, rMatch, rTmp, rCol, rArena, rArLen, rTgtPtr, ci)
+		// Reload outer-loop registers clobbered as temps.
+		a.ldrOff(rCol, a64Args, offStr16ColPtr)
+		a.ldrOff(rArena, a64Args, offStr16ArenaPtr)
+		a.ldrOff(rArLen, a64Args, offStr16ArenaLen)
+		a.ldrOff(rTgtPtr, a64Args, offStr16TargetPtr)
+		toSink = append(toSink, a.pos())
+		a.b(0)
+
+		// Arena single flattened loop (rowLen > 12, 1 <= tgtLen <= rowLen).
+		a.patchBCond(goArena, a64CondHI, a.pos())
+		a.cmp(rTail, rArLen)
+		oobBranches = append(oobBranches, a.pos())
+		a.bCond(a64CondHI, 0)
+		a.sub(rMatch, rArLen, rTail)
+		a.cmp(rLen, rMatch)
+		oobBranches = append(oobBranches, a.pos())
+		a.bCond(a64CondHI, 0)
+
+		// Repurpose: rCol=step(0), rArLen=bound, rArena=pos(0), rTgtPfx=j(0), rTgtTil=maxStart.
+		a.add(rTail, rArena, rTail)
+		a.sub(rTgtTil, rLen, rTgtLen) // maxStart = rowLen - tgtLen
+		a.addImm(rArLen, rTgtTil, 1)  // maxStart + 1
+		a.mul(rArLen, rArLen, rTgtLen)
+		a.movZ(rCol, 0, 0)    // step = 0
+		a.movZ(rArena, 0, 0)  // pos = 0
+		a.movZ(rTgtPfx, 0, 0) // j = 0
+
+		innerHead := a.pos()
+		a.add(rTmp, rArena, rTgtPfx) // pos + j
+		a.ldrBIdx(rLen, rTail, rTmp)
+		a.ldrBIdx(rPrefix, rTgtPtr, rTgtPfx)
+		if ci {
+			a.asciiLowerByte(rLen, rMatch)
+			a.asciiLowerByte(rPrefix, rMatch)
+		}
+		a.cmp(rLen, rPrefix)
+		byteNe := a.pos()
+		a.bCond(a64CondNE, 0)
+		// Byte matched: j++; if j == tgtLen -> HIT.
+		a.addImm(rTgtPfx, rTgtPfx, 1)
+		a.cmp(rTgtPfx, rTgtLen)
+		foundHit := a.pos()
+		a.bCond(a64CondEQ, 0)
+		toTail := a.pos()
+		a.b(0)
+		// Byte mismatched: j = 0; pos++; if pos > maxStart -> MISS.
+		a.patchBCond(byteNe, a64CondNE, a.pos())
+		a.movZ(rTgtPfx, 0, 0)
+		a.addImm(rArena, rArena, 1)
+		a.cmp(rArena, rTgtTil)
+		exhausted := a.pos()
+		a.bCond(a64CondHI, 0)
+
+		a.patchB(toTail, a.pos())
+		a.addImm(rCol, rCol, 1)
+		a.cmp(rCol, rArLen)
+		a.bCond(a64CondLT, innerHead-a.pos())
+
+		// Fallthrough / exhausted -> MISS (0).
+		a.patchBCond(exhausted, a64CondHI, a.pos())
+		a.movZ(rMatch, 0, 0)
+		afterArena := a.pos()
+		a.b(0)
+
+		// Hit -> MATCH (1).
+		a.patchBCond(foundHit, a64CondEQ, a.pos())
+		a.movZ(rMatch, 1, 0)
+		a.patchB(afterArena, a.pos())
+
+		// Reload outer-loop registers after arena loop.
+		a.ldrOff(rCol, a64Args, offStr16ColPtr)
+		a.ldrOff(rArena, a64Args, offStr16ArenaPtr)
+		a.ldrOff(rArLen, a64Args, offStr16ArenaLen)
+		a.ldrOff(rTgtPfx, a64Args, offStr16TargetPrefix)
+		a.ldrOff(rTgtTil, a64Args, offStr16TargetTail)
+		toSink = append(toSink, a.pos())
+		a.b(0)
+
+		a.patchCBZ(emptyPat, rTgtLen, a.pos())
+		a.movZ(rMatch, 1, 0)
+		toSink = append(toSink, a.pos())
+		a.b(0)
+
+		a.patchBCond(tooShort, a64CondCC, a.pos())
+		a.movZ(rMatch, 0, 0)
 	}
 
 	// Sink (rMatch in {0, 1}), strictly branchless.
@@ -583,8 +1008,8 @@ func VerifyARM64StrView16Code(words []uint32) error {
 			}
 			ins = s16A64Inst{kind: kAddReg, rd: rd, rn: rn, rm: rm}
 
-		// SUB Xd, Xn, Xm
-		case (w & 0xFFE0FC00) == 0xCB000000:
+		// SUB / MUL Xd, Xn, Xm
+		case (w&0xFFE0FC00) == 0xCB000000 || (w&0xFFE0FC00) == 0x9B007C00:
 			if err := checkRegWrite(pc, rd, false); err != nil {
 				return err
 			}
@@ -911,7 +1336,10 @@ func VerifyARM64StrView16Code(words []uint32) error {
 				}
 			case kALU:
 				if ins.rd < 16 {
-					pRn := st[ins.rn]
+					pRn := s16ProvNone
+					if ins.rn < 16 {
+						pRn = st[ins.rn]
+					}
 					pRm := s16ProvNone
 					if ins.rm < 16 {
 						pRm = st[ins.rm]

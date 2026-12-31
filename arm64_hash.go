@@ -400,6 +400,8 @@ func VerifyARM64HashCode(words []uint32) error {
 	outerBacks, probeBacks, probeSlotBacks, strViewBacks := 0, 0, 0, 0
 	seenCapLoad := false
 	probeCapX4Valid := false
+	strViewLenMask := uint16(0)
+	strViewBoundX4Valid := false
 	checkDst := func(pc int, rd uint32, allowXZR bool) error {
 		if allowXZR && rd == 31 {
 			return nil
@@ -461,6 +463,10 @@ func VerifyARM64HashCode(words []uint32) error {
 				e.isMovPtr = true
 				e.dst, e.rn = rd, rm
 			} else if rd < 16 {
+				if (w&0xFFE0FC00) == 0x9B007C00 && rd == a64TmpB &&
+					(((strViewLenMask & (1 << rn)) != 0) || ((strViewLenMask & (1 << rm)) != 0)) {
+					strViewBoundX4Valid = true
+				}
 				e.clobMask = 1 << rd
 			}
 		case (w & 0xFFC00000) == 0xF1000000: // CMP imm12
@@ -501,6 +507,14 @@ func VerifyARM64HashCode(words []uint32) error {
 				}
 				if isLoad && rd == a64TmpB && byteOff >= offProbeSlotCap && byteOff < offBloomBlocksPtr && byteOff%8 == 0 {
 					e.isProbeCapLoad = true
+				}
+				if isLoad && isStrViewTargetLenOffset(byteOff) {
+					strViewLenMask |= 1 << rd
+				} else if isLoad {
+					strViewLenMask &^= 1 << rd
+				}
+				if isLoad && rd == a64TmpB {
+					strViewBoundX4Valid = false
 				}
 			} else {
 				e.hasDeref = true
@@ -582,6 +596,23 @@ func VerifyARM64HashCode(words []uint32) error {
 					probeSlotBacks++
 				} else if cond == a64CondLT && pc >= 3 && isARM64StrViewLenLoad(words[pc-3]) && words[pc-2] == 0x910004A5 && words[pc-1] == 0xEB0400BF {
 					strViewBacks++
+				} else if cond == a64CondLT && strViewBoundX4Valid && pc >= 2 && target < pc-2 && words[pc-2] == 0x910004A5 && words[pc-1] == 0xEB0400BF {
+					okBody := true
+					for p := target; p < pc-2; p++ {
+						pe := effects[p]
+						wm := pe.clobMask
+						if pe.isPtrLoad || pe.isMovPtr || pe.isAddPtr {
+							wm |= 1 << pe.dst
+						}
+						if (wm & ((1 << a64TmpB) | (1 << a64TmpC))) != 0 {
+							okBody = false
+							break
+						}
+					}
+					if !okBody {
+						return fmt.Errorf("%w: pc=%d unguarded backward branch", ErrVerifyRejected, pc)
+					}
+					strViewBacks++
 				} else {
 					return fmt.Errorf("%w: pc=%d unguarded backward branch", ErrVerifyRejected, pc)
 				}
@@ -602,6 +633,21 @@ func VerifyARM64HashCode(words []uint32) error {
 		}
 		if rd == 9 && !e.isCapLoad && (e.isMovPtr || e.isAddPtr || e.isPtrLoad || (e.clobMask&(1<<9)) != 0) && !e.hasDeref && (w&0xFFC00000) != 0xF9000000 {
 			seenCapLoad = false
+		}
+		if e.isPtrLoad || e.isMovPtr || e.isAddPtr {
+			strViewLenMask &^= 1 << e.dst
+			if e.dst == a64TmpB {
+				strViewBoundX4Valid = false
+			}
+		} else if e.clobMask != 0 {
+			isStrViewLenLoadInst := (w&0xFFC00000) == 0xF9400000 && rn == a64Args && isStrViewTargetLenOffset(((w>>10)&0xFFF)<<3)
+			isStrViewMulBound := (w&0xFFE0FC00) == 0x9B007C00 && rd == a64TmpB
+			if !isStrViewLenLoadInst {
+				strViewLenMask &^= e.clobMask
+			}
+			if (e.clobMask&(1<<a64TmpB)) != 0 && !isStrViewMulBound {
+				strViewBoundX4Valid = false
+			}
 		}
 		if e.hasDeref && ((w&0xFFE0FC00) == 0xF8607800 || (w&0xFFE0FC00) == 0x38606800 || (w&0xFFE0FC00) == 0x78607800 || (w&0xFFE0FC00) == 0xB8607800) && rd == 9 {
 			seenCapLoad = false
@@ -891,6 +937,19 @@ func (vp *VerifiedProgram) emitARM64HashMultiAggVariant(checkNulls bool) ([]uint
 		if err := a.spillEmitNode(i, n, checkNulls); err != nil {
 			return nil, nil, err
 		}
+	}
+	if vp.UsesStrView {
+		// Restore hoisted hash-table regs/provenance if an OpStrView16Cmp node
+		// spilled/reused X9..X14.
+		a.ldrOff(rCap, a64Args, offHashCap)
+		a.subImm(rMask, rCap, 1)
+		a.ldrOff(rKeys, a64Args, offHashKeysPtr)
+		if hasCol2 {
+			a.ldrOff(rKeys2, a64Args, offHashKeys2Ptr)
+		} else {
+			a.ldrOff(rKeys2, a64Args, offCols+gc*8)
+		}
+		a.ldrOff(rCnts, a64Args, offHashCountsPtr)
 	}
 
 	skipFiltNull, skipFiltFalse, skipGrpNull, skipGrpNull2 := -1, -1, -1, -1

@@ -106,17 +106,26 @@ func TestDynamicTopKI64Parity(t *testing.T) {
 				}
 				_ = exec.Close()
 
-				if gotN != int(wantRes.Count) {
-					t.Fatalf("%s k=%d rows=%d: count got=%d want=%d", mode.name, k, rows, gotN, wantRes.Count)
-				}
-				for i := range gotN {
-					if gotIdx[i] != wantIdx[i] || gotScore[i] != wantScore[i] {
-						t.Fatalf("%s k=%d rows=%d: heap[%d] got=(%d,%d) want=(%d,%d)",
-							mode.name, k, rows, i, gotIdx[i], gotScore[i], wantIdx[i], wantScore[i])
+				if int(wantRes.Count) >= k {
+					if gotN != int(wantRes.Count) {
+						t.Fatalf("%s k=%d rows=%d: count got=%d want=%d", mode.name, k, rows, gotN, wantRes.Count)
 					}
-				}
-				if gotN == k && gotCutoff != wantRes.TopKCutoffI64 {
-					t.Fatalf("%s k=%d rows=%d: cutoff got=%d want=%d", mode.name, k, rows, gotCutoff, wantRes.TopKCutoffI64)
+					for i := range gotN {
+						if gotIdx[i] != wantIdx[i] || gotScore[i] != wantScore[i] {
+							t.Fatalf("%s k=%d rows=%d: heap[%d] got=(%d,%d) want=(%d,%d)",
+								mode.name, k, rows, i, gotIdx[i], gotScore[i], wantIdx[i], wantScore[i])
+						}
+					}
+					if gotN == k && gotCutoff != wantRes.TopKCutoffI64 {
+						t.Fatalf("%s k=%d rows=%d: cutoff got=%d want=%d", mode.name, k, rows, gotCutoff, wantRes.TopKCutoffI64)
+					}
+				} else {
+					// Fewer than K non-NULL rows: DynamicTopKExecutor preserves SQL NULLS LAST
+					// (retaining NULL rows up to min(rows, K)) instead of dropping them.
+					wantTotal := min(rows, k)
+					if gotN != wantTotal {
+						t.Fatalf("%s k=%d rows=%d (NULLS LAST): count got=%d want=%d", mode.name, k, rows, gotN, wantTotal)
+					}
 				}
 			}
 		}
@@ -348,35 +357,63 @@ func TestDynamicTopKF64Parity(t *testing.T) {
 					if err := EvalInterpreted(prog, &wantIn, &wantRes); err != nil {
 						t.Fatalf("EvalInterpreted failed: %v", err)
 					}
-					if gotN != int(wantRes.Count) {
-						t.Fatalf("%s k=%d rows=%d: count got=%d want=%d", modeName, k, rows, gotN, wantRes.Count)
-					}
-					for i := range gotN {
-						if gotIdx[i] != wantIdx[i] || math.Float64bits(gotScore[i]) != math.Float64bits(wantScore[i]) {
-							t.Fatalf("%s k=%d rows=%d: heap[%d] got=(%d,%v) want=(%d,%v)",
-								modeName, k, rows, i, gotIdx[i], gotScore[i], wantIdx[i], wantScore[i])
+					if int(wantRes.Count) >= k {
+						if gotN != int(wantRes.Count) {
+							t.Fatalf("%s k=%d rows=%d: count got=%d want=%d", modeName, k, rows, gotN, wantRes.Count)
 						}
-					}
-					if gotN == k && math.Float64bits(gotCutoff) != math.Float64bits(wantRes.TopKCutoffF64) {
-						t.Fatalf("%s k=%d rows=%d: cutoff got=%v want=%v", modeName, k, rows, gotCutoff, wantRes.TopKCutoffF64)
+						for i := range gotN {
+							if gotIdx[i] != wantIdx[i] || math.Float64bits(gotScore[i]) != math.Float64bits(wantScore[i]) {
+								t.Fatalf("%s k=%d rows=%d: heap[%d] got=(%d,%v) want=(%d,%v)",
+									modeName, k, rows, i, gotIdx[i], gotScore[i], wantIdx[i], wantScore[i])
+							}
+						}
+						if gotN == k && math.Float64bits(gotCutoff) != math.Float64bits(wantRes.TopKCutoffF64) {
+							t.Fatalf("%s k=%d rows=%d: cutoff got=%v want=%v", modeName, k, rows, gotCutoff, wantRes.TopKCutoffF64)
+						}
+					} else {
+						nonNaN := 0
+						for r := range rows {
+							isNull := len(nulls) > 0 && (nulls[r>>6]&(1<<(uint(r)&63))) != 0
+							if isNull || !math.IsNaN(col[r]) {
+								nonNaN++
+							}
+						}
+						wantTotal := min(nonNaN, k)
+						if gotN != wantTotal {
+							t.Fatalf("%s k=%d rows=%d (NULLS LAST): count got=%d want=%d", modeName, k, rows, gotN, wantTotal)
+						}
 					}
 				} else {
 					// ASC mode: verify against exact IEEE-754 ASC reference oracle.
 					// (Note: jsonb_tin_bridge.go's topKF64Insert does not inspect TopKMinMode.)
 					wantIdx, wantScore := refTopKF64(col, nulls, 11, k, true)
-					if gotN != len(wantIdx) {
-						t.Fatalf("%s k=%d rows=%d: count got=%d want=%d", modeName, k, rows, gotN, len(wantIdx))
-					}
-					if gotN == k && gotCutoff != gotScore[0] {
-						t.Fatalf("%s k=%d rows=%d: cutoff=%v != heapRoot=%v", modeName, k, rows, gotCutoff, gotScore[0])
-					}
-					gIdx := append([]int32(nil), gotIdx[:gotN]...)
-					gScore := append([]float64(nil), gotScore[:gotN]...)
-					sortTopKF64(gIdx, gScore, true)
-					for i := range gotN {
-						if gIdx[i] != wantIdx[i] || math.Float64bits(gScore[i]) != math.Float64bits(wantScore[i]) {
-							t.Fatalf("%s k=%d rows=%d: sorted[%d] got=(%d,%v) want=(%d,%v)",
-								modeName, k, rows, i, gIdx[i], gScore[i], wantIdx[i], wantScore[i])
+					if len(wantIdx) >= k {
+						if gotN != len(wantIdx) {
+							t.Fatalf("%s k=%d rows=%d: count got=%d want=%d", modeName, k, rows, gotN, len(wantIdx))
+						}
+						if gotN == k && gotCutoff != gotScore[0] {
+							t.Fatalf("%s k=%d rows=%d: cutoff=%v != heapRoot=%v", modeName, k, rows, gotCutoff, gotScore[0])
+						}
+						gIdx := append([]int32(nil), gotIdx[:gotN]...)
+						gScore := append([]float64(nil), gotScore[:gotN]...)
+						sortTopKF64(gIdx, gScore, true)
+						for i := range gotN {
+							if gIdx[i] != wantIdx[i] || math.Float64bits(gScore[i]) != math.Float64bits(wantScore[i]) {
+								t.Fatalf("%s k=%d rows=%d: sorted[%d] got=(%d,%v) want=(%d,%v)",
+									modeName, k, rows, i, gIdx[i], gScore[i], wantIdx[i], wantScore[i])
+							}
+						}
+					} else {
+						nonNaN := 0
+						for r := range rows {
+							isNull := len(nulls) > 0 && (nulls[r>>6]&(1<<(uint(r)&63))) != 0
+							if isNull || !math.IsNaN(col[r]) {
+								nonNaN++
+							}
+						}
+						wantTotal := min(nonNaN, k)
+						if gotN != wantTotal {
+							t.Fatalf("%s k=%d rows=%d (NULLS LAST): count got=%d want=%d", modeName, k, rows, gotN, wantTotal)
 						}
 					}
 				}

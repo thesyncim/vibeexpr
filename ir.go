@@ -21,7 +21,7 @@ const (
 	MaxBlooms = 4
 	// MaxStrViewCols bounds the number of composable German-style string column
 	// and target slots referenced by OpStrView16Cmp inside Program.
-	MaxStrViewCols = 4
+	MaxStrViewCols = 8
 	// MaxParams bounds the number of runtime scalar parameter slots per program.
 	MaxParams = 16
 	// MaxAggs bounds the number of fused aggregates in a SinkMultiAgg program.
@@ -571,14 +571,14 @@ type batchArgs struct {
 	ALPExcBitmapPtr     [MaxCols]uintptr        // offset 2296 (256 B, OpColRefALP)
 	ALPExcValsPtr       [MaxCols]uintptr        // offset 2552 (256 B, OpColRefALP)
 	CompressedBase      [MaxCols]int64          // offset 2808 (256 B, scalar — NOT pointers!)
-	StrViewColsPtr      [MaxStrViewCols]uintptr // offset 3064 (32 B, OpStrView16Cmp)
-	StrViewArenaPtr     [MaxStrViewCols]uintptr // offset 3096 (32 B, OpStrView16Cmp)
-	StrViewNullsPtr     [MaxStrViewCols]uintptr // offset 3128 (32 B, OpStrView16Cmp)
-	StrViewTargetPtr    [MaxStrViewCols]uintptr // offset 3160 (32 B, OpStrView16Cmp)
-	StrViewArenaLen     [MaxStrViewCols]uint64  // offset 3192 (32 B, scalar — NOT pointers!)
-	StrViewTargetLen    [MaxStrViewCols]uint64  // offset 3224 (32 B, scalar — NOT pointers!)
-	StrViewTargetPrefix [MaxStrViewCols]uint64  // offset 3256 (32 B, uint32 BE zero-extended, scalar)
-	StrViewTargetTail   [MaxStrViewCols]uint64  // offset 3288 (32 B, bytes 4..11 BE, scalar)
+	StrViewColsPtr      [MaxStrViewCols]uintptr // offset 3064 (64 B, OpStrView16Cmp)
+	StrViewArenaPtr     [MaxStrViewCols]uintptr // offset 3128 (64 B, OpStrView16Cmp)
+	StrViewNullsPtr     [MaxStrViewCols]uintptr // offset 3192 (64 B, OpStrView16Cmp)
+	StrViewTargetPtr    [MaxStrViewCols]uintptr // offset 3256 (64 B, OpStrView16Cmp)
+	StrViewArenaLen     [MaxStrViewCols]uint64  // offset 3320 (64 B, scalar — NOT pointers!)
+	StrViewTargetLen    [MaxStrViewCols]uint64  // offset 3384 (64 B, scalar — NOT pointers!)
+	StrViewTargetPrefix [MaxStrViewCols]uint64  // offset 3448 (64 B, uint32 BE zero-extended, scalar)
+	StrViewTargetTail   [MaxStrViewCols]uint64  // offset 3512 (64 B, bytes 4..11 BE, scalar)
 }
 
 const (
@@ -640,14 +640,14 @@ const (
 	offALPExcValsPtr       = 2552
 	offCompressedBase      = 2808
 	offStrViewColsPtr      = 3064
-	offStrViewArenaPtr     = 3096
-	offStrViewNullsPtr     = 3128
-	offStrViewTargetPtr    = 3160
-	offStrViewArenaLen     = 3192
-	offStrViewTargetLen    = 3224
-	offStrViewTargetPrefix = 3256
-	offStrViewTargetTail   = 3288
-	batchArgsSize          = 3320
+	offStrViewArenaPtr     = 3128
+	offStrViewNullsPtr     = 3192
+	offStrViewTargetPtr    = 3256
+	offStrViewArenaLen     = 3320
+	offStrViewTargetLen    = 3384
+	offStrViewTargetPrefix = 3448
+	offStrViewTargetTail   = 3512
+	batchArgsSize          = 3576
 )
 
 // isBatchArgsPointerOffset is the single authoritative predicate identifying
@@ -842,7 +842,7 @@ func (p *Program) CheckBounds(in *EvalInput) error {
 			c := p.Nodes[i].Col
 			t := p.Nodes[i].Imm
 			op := StrView16Op(p.Nodes[i].Mask)
-			if int(c) >= MaxStrViewCols || t < 0 || t >= MaxStrViewCols || op < StrOpEq || op > StrOpIsNotNull {
+			if int(c) >= MaxStrViewCols || t < 0 || t >= MaxStrViewCols || op < StrOpEq || op > StrOpIContains {
 				return ErrInvalidIR
 			}
 			strViewColMask |= 1 << c
