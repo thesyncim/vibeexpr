@@ -24,9 +24,14 @@ func (a *a64Asm) sturX(rt, rn, off uint32) {
 func fixedWireRowBytes(specs []WireColSpec) uint64 {
 	total := uint64(7)
 	for _, s := range specs {
-		if s.Kind == WireColBool {
+		switch s.Kind {
+		case WireColInt4:
+			total += 8
+		case WireColInt2:
+			total += 6
+		case WireColBool:
 			total += 5
-		} else {
+		default:
 			total += 12
 		}
 	}
@@ -169,7 +174,12 @@ func EmitARM64WireBinaryNoNull(specs []WireColSpec) ([]uint32, []byte, error) {
 
 		for i, s := range specs {
 			need := uint32(12)
-			if s.Kind == WireColBool {
+			switch s.Kind {
+			case WireColInt4:
+				need = 8
+			case WireColInt2:
+				need = 6
+			case WireColBool:
 				need = 5
 			}
 			if off+need > 255 {
@@ -189,6 +199,21 @@ func EmitARM64WireBinaryNoNull(specs []WireColSpec) ([]uint32, []byte, error) {
 				a.rev64(rTmpA, rTmpA)
 				a.sturX(rTmpA, rCur, off+4)
 				off += 12
+			case WireColInt4:
+				a.movZ(rTmpB, 4, 0)
+				a.rev32(rTmpB, rTmpB)
+				a.sturW(rTmpB, rCur, off)
+				a.rev32(rTmpA, rTmpA)
+				a.sturW(rTmpA, rCur, off+4)
+				off += 8
+			case WireColInt2:
+				a.movZ(rTmpB, 2, 0)
+				a.rev32(rTmpB, rTmpB)
+				a.sturW(rTmpB, rCur, off)
+				a.rev32(rTmpA, rTmpA)
+				a.lsrImm(rTmpA, rTmpA, 16)
+				a.sturH(rTmpA, rCur, off+4)
+				off += 6
 			case WireColBool:
 				a.sturW(rBE1, rCur, off)
 				a.cmp(rTmpA, a64XZR)

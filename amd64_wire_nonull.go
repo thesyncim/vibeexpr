@@ -88,6 +88,8 @@ func EmitAMD64WireBinaryNoNull(specs []WireColSpec) ([]byte, error) {
 
 	hdr64 := prebakeWireHeader64(rowBytes, uint16(len(specs)))
 	be32Eight := uint32(0x08000000)
+	be32Four := uint32(0x04000000)
+	be32Two := uint32(0x02000000)
 	be32One := uint32(0x01000000)
 
 	emitRowAt := func(rowReg uint8, baseOff uint32) uint32 {
@@ -111,6 +113,20 @@ func EmitAMD64WireBinaryNoNull(specs []WireColSpec) ([]byte, error) {
 				a.bswap64(x64RAX)
 				a.storeOutQDisp(x64R10, x64RAX, off+4)
 				off += 12
+			case WireColInt4:
+				a.movImm64(x64RDX, int64(be32Four))
+				a.storeOutWDisp(x64R10, x64RDX, off)
+				a.bswap32(x64RAX)
+				a.storeOutWDisp(x64R10, x64RAX, off+4)
+				off += 8
+			case WireColInt2:
+				a.movImm64(x64RDX, int64(be32Two))
+				a.storeOutWDisp(x64R10, x64RDX, off)
+				a.movRR(x64RDX, x64RAX)
+				a.shrImm(x64RDX, 8)
+				a.storeOutBDisp(x64R10, x64RDX, off+4)
+				a.storeOutBDisp(x64R10, x64RAX, off+5)
+				off += 6
 			case WireColBool:
 				a.movImm64(x64RDX, int64(be32One))
 				a.storeOutWDisp(x64R10, x64RDX, off)

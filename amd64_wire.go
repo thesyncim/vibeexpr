@@ -78,7 +78,12 @@ func EmitAMD64WireBinary(specs []WireColSpec) ([]byte, error) {
 	a.movImm64(x64RDX, 7)
 	for i, s := range specs {
 		colBytes := uint8(12)
-		if s.Kind == WireColBool {
+		switch s.Kind {
+		case WireColInt4:
+			colBytes = 8
+		case WireColInt2:
+			colBytes = 6
+		case WireColBool:
 			colBytes = 5
 		}
 		a.loadDisp32(x64R9, x64RDI, offWireColNullsPtrs+uint32(i)*8)
@@ -186,6 +191,27 @@ func EmitAMD64WireBinary(specs []WireColSpec) ([]byte, error) {
 			a.addImm1(x64RCX)
 			a.storeWIdx4(x64R9, x64RCX, x64RAX)
 			a.addImm8(x64R10, 8)
+		case WireColInt4:
+			a.movImm64(x64RDX, 4)
+			a.bswap32(x64RDX)
+			a.storeWIdx4(x64R9, x64RCX, x64RDX)
+			a.addImm8(x64R10, 4)
+			a.movRR(x64R9, x64R10)
+			a.bswap32(x64RAX)
+			a.storeWIdx4(x64R9, x64RCX, x64RAX)
+			a.addImm8(x64R10, 4)
+		case WireColInt2:
+			a.movImm64(x64RDX, 2)
+			a.bswap32(x64RDX)
+			a.storeWIdx4(x64R9, x64RCX, x64RDX)
+			a.addImm8(x64R10, 4)
+			a.movRR(x64R9, x64R10)
+			a.movRR(x64RDX, x64RAX)
+			a.shrImm(x64RDX, 8)
+			a.storeBIdx(x64R9, x64RCX, x64RDX)
+			a.addImm1(x64RCX)
+			a.storeBIdx(x64R9, x64RCX, x64RAX)
+			a.addImm8(x64R10, 2)
 		case WireColBool:
 			a.movImm64(x64RDX, 1)
 			a.bswap32(x64RDX)

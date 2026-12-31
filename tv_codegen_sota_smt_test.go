@@ -349,3 +349,35 @@ func TestTVSOTA_StrViewHashProbeTail8FastRejectAndBE64(t *testing.T) {
 		}
 	}
 }
+
+func TestTVSOTA_WireColInt4Int2Endianness(t *testing.T) {
+	z3 := findZ3SIMD(t)
+	// Prove for ALL 2^64 int64 values x:
+	// 1. REV32(x) / BSWAP32(x) low 32 bits stored LE == big-endian int32(x).
+	// 2. LSR(REV32(x), 16) low 16 bits stored LE == (byte(x>>8), byte(x)) == big-endian int16(x).
+	q := `(set-logic QF_BV)
+(declare-const x (_ BitVec 64))
+(define-fun rev32 ((v (_ BitVec 32))) (_ BitVec 32)
+  (concat ((_ extract 7 0) v)
+  (concat ((_ extract 15 8) v)
+  (concat ((_ extract 23 16) v)
+          ((_ extract 31 24) v)))))
+(define-fun x32 () (_ BitVec 32) ((_ extract 31 0) x))
+(define-fun r32 () (_ BitVec 32) (rev32 x32))
+(define-fun r16 () (_ BitVec 16) ((_ extract 15 0) (bvlshr r32 #x00000010)))
+(assert (or
+  ; LE store bytes of r32 equal BE bytes of int32(x)
+  (distinct ((_ extract 7 0) r32)   ((_ extract 31 24) x32))
+  (distinct ((_ extract 15 8) r32)  ((_ extract 23 16) x32))
+  (distinct ((_ extract 23 16) r32) ((_ extract 15 8) x32))
+  (distinct ((_ extract 31 24) r32) ((_ extract 7 0) x32))
+  ; LE store bytes of r16 equal BE bytes of int16(x) and AMD64 (x>>8, x)
+  (distinct ((_ extract 7 0) r16)   ((_ extract 15 8) x))
+  (distinct ((_ extract 15 8) r16)  ((_ extract 7 0) x))
+  (distinct ((_ extract 7 0) (bvlshr x #x0000000000000008)) ((_ extract 15 8) x))))
+(check-sat)
+`
+	if out := runZ3(t, z3, q); out != "unsat" {
+		t.Fatalf("WireColInt4/Int2 endianness proof expected unsat, got %q", out)
+	}
+}

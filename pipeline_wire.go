@@ -13,6 +13,22 @@ import (
 // from the descriptor, out-of-line bytes from the shared arena).
 const WireColStrView16 PipelineWireColKind = WireColBytes + 1
 
+// WireColInt4 emits int64 values as 4-byte big-endian PGv3 INT4 (OID 23) binary cells.
+const WireColInt4 PipelineWireColKind = WireColStrView16 + 1
+
+// WireColInt2 emits int64 values as 2-byte big-endian PGv3 INT2 (OID 21) binary cells.
+const WireColInt2 PipelineWireColKind = WireColStrView16 + 2
+
+func appendPGInt32Bin(dst []byte, v int64) []byte {
+	u := uint32(int32(v))
+	return append(dst, 0, 0, 0, 4, byte(u>>24), byte(u>>16), byte(u>>8), byte(u))
+}
+
+func appendPGInt16Bin(dst []byte, v int64) []byte {
+	u := uint16(int16(v))
+	return append(dst, 0, 0, 0, 2, byte(u>>8), byte(u))
+}
+
 func beginDataRow(dst []byte, numCols uint16) (out []byte, start int) {
 	start = len(dst)
 	out = append(dst, 'D', 0, 0, 0, 0, byte(numCols>>8), byte(numCols))
@@ -153,7 +169,7 @@ func (cols *PipelineCols) validateWireCols(wireCols []PipelineWireCol) error {
 			return ErrBounds
 		}
 		switch wc.Kind {
-		case WireColInt64, WireColBool:
+		case WireColInt64, WireColInt4, WireColInt2, WireColBool:
 			if len(cols.Cols[c]) < rowCount {
 				return ErrBounds
 			}
@@ -195,6 +211,20 @@ func (cols *PipelineCols) appendWireRowsNoNull(dst []byte, wireCols []PipelineWi
 					dst = appendPGInt64Bin(dst, v)
 				} else {
 					dst = appendPGInt64Text(dst, v)
+				}
+			case WireColInt4:
+				v := cols.Cols[c][r]
+				if wc.Binary {
+					dst = appendPGInt32Bin(dst, v)
+				} else {
+					dst = appendPGInt64Text(dst, int64(int32(v)))
+				}
+			case WireColInt2:
+				v := cols.Cols[c][r]
+				if wc.Binary {
+					dst = appendPGInt16Bin(dst, v)
+				} else {
+					dst = appendPGInt64Text(dst, int64(int16(v)))
 				}
 			case WireColFloat64:
 				v := cols.F64Cols[c][r]
@@ -243,6 +273,20 @@ func (cols *PipelineCols) appendWireRowsNulls(dst []byte, wireCols []PipelineWir
 					dst = appendPGInt64Bin(dst, v)
 				} else {
 					dst = appendPGInt64Text(dst, v)
+				}
+			case WireColInt4:
+				v := cols.Cols[c][r]
+				if wc.Binary {
+					dst = appendPGInt32Bin(dst, v)
+				} else {
+					dst = appendPGInt64Text(dst, int64(int32(v)))
+				}
+			case WireColInt2:
+				v := cols.Cols[c][r]
+				if wc.Binary {
+					dst = appendPGInt16Bin(dst, v)
+				} else {
+					dst = appendPGInt64Text(dst, int64(int16(v)))
 				}
 			case WireColFloat64:
 				v := cols.F64Cols[c][r]

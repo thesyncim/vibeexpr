@@ -81,7 +81,7 @@ func validateNativeWireSpecs(specs []WireColSpec) error {
 			return fmt.Errorf("%w: wire col[%d].ColIdx %d out of [0,%d)", ErrInvalidIR, i, s.ColIdx, MaxCols)
 		}
 		switch s.Kind {
-		case WireColInt64, WireColFloat64, WireColBool:
+		case WireColInt64, WireColInt4, WireColInt2, WireColFloat64, WireColBool:
 		case WireColStrView16:
 			return fmt.Errorf("%w: native fixed-width wire emitter does not support WireColStrView16", ErrUnsupported)
 		default:
@@ -159,7 +159,12 @@ func EmitARM64WireBinary(specs []WireColSpec) ([]uint32, []byte, error) {
 	a.movZ(w64RowBytes, 7, 0)
 	for i, s := range specs {
 		colBytes := uint32(12)
-		if s.Kind == WireColBool {
+		switch s.Kind {
+		case WireColInt4:
+			colBytes = 8
+		case WireColInt2:
+			colBytes = 6
+		case WireColBool:
 			colBytes = 5
 		}
 		a.ldrOff(w64Ptr, w64Args, offWireColNullsPtrs+uint32(i)*8)
@@ -252,6 +257,23 @@ func EmitARM64WireBinary(specs []WireColSpec) ([]uint32, []byte, error) {
 			a.lsrImm(w64TmpC, w64TmpA, 32)
 			a.strWIdx4(w64TmpC, w64Cursor, w64One)
 			a.addImm(w64Cursor, w64Cursor, 8)
+		case WireColInt4:
+			a.movZ(w64TmpB, 4, 0)
+			a.rev32(w64TmpB, w64TmpB)
+			a.strWIdx4(w64TmpB, w64Cursor, w64Zero)
+			a.addImm(w64Cursor, w64Cursor, 4)
+			a.rev32(w64TmpA, w64TmpA)
+			a.strWIdx4(w64TmpA, w64Cursor, w64Zero)
+			a.addImm(w64Cursor, w64Cursor, 4)
+		case WireColInt2:
+			a.movZ(w64TmpB, 2, 0)
+			a.rev32(w64TmpB, w64TmpB)
+			a.strWIdx4(w64TmpB, w64Cursor, w64Zero)
+			a.addImm(w64Cursor, w64Cursor, 4)
+			a.rev32(w64TmpA, w64TmpA)
+			a.lsrImm(w64TmpA, w64TmpA, 16)
+			a.strhIdx(w64TmpA, w64Cursor, w64Zero)
+			a.addImm(w64Cursor, w64Cursor, 2)
 		case WireColBool:
 			a.rev32(w64TmpB, w64One)
 			a.strWIdx4(w64TmpB, w64Cursor, w64Zero)

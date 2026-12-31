@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"math"
 	"math/bits"
+	"runtime"
 	"testing"
 )
 
@@ -64,7 +65,7 @@ func newWireEmuMem(specs []WireColSpec, in *WireBinaryInput) *wireEmuMem {
 		put(offWireColKinds+uint32(i)*8, uint64(s.Kind))
 		c := s.ColIdx
 		switch s.Kind {
-		case WireColInt64, WireColBool:
+		case WireColInt64, WireColInt4, WireColInt2, WireColBool:
 			buf := make([]byte, len(in.Cols[c])*8)
 			for r, v := range in.Cols[c] {
 				binary.LittleEndian.PutUint64(buf[r*8:], uint64(v))
@@ -1356,4 +1357,212 @@ func TestWireAMD64VerifierNegative(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestWireBinaryInt4Int2AllArchsParityAndZeroAlloc(t *testing.T) {
+	specs := []WireColSpec{
+		{Kind: WireColInt64, ColIdx: 0},
+		{Kind: WireColInt4, ColIdx: 1},
+		{Kind: WireColInt2, ColIdx: 2},
+		{Kind: WireColFloat64, ColIdx: 3},
+		{Kind: WireColBool, ColIdx: 4},
+	}
+	const rows = 9 // odd count to exercise 2x unroll + tail
+	i64 := []int64{0, 1, -1, 42, -42, math.MinInt32, math.MaxInt32, math.MinInt64, math.MaxInt64}
+	i4 := []int64{0, 1, -1, 123456, -123456, math.MinInt32, math.MaxInt32, 0x01020304, -0x01020304}
+	i2 := []int64{0, 1, -1, 1234, -1234, math.MinInt16, math.MaxInt16, 0x1234, -0x1234}
+	f64 := []float64{0, 1.5, -2.5, 3.125, -4.25, 5.5, 6.75, 7.0, -8.0}
+	bcol := []int64{0, 1, 1, 0, 1, 0, 1, 0, 1}
+	nulls := []uint64{0b000101001} // rows 0, 3, 5 NULL
+
+	makeInput := func(withNulls, withSel bool, outCap int) WireBinaryInput {
+		var in WireBinaryInput
+		in.RowCount = rows
+		in.Cols[0] = i64
+		in.Cols[1] = i4
+		in.Cols[2] = i2
+		in.F64Cols[3] = f64
+		in.Cols[4] = bcol
+		if withNulls {
+			in.ColNulls[1] = nulls
+			in.ColNulls[2] = nulls
+			in.ColNulls[4] = nulls
+		}
+		if withSel {
+			in.SelIndices = []uint32{8, 5, 2, 0, 6}
+		}
+		in.Out = make([]byte, outCap)
+		return in
+	}
+
+	armNull, _, err := EmitARM64WireBinary(specs)
+	if err != nil {
+		t.Fatalf("EmitARM64WireBinary: %v", err)
+	}
+	armNoNull, _, err := EmitARM64WireBinaryNoNull(specs)
+	if err != nil {
+		t.Fatalf("EmitARM64WireBinaryNoNull: %v", err)
+	}
+	amdNull, err := EmitAMD64WireBinary(specs)
+	if err != nil {
+		t.Fatalf("EmitAMD64WireBinary: %v", err)
+	}
+	amdNoNull, err := EmitAMD64WireBinaryNoNull(specs)
+	if err != nil {
+		t.Fatalf("EmitAMD64WireBinaryNoNull: %v", err)
+	}
+
+	for _, withNulls := range []bool{false, true} {
+		for _, withSel := range []bool{false, true} {
+			name := fmt.Sprintf("nulls=%v/sel=%v", withNulls, withSel)
+			t.Run(name, func(t *testing.T) {
+				wantIn := makeInput(withNulls, withSel, rows*64)
+				wantN, err := EvalWireBinaryFallback(specs, &wantIn)
+				if err != nil {
+					t.Fatalf("fallback: %v", err)
+				}
+				want := wantIn.Out[:wantN]
+
+				// ARM64 nullable
+				inA := makeInput(withNulls, withSel, rows*64)
+				mA := newWireEmuMem(specs, &inA)
+				if err := runARM64WireEmu(armNull, mA); err != nil {
+					t.Fatalf("ARM64 nullable emu: %v", err)
+				}
+				if mA.oobFlag() != 0 || !bytes.Equal(mA.out[:mA.outPos()], want) {
+					t.Fatalf("ARM64 nullable mismatch: oob=%d got=%x want=%x", mA.oobFlag(), mA.out[:mA.outPos()], want)
+				}
+				// AMD64 nullable
+				inX := makeInput(withNulls, withSel, rows*64)
+				mX := newWireEmuMem(specs, &inX)
+				if err := runAMD64WireEmu(amdNull, mX); err != nil {
+					t.Fatalf("AMD64 nullable emu: %v", err)
+				}
+				if mX.oobFlag() != 0 || !bytes.Equal(mX.out[:mX.outPos()], want) {
+					t.Fatalf("AMD64 nullable mismatch: oob=%d got=%x want=%x", mX.oobFlag(), mX.out[:mX.outPos()], want)
+				}
+				if !withNulls {
+					// ARM64 NoNull
+					inAN := makeInput(false, withSel, rows*64)
+					mAN := newWireEmuMem(specs, &inAN)
+					if err := runARM64WireEmu(armNoNull, mAN); err != nil {
+						t.Fatalf("ARM64 NoNull emu: %v", err)
+					}
+					if mAN.oobFlag() != 0 || !bytes.Equal(mAN.out[:mAN.outPos()], want) {
+						t.Fatalf("ARM64 NoNull mismatch: oob=%d", mAN.oobFlag())
+					}
+					// AMD64 NoNull
+					inXN := makeInput(false, withSel, rows*64)
+					mXN := newWireEmuMem(specs, &inXN)
+					if err := runAMD64WireEmu(amdNoNull, mXN); err != nil {
+						t.Fatalf("AMD64 NoNull emu: %v", err)
+					}
+					if mXN.oobFlag() != 0 || !bytes.Equal(mXN.out[:mXN.outPos()], want) {
+						t.Fatalf("AMD64 NoNull mismatch: oob=%d", mXN.oobFlag())
+					}
+				}
+				// OOB guard check (output 1 byte too short).
+				inOOB := makeInput(withNulls, withSel, wantN-1)
+				mOA := newWireEmuMem(specs, &inOOB)
+				if err := runARM64WireEmu(armNull, mOA); err != nil {
+					t.Fatalf("ARM64 OOB emu: %v", err)
+				}
+				if mOA.oobFlag() == 0 {
+					t.Fatalf("ARM64 expected OOB flag for short buffer")
+				}
+				mOX := newWireEmuMem(specs, &inOOB)
+				if err := runAMD64WireEmu(amdNull, mOX); err != nil {
+					t.Fatalf("AMD64 OOB emu: %v", err)
+				}
+				if mOX.oobFlag() == 0 {
+					t.Fatalf("AMD64 expected OOB flag for short buffer")
+				}
+			})
+		}
+	}
+
+	// Engine.CompileWire native end-to-end + warm 0 allocs/op.
+	eng, err := NewEngine(EngineOptions{})
+	if err != nil {
+		t.Fatalf("NewEngine: %v", err)
+	}
+	defer func() { _ = eng.Close() }()
+	cw, err := eng.CompileWire(specs)
+	if err != nil {
+		t.Fatalf("CompileWire: %v", err)
+	}
+	if NativeJITSupported() && (runtime.GOARCH == "arm64" || runtime.GOARCH == "amd64") && !cw.IsNative() {
+		t.Fatalf("expected native CompileWire for WireColInt4/Int2")
+	}
+	if cw.Plan().MaxRowBytes() != 7+12+8+6+12+5 {
+		t.Fatalf("MaxRowBytes = %d, want 50", cw.Plan().MaxRowBytes())
+	}
+	inNat := makeInput(false, false, rows*64)
+	nNat, err := cw.Emit(&inNat)
+	if err != nil {
+		t.Fatalf("native Emit: %v", err)
+	}
+	inRef := makeInput(false, false, rows*64)
+	nRef, err := EvalWireBinaryFallback(specs, &inRef)
+	if err != nil || nNat != nRef || !bytes.Equal(inNat.Out[:nNat], inRef.Out[:nRef]) {
+		t.Fatalf("native vs fallback mismatch: nNat=%d nRef=%d err=%v", nNat, nRef, err)
+	}
+	allocs := testing.AllocsPerRun(50, func() {
+		if n, e := cw.Emit(&inNat); e != nil || n != nNat {
+			t.Fatalf("warm Emit: n=%d err=%v", n, e)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("native CompileWire warm allocs = %.2f, want 0", allocs)
+	}
+}
+
+func BenchmarkWireBinaryInt4Int2(b *testing.B) {
+	const rows = 4096
+	specs := []WireColSpec{
+		{Kind: WireColInt64, ColIdx: 0},
+		{Kind: WireColInt4, ColIdx: 1},
+		{Kind: WireColInt2, ColIdx: 2},
+		{Kind: WireColBool, ColIdx: 3},
+	}
+	var in WireBinaryInput
+	in.RowCount = rows
+	in.Cols[0] = make([]int64, rows)
+	in.Cols[1] = make([]int64, rows)
+	in.Cols[2] = make([]int64, rows)
+	in.Cols[3] = make([]int64, rows)
+	for i := range rows {
+		in.Cols[0][i] = int64(i * 1000)
+		in.Cols[1][i] = int64(i - 2048)
+		in.Cols[2][i] = int64(i % 1000)
+		in.Cols[3][i] = int64(i & 1)
+	}
+	in.Out = make([]byte, rows*64)
+	eng, err := NewEngine(EngineOptions{})
+	if err != nil {
+		b.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+	cw, err := eng.CompileWire(specs)
+	if err != nil {
+		b.Fatal(err)
+	}
+	b.Run("NativeJIT", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			if _, err := cw.Emit(&in); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
+	b.Run("Fallback", func(b *testing.B) {
+		b.ReportAllocs()
+		b.ResetTimer()
+		for range b.N {
+			if _, err := EvalWireBinaryFallback(specs, &in); err != nil {
+				b.Fatal(err)
+			}
+		}
+	})
 }

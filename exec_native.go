@@ -1534,7 +1534,7 @@ func prepareWireBinaryArgs(specCopy []WireColSpec, in *WireBinaryInput, wa *wire
 		c := sp.ColIdx
 		wa.ColKinds[i] = uint64(sp.Kind)
 		switch sp.Kind {
-		case WireColInt64, WireColBool:
+		case WireColInt64, WireColInt4, WireColInt2, WireColBool:
 			if len(in.Cols[c]) < in.RowCount {
 				return ErrBounds
 			}

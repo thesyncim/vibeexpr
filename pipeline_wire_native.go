@@ -81,6 +81,10 @@ func validateWireBinarySpecs(specs []WireColSpec) (WireBinaryPlan, error) {
 		switch s.Kind {
 		case WireColInt64, WireColFloat64:
 			maxRow += 12 // 4-byte length (8) + 8-byte BE payload
+		case WireColInt4:
+			maxRow += 8 // 4-byte length (4) + 4-byte BE payload
+		case WireColInt2:
+			maxRow += 6 // 4-byte length (2) + 2-byte BE payload
 		case WireColBool:
 			maxRow += 5 // 4-byte length (1) + 1-byte bool payload
 		case WireColStrView16:
@@ -200,7 +204,7 @@ func EvalWireBinaryFallback(specs []WireColSpec, in *WireBinaryInput) (written i
 			return 0, ErrInvalidIR
 		}
 		switch sc.Kind {
-		case WireColInt64, WireColBool:
+		case WireColInt64, WireColInt4, WireColInt2, WireColBool:
 			if rowCount > 0 && len(in.Cols[c]) < rowCount {
 				return 0, ErrBounds
 			}
@@ -262,6 +266,10 @@ func EvalWireBinaryFallback(specs []WireColSpec, in *WireBinaryInput) (written i
 			switch sc.Kind {
 			case WireColInt64, WireColFloat64:
 				rowBytes += 12
+			case WireColInt4:
+				rowBytes += 8
+			case WireColInt2:
+				rowBytes += 6
 			case WireColBool:
 				rowBytes += 5
 			case WireColStrView16:
@@ -311,6 +319,22 @@ func EvalWireBinaryFallback(specs []WireColSpec, in *WireBinaryInput) (written i
 				out[pos+3] = 8
 				binary.BigEndian.PutUint64(out[pos+4:pos+12], v)
 				pos += 12
+			case WireColInt4:
+				v := uint32(int32(in.Cols[c][r]))
+				out[pos] = 0
+				out[pos+1] = 0
+				out[pos+2] = 0
+				out[pos+3] = 4
+				binary.BigEndian.PutUint32(out[pos+4:pos+8], v)
+				pos += 8
+			case WireColInt2:
+				v := uint16(int16(in.Cols[c][r]))
+				out[pos] = 0
+				out[pos+1] = 0
+				out[pos+2] = 0
+				out[pos+3] = 2
+				binary.BigEndian.PutUint16(out[pos+4:pos+6], v)
+				pos += 6
 			case WireColFloat64:
 				u := math.Float64bits(in.F64Cols[c][r])
 				out[pos] = 0
