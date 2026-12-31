@@ -480,12 +480,12 @@ func TestPrefixHashAndHashGroupDifferential50K(t *testing.T) {
 }
 
 func TestHashVerifierNegatives(t *testing.T) {
-	// ARM64: reject unguarded backward branch, forbidden X19 write, untrusted base deref.
+	// ARM64: reject unguarded backward branch, forbidden X18 write, untrusted base deref.
 	if err := VerifyARM64HashCode([]uint32{0x17FFFFFF, a64RET}); !errors.Is(err, ErrVerifyRejected) {
 		t.Fatalf("expected ARM64 unguarded back-branch reject, got %v", err)
 	}
-	if err := VerifyARM64HashCode([]uint32{0xD2800013, a64RET}); !errors.Is(err, ErrVerifyRejected) {
-		t.Fatalf("expected ARM64 X19 write reject, got %v", err)
+	if err := VerifyARM64HashCode([]uint32{0xD2800012, a64RET}); !errors.Is(err, ErrVerifyRejected) {
+		t.Fatalf("expected ARM64 X18 write reject, got %v", err)
 	}
 	// Load scalar offHashCap into X9 and try to dereference it as a pointer!
 	var a a64Asm
@@ -504,8 +504,8 @@ func TestHashVerifierNegatives(t *testing.T) {
 	if err := VerifyAMD64HashCode(x.b); !errors.Is(err, ErrVerifyRejected) {
 		t.Fatalf("expected AMD64 offHashCap-as-pointer reject, got %v", err)
 	}
-	if err := VerifyAMD64HashCode([]byte{0x48, 0x89, 0xC3, 0xC3}); !errors.Is(err, ErrVerifyRejected) {
-		t.Fatalf("expected AMD64 RBX write reject, got %v", err)
+	if err := VerifyAMD64HashCode([]byte{0x48, 0x89, 0xC5, 0xC3}); !errors.Is(err, ErrVerifyRejected) {
+		t.Fatalf("expected AMD64 RBP write reject, got %v", err)
 	}
 	// Unguarded backward Jcc (JL -6)
 	if err := VerifyAMD64HashCode([]byte{0x0F, 0x8C, 0xFA, 0xFF, 0xFF, 0xFF, 0xC3}); !errors.Is(err, ErrVerifyRejected) {

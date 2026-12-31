@@ -48,7 +48,7 @@ func TestAMD64SOTAVerifierNegative(t *testing.T) {
 			t.Fatalf("valid VPANDN rejected: %v", err)
 		}
 	}
-	// VPANDN with YMM8 in dst, vvvv, rm
+	// VPANDN with YMM8..YMM15 is now permitted (callee-saved regs preserved by callJITCode).
 	for _, tc := range []struct {
 		name      string
 		d, vn, rm uint8
@@ -63,7 +63,9 @@ func TestAMD64SOTAVerifierNegative(t *testing.T) {
 		a.emit(0xDF, modrm(3, tc.d, tc.rm))
 		a.vzeroupper()
 		a.emit(0xC3)
-		mustReject(tc.name, VerifyAMD64Code, a.b)
+		if err := VerifyAMD64Code(a.b); err != nil {
+			t.Fatalf("%s unexpectedly rejected: %v", tc.name, err)
+		}
 	}
 
 	// Valid VPSLLQ ymm2, ymm3, 17
@@ -76,14 +78,12 @@ func TestAMD64SOTAVerifierNegative(t *testing.T) {
 			t.Fatalf("valid VPSLLQ rejected: %v", err)
 		}
 	}
-	// VPSLLQ invalid encodings
+	// VPSLLQ invalid encodings (YMM8..15 are now allowed)
 	for _, tc := range []struct {
 		name         string
 		dst, rm, ext uint8
 		imm          uint8
 	}{
-		{"vpsllq_dst_ymm8", 8, 1, 6, 3},
-		{"vpsllq_rm_ymm8", 1, 8, 6, 3},
 		{"vpsllq_ext_0", 1, 2, 0, 3},
 		{"vpsllq_ext_3", 1, 2, 3, 3},
 		{"vpsllq_ext_7", 1, 2, 7, 3},
@@ -161,7 +161,7 @@ func TestAMD64SOTAVerifierNegative(t *testing.T) {
 	{
 		var a x64Asm
 		a.loadDisp32(x64R9, x64RDI, offHashKeysPtr)
-		a.emit(rex(0, 0, 12, x64R9), 0x0F, 0x18, modrm(0, 1, 4), (3<<6)|((12&7)<<3)|(x64R9&7))
+		a.emit(rex(0, 0, 14, x64R9), 0x0F, 0x18, modrm(0, 1, 4), (3<<6)|((14&7)<<3)|(x64R9&7))
 		a.emit(0xC3)
 		mustReject("prefetcht0_forbidden_idx", VerifyAMD64HashCode, a.b)
 	}

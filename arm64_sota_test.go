@@ -1026,18 +1026,12 @@ func TestARM64VerifyNegativeNewOpcodes(t *testing.T) {
 		name  string
 		words []uint32
 	}{
-		// SHL.2D touching callee-saved V8..V15
-		{"SHL_V8_dst", []uint32{0x4F415400 | (0 << 5) | 8, a64RET}},
-		{"SHL_V15_src", []uint32{0x4F415400 | (15 << 5) | 0, a64RET}},
-		// SSHR.2D touching callee-saved V8..V15
-		{"SSHR_V9_dst", []uint32{0x4F7F0400 | (0 << 5) | 9, a64RET}},
-		{"SSHR_V12_src", []uint32{0x4F7F0400 | (12 << 5) | 0, a64RET}},
 		// shift == 0 / invalid immh
 		{"SHL_shift0", []uint32{0x4F405400, a64RET}},
 		{"SSHR_shift0_immb0", []uint32{0x4F400400, a64RET}},
-		// CMTST.2D / BIC.16B touching V8..V15
-		{"CMTST_V8", []uint32{0x4EE08C00 | (0 << 16) | (0 << 5) | 8, a64RET}},
-		{"BIC_V10", []uint32{0x4E601C00 | (10 << 16) | (0 << 5) | 0, a64RET}},
+		// Forbidden GPR writes X16..X18, X27..X30
+		{"MOVZ_X18", []uint32{0xD2800012, a64RET}},
+		{"MOVZ_X28_g", []uint32{0xD280001C, a64RET}},
 	}
 	for _, tc := range badCode {
 		if err := VerifyARM64Code(tc.words); err == nil {

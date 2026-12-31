@@ -45,21 +45,21 @@ func TestARM64AsmBoundsChecks(t *testing.T) {
 }
 
 func TestARM64VerifyNewEncodingsAndPackedBackBranch(t *testing.T) {
-	// Reject STR Q touching V8..V15 (callee-saved).
-	if err := VerifyARM64Code([]uint32{0x3D800068, a64RET}); !errors.Is(err, ErrVerifyRejected) {
-		t.Fatalf("expected STR Q V8 rejection, got %v", err)
+	// Accept STR Q touching V8..V15 (now saved/restored by callJITCode).
+	ldrPtr := uint32(0xF9400000 | ((offCols >> 3) << 10) | (a64Args << 5) | a64TmpA)
+	if err := VerifyARM64Code([]uint32{ldrPtr, 0x3D800068, a64RET}); err != nil {
+		t.Fatalf("expected STR Q V8 acceptance, got %v", err)
 	}
 	// Reject STR Q with untrusted base X3.
 	if err := VerifyARM64Code([]uint32{0x3D800060, a64RET}); !errors.Is(err, ErrVerifyRejected) {
 		t.Fatalf("expected STR Q untrusted base rejection, got %v", err)
 	}
-	// Reject FSQRT.2D touching V8.
-	if err := VerifyARM64Code([]uint32{0x6EE1F808, a64RET}); !errors.Is(err, ErrVerifyRejected) {
-		t.Fatalf("expected FSQRT.2D V8 rejection, got %v", err)
+	// Accept FSQRT.2D touching/reading V8.
+	if err := VerifyARM64Code([]uint32{0x6EE1F808, a64RET}); err != nil {
+		t.Fatalf("expected FSQRT.2D V8 acceptance, got %v", err)
 	}
-	// Reject FSQRT.2D reading V8.
-	if err := VerifyARM64Code([]uint32{0x6EE1F900, a64RET}); !errors.Is(err, ErrVerifyRejected) {
-		t.Fatalf("expected FSQRT.2D Rn=V8 rejection, got %v", err)
+	if err := VerifyARM64Code([]uint32{0x6EE1F900, a64RET}); err != nil {
+		t.Fatalf("expected FSQRT.2D Rn=V8 acceptance, got %v", err)
 	}
 	// Reject unguarded backward B.LT in VerifyARM64PackedCode.
 	if err := VerifyARM64PackedCode([]uint32{0x54000000 | a64CondLT, a64RET}); !errors.Is(err, ErrVerifyRejected) {
@@ -68,32 +68,29 @@ func TestARM64VerifyNewEncodingsAndPackedBackBranch(t *testing.T) {
 }
 
 func TestARM64VerifyVRegAllowlist(t *testing.T) {
-	// Every callee-saved register V8..V15 must be REJECTED across all NEON/FP encodings.
+	// All 32 NEON registers V0..V31 are permitted (V8..V15 saved/restored by callJITCode).
 	for r := uint32(8); r <= 15; r++ {
-		cases := []struct {
+		ldrPtr := uint32(0xF9400000 | ((offCols >> 3) << 10) | (a64Args << 5) | a64TmpA)
+		for _, tc := range []struct {
 			name string
 			word uint32
 		}{
-			{"add2d_rd", 0x4EE08400 | r},
-			{"add2d_rn", 0x4EE08400 | (r << 5)},
-			{"add2d_rm", 0x4EE08400 | (r << 16)},
-			{"fadd2d_rd", 0x4E60D400 | r},
-			{"scvtf2d_rd", 0x4E61D800 | r},
-			{"scvtf2d_rn", 0x4E61D800 | (r << 5)},
-			{"dup2d_rd", 0x4E080C00 | (3 << 5) | r},
-			{"umov_d0_rn", 0x4E083C00 | (r << 5) | 3},
-			{"umov_d1_rn", 0x4E183C00 | (r << 5) | 3},
-			{"ldr_q_rd", 0x3DC00060 | r},
-			{"str_q_rd", 0x3D800060 | r},
-			{"cmgt2d_rd", 0x4EE03400 | r},
-			{"bsl16b_rd", 0x6E601C00 | r},
-			{"fmov_dx_rd", 0x9E670000 | (3 << 5) | r},
-			{"fmov_xd_rn", 0x9E660000 | (r << 5) | 3},
-		}
-		for _, tc := range cases {
-			if err := VerifyARM64Code([]uint32{tc.word, a64RET}); !errors.Is(err, ErrVerifyRejected) {
-				t.Fatalf("V%d %s (%#08x): expected ErrVerifyRejected, got %v", r, tc.name, tc.word, err)
+			{"add2d", 0x4EE08400 | (r << 16) | (r << 5) | r},
+			{"fadd2d", 0x4E60D400 | (r << 16) | (r << 5) | r},
+			{"dup2d", 0x4E080C00 | (3 << 5) | r},
+			{"umov_d0", 0x4E083C00 | (r << 5) | 3},
+			{"fmov_dx", 0x9E670000 | (3 << 5) | r},
+			{"fmov_xd", 0x9E660000 | (r << 5) | 3},
+		} {
+			if err := VerifyARM64Code([]uint32{tc.word, a64RET}); err != nil {
+				t.Fatalf("V%d %s (%#08x): expected ACCEPTED, got %v", r, tc.name, tc.word, err)
 			}
+		}
+		if err := VerifyARM64Code([]uint32{ldrPtr, 0x3DC00060 | r, a64RET}); err != nil {
+			t.Fatalf("V%d ldr_q: expected ACCEPTED, got %v", r, err)
+		}
+		if err := VerifyARM64Code([]uint32{ldrPtr, 0x3D800060 | r, a64RET}); err != nil {
+			t.Fatalf("V%d str_q: expected ACCEPTED, got %v", r, err)
 		}
 	}
 
@@ -141,14 +138,8 @@ func TestARM64VerifyVRegAllowlist(t *testing.T) {
 		}
 	}
 
-	// Verify V8..V15 are also rejected in VerifyARM64HashCode.
-	for r := uint32(8); r <= 15; r++ {
-		if err := VerifyARM64HashCode([]uint32{0x9E670000 | (3 << 5) | r, a64RET}); !errors.Is(err, ErrVerifyRejected) {
-			t.Fatalf("hash V%d FMOV: expected ErrVerifyRejected, got %v", r, err)
-		}
-	}
-	// Verify V16..V31 are accepted in VerifyARM64HashCode.
-	for r := uint32(16); r <= 31; r++ {
+	// Verify V8..V31 are accepted in VerifyARM64HashCode (saved/restored by callJITCode).
+	for r := uint32(8); r <= 31; r++ {
 		if err := VerifyARM64HashCode([]uint32{0x9E670000 | (3 << 5) | r, a64RET}); err != nil {
 			t.Fatalf("hash V%d FMOV: expected ACCEPTED, got %v", r, err)
 		}

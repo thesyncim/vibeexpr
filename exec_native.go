@@ -1409,6 +1409,7 @@ func init() {
 		unsafe.Offsetof(a.StrProbeCap) != offStrProbeCap ||
 		unsafe.Offsetof(a.StrProbeArenaLen) != offStrProbeArenaLen ||
 		unsafe.Offsetof(a.HashAggArgRowsPtr) != offHashAggArgRowsPtr ||
+		unsafe.Offsetof(a.CompressLUTPtr) != offCompressLUTPtr ||
 		unsafe.Sizeof(a) != batchArgsSize {
 		panic("exprjit: batchArgs ABI offset mismatch")
 	}
@@ -1745,6 +1746,7 @@ func evalNativeCore(entry *execEntry, vp *VerifiedProgram, in *EvalInput, res *E
 
 	if p.Sink == SinkFilterIndices && len(in.OutIndices) > 0 {
 		args.OutIndices = uintptr(unsafe.Pointer(&in.OutIndices[0]))
+		args.CompressLUTPtr = uintptr(unsafe.Pointer(&compressLUT16[0][0]))
 	}
 	if (p.Sink == SinkGroupCodeSum || p.Sink == SinkGroupMinMaxSumCount || p.Sink == SinkGroupCodeSumF64) && len(in.GroupSums) > 0 {
 		args.GroupSums = uintptr(unsafe.Pointer(&in.GroupSums[0]))

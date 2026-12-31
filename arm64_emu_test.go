@@ -141,6 +141,9 @@ func newARM64EmuMem(p *Program, in *EvalInput, res *EvalResult) *a64EmuMem {
 			}
 		}
 	}
+	if len(in.OutIndices) > 0 {
+		put(offCompressLUTPtr, emuCompressLUTBase)
+	}
 	if p.Sink == SinkMultiAgg {
 		for ai, a := range p.Aggs {
 			ar := &res.AggResults[ai]
@@ -431,7 +434,7 @@ func runARM64EmuMem(words []uint32, m a64EmuMemIF) error {
 		if r == 31 {
 			return nil
 		}
-		if r >= 16 || r == a64Args {
+		if !isAllowedARM64GPR(r) || r == a64Args {
 			return fmt.Errorf("sandbox trap: ARM64 write to forbidden X%d at pc=%d", r, pc)
 		}
 		x[r] = val
@@ -517,10 +520,21 @@ func runARM64EmuMem(words []uint32, m a64EmuMemIF) error {
 			if err := setX(rd, getX(rn)^getX(rm)); err != nil {
 				return err
 			}
-		case (w & 0xFFE0FC00) == 0x9B007C00: // MUL
-			if err := setX(rd, uint64(int64(getX(rn))*int64(getX(rm)))); err != nil {
+		case (w & 0xFFE00000) == 0x9B000000: // MUL / MADD / MSUB
+			ra := (w >> 10) & 31
+			prod := uint64(int64(getX(rn)) * int64(getX(rm)))
+			var res uint64
+			if (w & (1 << 15)) != 0 {
+				res = getX(ra) - prod
+			} else {
+				res = getX(ra) + prod
+			}
+			if err := setX(rd, res); err != nil {
 				return err
 			}
+		case (w & 0xFFE0FC00) == 0xEA000000: // ANDS XZR, Xn, Xm (TST)
+			tv := getX(rn) & getX(rm)
+			fl = a64Flags{n: int64(tv) < 0, z: tv == 0}
 		case (w & 0xFFE0FC00) == 0x9B407C00: // SMULH
 			a, b := int64(getX(rn)), int64(getX(rm))
 			hi, _ := bits.Mul64(uint64(a), uint64(b))
@@ -734,11 +748,120 @@ func runARM64EmuMem(words []uint32, m a64EmuMemIF) error {
 				return err
 			}
 		case (w & 0xFFE0FC00) == 0xF8A07800: // PRFM PLDL1KEEP, [Xn, Xm, LSL #3]
-			if rd != 0 || rn >= 16 || rm >= 16 {
+			if rd != 0 || !isAllowedARM64GPR(rn) || !isAllowedARM64GPR(rm) {
 				return fmt.Errorf("sandbox trap: invalid PRFM at pc=%d (%#08x)", pc, w)
 			}
 			if _, err := m.readU64(getX(rn) + (getX(rm) << 3)); err != nil {
 				return fmt.Errorf("PRFM bounds check failed at pc=%d: %w", pc, err)
+			}
+		case (w&0xFFE00C00) == 0x3CC00400 || (w&0xFFE00C00) == 0x3C800400: // LDR/STR Qt, [Xn], #imm9
+			if err := checkV(rd); err != nil {
+				return err
+			}
+			imm9 := int64(int32((w>>12)&0x1FF)<<23) >> 23
+			addr := getX(rn)
+			if (w & (1 << 22)) != 0 { // LDR
+				lo, err := m.readU64(addr)
+				if err != nil {
+					return err
+				}
+				hi, err := m.readU64(addr + 8)
+				if err != nil {
+					return err
+				}
+				v[rd][0], v[rd][1] = lo, hi
+			} else { // STR
+				if err := m.writeU64(addr, v[rd][0]); err != nil {
+					return err
+				}
+				if err := m.writeU64(addr+8, v[rd][1]); err != nil {
+					return err
+				}
+			}
+			if err := setX(rn, uint64(int64(addr)+imm9)); err != nil {
+				return err
+			}
+		case (w&0xFFC00000) == 0xAD400000 || (w&0xFFC00000) == 0xAD000000 ||
+			(w&0xFFC00000) == 0xACC00000 || (w&0xFFC00000) == 0xAC800000: // LDP/STP Qt1, Qt2, [Xn, #imm7*16] / [Xn], #imm7*16
+			rt2 := (w >> 10) & 31
+			if err := checkV(rd); err != nil {
+				return err
+			}
+			if err := checkV(rt2); err != nil {
+				return err
+			}
+			imm7 := int64(int32((w>>15)&0x7F)<<25>>25) * 16
+			isPost := (w & 0x01800000) == 0x00800000
+			isLoad := (w & (1 << 22)) != 0
+			base := getX(rn)
+			addr := base
+			if !isPost {
+				addr = uint64(int64(base) + imm7)
+			}
+			if isLoad {
+				lo1, err := m.readU64(addr)
+				if err != nil {
+					return err
+				}
+				hi1, err := m.readU64(addr + 8)
+				if err != nil {
+					return err
+				}
+				lo2, err := m.readU64(addr + 16)
+				if err != nil {
+					return err
+				}
+				hi2, err := m.readU64(addr + 24)
+				if err != nil {
+					return err
+				}
+				v[rd][0], v[rd][1] = lo1, hi1
+				v[rt2][0], v[rt2][1] = lo2, hi2
+			} else {
+				if err := m.writeU64(addr, v[rd][0]); err != nil {
+					return err
+				}
+				if err := m.writeU64(addr+8, v[rd][1]); err != nil {
+					return err
+				}
+				if err := m.writeU64(addr+16, v[rt2][0]); err != nil {
+					return err
+				}
+				if err := m.writeU64(addr+24, v[rt2][1]); err != nil {
+					return err
+				}
+			}
+			if isPost {
+				if err := setX(rn, uint64(int64(base)+imm7)); err != nil {
+					return err
+				}
+			}
+		case (w&0xFFE0FC00) == 0x3CC07800 || (w&0xFFE0FC00) == 0x3C806800 || (w&0xFFE0FC00) == 0x3C807800: // indexed LDR/STR Q
+			if err := checkV(rd); err != nil {
+				return err
+			}
+			shift := uint(0)
+			if (w & (1 << 12)) != 0 {
+				shift = 4
+			}
+			addr := getX(rn) + (getX(rm) << shift)
+			if (w & (1 << 22)) != 0 {
+				lo, err := m.readU64(addr)
+				if err != nil {
+					return err
+				}
+				hi, err := m.readU64(addr + 8)
+				if err != nil {
+					return err
+				}
+				v[rd][0], v[rd][1] = lo, hi
+			} else {
+				if err := m.writeU64(addr, v[rd][0]); err != nil {
+					return err
+				}
+				if err := m.writeU64(addr+8, v[rd][1]); err != nil {
+					return err
+				}
 			}
 		case (w & 0xFFC00000) == 0x3DC00000: // LDR Qd, [Xn, #uimm*16]
 			if err := checkV(rd); err != nil {
@@ -1318,6 +1441,192 @@ func runARM64EmuMem(words []uint32, m a64EmuMemIF) error {
 			b0, b1 := uint64(uint32(v[rm][0])), uint64(uint32(v[rm][0]>>32))
 			v[rd][0] += a0 * b0
 			v[rd][1] += a1 * b1
+		case (w & 0xFFE0FC00) == 0x4E60CC00: // FMLA.2D
+			for l := range 2 {
+				va := math.Float64frombits(v[rn][l])
+				vb := math.Float64frombits(v[rm][l])
+				vc := math.Float64frombits(v[rd][l])
+				v[rd][l] = math.Float64bits(math.FMA(va, vb, vc))
+			}
+		case (w & 0xFFE0FC00) == 0x4EE0CC00: // FMLS.2D
+			for l := range 2 {
+				va := math.Float64frombits(v[rn][l])
+				vb := math.Float64frombits(v[rm][l])
+				vc := math.Float64frombits(v[rd][l])
+				v[rd][l] = math.Float64bits(math.FMA(-va, vb, vc))
+			}
+		case (w & 0xFFE0FC00) == 0x0EA0C000: // SMULL.2D Vd, Vn.2S, Vm.2S
+			a0, a1 := int64(int32(v[rn][0])), int64(int32(v[rn][0]>>32))
+			b0, b1 := int64(int32(v[rm][0])), int64(int32(v[rm][0]>>32))
+			v[rd][0] = uint64(a0 * b0)
+			v[rd][1] = uint64(a1 * b1)
+		case (w & 0xFFE0FC00) == 0x4E000000: // TBL Vd.16B, {Vn.16B}, Vm.16B
+			var tbl [16]byte
+			binary.LittleEndian.PutUint64(tbl[0:8], v[rn][0])
+			binary.LittleEndian.PutUint64(tbl[8:16], v[rn][1])
+			var idx, out [16]byte
+			binary.LittleEndian.PutUint64(idx[0:8], v[rm][0])
+			binary.LittleEndian.PutUint64(idx[8:16], v[rm][1])
+			for i := range 16 {
+				if idx[i] < 16 {
+					out[i] = tbl[idx[i]]
+				}
+			}
+			v[rd][0] = binary.LittleEndian.Uint64(out[0:8])
+			v[rd][1] = binary.LittleEndian.Uint64(out[8:16])
+		case (w & 0xFFE0FC00) == 0x4EA08400: // ADD.4S
+			for l := range 4 {
+				sh := uint((l & 1) * 32)
+				wi := l >> 1
+				sum := uint32(v[rn][wi]>>sh) + uint32(v[rm][wi]>>sh)
+				v[rd][wi] = (v[rd][wi] &^ (uint64(0xFFFFFFFF) << sh)) | (uint64(sum) << sh)
+			}
+		case (w & 0xFFE0FC00) == 0x6EA08400: // SUB.4S
+			for l := range 4 {
+				sh := uint((l & 1) * 32)
+				wi := l >> 1
+				diff := uint32(v[rn][wi]>>sh) - uint32(v[rm][wi]>>sh)
+				v[rd][wi] = (v[rd][wi] &^ (uint64(0xFFFFFFFF) << sh)) | (uint64(diff) << sh)
+			}
+		case (w & 0xFFE0FC00) == 0x4EA09C00: // MUL.4S
+			for l := range 4 {
+				sh := uint((l & 1) * 32)
+				wi := l >> 1
+				prod := uint32(v[rn][wi]>>sh) * uint32(v[rm][wi]>>sh)
+				v[rd][wi] = (v[rd][wi] &^ (uint64(0xFFFFFFFF) << sh)) | (uint64(prod) << sh)
+			}
+		case (w & 0xFFE0FC00) == 0x6EA08C00: // CMEQ.4S
+			for l := range 4 {
+				sh := uint((l & 1) * 32)
+				wi := l >> 1
+				var m uint64
+				if uint32(v[rn][wi]>>sh) == uint32(v[rm][wi]>>sh) {
+					m = 0xFFFFFFFF
+				}
+				v[rd][wi] = (v[rd][wi] &^ (uint64(0xFFFFFFFF) << sh)) | (m << sh)
+			}
+		case (w & 0xFFE0FC00) == 0x4EA03400: // CMGT.4S
+			for l := range 4 {
+				sh := uint((l & 1) * 32)
+				wi := l >> 1
+				var m uint64
+				if int32(v[rn][wi]>>sh) > int32(v[rm][wi]>>sh) {
+					m = 0xFFFFFFFF
+				}
+				v[rd][wi] = (v[rd][wi] &^ (uint64(0xFFFFFFFF) << sh)) | (m << sh)
+			}
+		case (w & 0xFFE0FC00) == 0x4EA03C00: // CMGE.4S
+			for l := range 4 {
+				sh := uint((l & 1) * 32)
+				wi := l >> 1
+				var m uint64
+				if int32(v[rn][wi]>>sh) >= int32(v[rm][wi]>>sh) {
+					m = 0xFFFFFFFF
+				}
+				v[rd][wi] = (v[rd][wi] &^ (uint64(0xFFFFFFFF) << sh)) | (m << sh)
+			}
+		case (w & 0xFFE0FC00) == 0x6EA03C00: // CMHS.4S
+			for l := range 4 {
+				sh := uint((l & 1) * 32)
+				wi := l >> 1
+				var m uint64
+				if uint32(v[rn][wi]>>sh) >= uint32(v[rm][wi]>>sh) {
+					m = 0xFFFFFFFF
+				}
+				v[rd][wi] = (v[rd][wi] &^ (uint64(0xFFFFFFFF) << sh)) | (m << sh)
+			}
+		case (w & 0xFFE0FC00) == 0x6EA03400: // CMHI.4S
+			for l := range 4 {
+				sh := uint((l & 1) * 32)
+				wi := l >> 1
+				var m uint64
+				if uint32(v[rn][wi]>>sh) > uint32(v[rm][wi]>>sh) {
+					m = 0xFFFFFFFF
+				}
+				v[rd][wi] = (v[rd][wi] &^ (uint64(0xFFFFFFFF) << sh)) | (m << sh)
+			}
+		case (w & 0xFFE0FC00) == 0x4EA08C00: // CMTST.4S
+			for l := range 4 {
+				sh := uint((l & 1) * 32)
+				wi := l >> 1
+				var m uint64
+				if (uint32(v[rn][wi]>>sh) & uint32(v[rm][wi]>>sh)) != 0 {
+					m = 0xFFFFFFFF
+				}
+				v[rd][wi] = (v[rd][wi] &^ (uint64(0xFFFFFFFF) << sh)) | (m << sh)
+			}
+		case (w & 0xFFE0FC00) == 0x6EA0A400: // UMAXP.4S
+			a0, a1 := uint32(v[rn][0]), uint32(v[rn][0]>>32)
+			a2, a3 := uint32(v[rn][1]), uint32(v[rn][1]>>32)
+			b0, b1 := uint32(v[rm][0]), uint32(v[rm][0]>>32)
+			b2, b3 := uint32(v[rm][1]), uint32(v[rm][1]>>32)
+			v[rd][0] = uint64(max(a0, a1)) | (uint64(max(a2, a3)) << 32)
+			v[rd][1] = uint64(max(b0, b1)) | (uint64(max(b2, b3)) << 32)
+		case (w & 0xFFFFFC00) == 0x4EB1B800: // ADDV.4S
+			sum := uint32(v[rn][0]) + uint32(v[rn][0]>>32) + uint32(v[rn][1]) + uint32(v[rn][1]>>32)
+			v[rd][0], v[rd][1] = uint64(sum), 0
+		case (w & 0xFFFFFC00) == 0x4E71B800: // ADDV.8H
+			var sum uint16
+			for i := range 4 {
+				sum += uint16(v[rn][0]>>(i*16)) + uint16(v[rn][1]>>(i*16))
+			}
+			v[rd][0], v[rd][1] = uint64(sum), 0
+		case (w & 0xFFFFFC00) == 0x6EB0A800: // UMAXV.4S
+			mx := max(max(uint32(v[rn][0]), uint32(v[rn][0]>>32)), max(uint32(v[rn][1]), uint32(v[rn][1]>>32)))
+			v[rd][0], v[rd][1] = uint64(mx), 0
+		case (w & 0xFFFFFC00) == 0x4EA02800: // SADDLP.2D
+			v[rd][0] = uint64(int64(int32(v[rn][0])) + int64(int32(v[rn][0]>>32)))
+			v[rd][1] = uint64(int64(int32(v[rn][1])) + int64(int32(v[rn][1]>>32)))
+		case (w & 0xFFFFFC00) == 0x6EA02800: // UADDLP.2D
+			v[rd][0] = uint64(uint32(v[rn][0])) + uint64(uint32(v[rn][0]>>32))
+			v[rd][1] = uint64(uint32(v[rn][1])) + uint64(uint32(v[rn][1]>>32))
+		case (w & 0xFFFFFC00) == 0x5E080400: // DUP Dd, Vn.D[0]
+			v[rd][0], v[rd][1] = v[rn][0], 0
+		case (w & 0xFFFFFC00) == 0x5E180400: // DUP Dd, Vn.D[1]
+			v[rd][0], v[rd][1] = v[rn][1], 0
+		case (w & 0xFFFFFC00) == 0x4E040C00: // DUP Vd.4S, Wn
+			u := uint64(uint32(getX(rn)))
+			v[rd][0] = u | (u << 32)
+			v[rd][1] = u | (u << 32)
+		case (w & 0xFFE0FC00) == 0x0E043C00: // UMOV Wd, Vn.S[idx]
+			idx := (w >> 19) & 3
+			sh := uint((idx & 1) * 32)
+			if err := setX(rd, uint64(uint32(v[rn][idx>>1]>>sh))); err != nil {
+				return err
+			}
+		case (w & 0xFFE0FC00) == 0x4F205400: // SHL.4S #imm
+			sh := uint((w >> 16) & 31)
+			for l := range 4 {
+				off := uint((l & 1) * 32)
+				wi := l >> 1
+				res := uint32(v[rn][wi]>>off) << sh
+				v[rd][wi] = (v[rd][wi] &^ (uint64(0xFFFFFFFF) << off)) | (uint64(res) << off)
+			}
+		case (w & 0xFFE0FC00) == 0x4F200400: // SSHR.4S #imm
+			sh := uint(32 - ((w >> 16) & 31))
+			for l := range 4 {
+				off := uint((l & 1) * 32)
+				wi := l >> 1
+				res := uint32(int32(v[rn][wi]>>off) >> sh)
+				v[rd][wi] = (v[rd][wi] &^ (uint64(0xFFFFFFFF) << off)) | (uint64(res) << off)
+			}
+		case (w & 0xFFE0FC00) == 0x6F200400: // USHR.4S #imm
+			sh := uint(32 - ((w >> 16) & 31))
+			for l := range 4 {
+				off := uint((l & 1) * 32)
+				wi := l >> 1
+				res := uint32(v[rn][wi]>>off) >> sh
+				v[rd][wi] = (v[rd][wi] &^ (uint64(0xFFFFFFFF) << off)) | (uint64(res) << off)
+			}
+		case (w & 0x7E000000) == 0x36000000: // TBZ / TBNZ
+			bit := ((w >> 31) << 5) | ((w >> 19) & 31)
+			isNZ := (w & (1 << 24)) != 0
+			imm := int32(w<<13) >> 18
+			set := ((getX(rd) >> bit) & 1) != 0
+			if set == isNZ {
+				pc += int(imm)
+				continue
+			}
 		case (w & 0xFFE0FC00) == 0x4EA01C00: // ORR.16B
 			if err := checkV(rd); err != nil {
 				return err

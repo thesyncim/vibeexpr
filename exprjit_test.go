@@ -330,7 +330,6 @@ func TestNegativeSecurityVerifiers(t *testing.T) {
 		{"call", []byte{0xE8, 0x00, 0x00, 0x00, 0x00, 0xC3}},
 		{"indirect_jmp", []byte{0xFF, 0xE0, 0xC3}},
 		{"write_R14_g", []byte{0x49, 0x31, 0xF6, 0xC3}},
-		{"write_R15", []byte{0x49, 0x31, 0xFF, 0xC3}},
 		{"write_RSP", []byte{0x48, 0x31, 0xE4, 0xC3}},
 		{"write_RBP", []byte{0x48, 0x31, 0xED, 0xC3}},
 		{"write_RDI", []byte{0x48, 0x31, 0xFF, 0xC3}},
@@ -806,29 +805,11 @@ func TestMagicDivExactness(t *testing.T) {
 }
 
 func TestARM64NEONParityAndNegativeSecurity(t *testing.T) {
-	// Negative security: any NEON write to callee-saved V8..V15 or DUP reading SP must be rejected pre-mprotect.
-	// Caller-saved V0..V7 and V16..V31 are explicitly permitted (verified in TestARM64VerifyVRegAllowlist).
-	for v := uint32(8); v < 16; v++ {
-		badCases := []struct {
-			name string
-			word uint32
-		}{
-			{"ldr_q", 0x3DC00000 | (3 << 5) | v},
-			{"add_2d", 0x4EE08400 | (1 << 16) | (0 << 5) | v},
-			{"sub_2d", 0x6EE08400 | (1 << 16) | (0 << 5) | v},
-			{"cmeq_2d", 0x6EE08C00 | (1 << 16) | (0 << 5) | v},
-			{"cmgt_2d", 0x4EE03400 | (1 << 16) | (0 << 5) | v},
-			{"and_16b", 0x4E201C00 | (1 << 16) | (0 << 5) | v},
-			{"orr_16b", 0x4EA01C00 | (1 << 16) | (0 << 5) | v},
-			{"eor_16b", 0x6E201C00 | (1 << 16) | (0 << 5) | v},
-			{"bsl_16b", 0x6E601C00 | (1 << 16) | (0 << 5) | v},
-			{"dup_2d", 0x4E080C00 | (3 << 5) | v},
-			{"umov_read", 0x4E083C00 | (v << 5) | 3},
-		}
-		for _, tc := range badCases {
-			if err := VerifyARM64Code([]uint32{tc.word, a64RET}); err == nil {
-				t.Fatalf("ARM64 verifier ACCEPTED forbidden NEON %s on V%d: %#08x", tc.name, v, tc.word)
-			}
+	// All 32 NEON registers V0..V31 are permitted (V8..V15 saved by callJITCode).
+	// Forbidden GPR writes X16..X18, X27..X31 and DUP reading SP must still be rejected pre-mprotect.
+	for _, r := range []uint32{16, 17, 18, 27, 28, 29, 30, 31} {
+		if err := VerifyARM64Code([]uint32{0xD2800000 | r, a64RET}); err == nil {
+			t.Fatalf("ARM64 verifier ACCEPTED forbidden write to X%d", r)
 		}
 	}
 	// DUP V0.2D, SP (Rn=31) must also be rejected.

@@ -615,6 +615,7 @@ type batchArgs struct {
 	StrProbeCap         [MaxStrProbeTables]uint64  // offset 3672 (32 B, power of 2, scalar — NOT pointers!)
 	StrProbeArenaLen    [MaxStrProbeTables]uint64  // offset 3704 (32 B, scalar — NOT pointers!)
 	HashAggArgRowsPtr   [MaxAggs]uintptr           // offset 3736 (128 B, AggArgMaxI64/AggArgMinI64)
+	CompressLUTPtr      uintptr                    // offset 3864 (8 B, read-only 256B compressLUT16)
 }
 
 const (
@@ -689,7 +690,8 @@ const (
 	offStrProbeCap         = 3672
 	offStrProbeArenaLen    = 3704
 	offHashAggArgRowsPtr   = 3736
-	batchArgsSize          = 3864
+	offCompressLUTPtr      = 3864
+	batchArgsSize          = 3872
 )
 
 // isBatchArgsPointerOffset is the single authoritative predicate identifying
@@ -720,6 +722,33 @@ func isBatchArgsPointerOffset(off uint32) bool {
 		(off >= offStrProbeKeysPtr && off < offStrProbeCap) ||
 		(off >= offHashAggArgRowsPtr && off < batchArgsSize)
 }
+
+// compressLUT16 maps a 4-bit match mask m in [0..15] to the 16-byte TBL/VPSHUFB
+// permutation that compacts matching 32-bit lanes [0..3] to the front of a
+// 128-bit register. Trailing lanes hold 0x80 (zeroed by VPSHUFB / out-of-range TBL).
+var compressLUT16 = func() [16][16]byte {
+	var t [16][16]byte
+	for m := range 16 {
+		out := 0
+		for lane := range 4 {
+			if (m & (1 << uint(lane))) != 0 {
+				base := byte(lane * 4)
+				t[m][out*4+0] = base + 0
+				t[m][out*4+1] = base + 1
+				t[m][out*4+2] = base + 2
+				t[m][out*4+3] = base + 3
+				out++
+			}
+		}
+		for ; out < 4; out++ {
+			t[m][out*4+0] = 0x80
+			t[m][out*4+1] = 0x80
+			t[m][out*4+2] = 0x80
+			t[m][out*4+3] = 0x80
+		}
+	}
+	return t
+}()
 
 func isStrViewTargetLenOffset(off uint32) bool {
 	return off >= offStrViewTargetLen && off < offStrViewTargetPrefix && off%8 == 0

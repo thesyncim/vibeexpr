@@ -1087,11 +1087,11 @@ func TestStrView16AMD64VerifierRejectsAdversarial(t *testing.T) {
 	mustReject("call_rel32", []byte{0xE8, 0, 0, 0, 0, 0xC3})
 	mustReject("vex_prefix", []byte{0xC5, 0xF8, 0x77, 0xC3})
 
-	// Write forbidden registers (RBX, RBP, R14, RDI).
+	// Write forbidden registers (RBP, R14, RDI).
 	var a x64Asm
-	a.movImm64(3, 0) // RBX
+	a.movImm64(5, 0) // RBP
 	a.emit(0xC3)
-	mustReject("write_rbx", a.b)
+	mustReject("write_rbp", a.b)
 
 	a = x64Asm{}
 	a.movImm64(14, 0) // R14 (g)

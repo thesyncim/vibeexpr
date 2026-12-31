@@ -1266,7 +1266,7 @@ func TestWireAMD64VerifierNegative(t *testing.T) {
 		{"empty", nil},
 		{"no_ret", []byte{0x48, 0x31, 0xC0}},
 		{"forbidden_syscall", []byte{0x0F, 0x05, 0xC3}},
-		{"forbidden_rbx", []byte{0x48, 0xB8 + 3, 0, 0, 0, 0, 0, 0, 0, 0, 0xC3}},
+		{"forbidden_rbx", []byte{0x48, 0xB8 + 5, 0, 0, 0, 0, 0, 0, 0, 0, 0xC3}}, // RBP
 		{"forbidden_r14", []byte{0x49, 0xB8 + 6, 0, 0, 0, 0, 0, 0, 0, 0, 0xC3}},
 		{"modify_rdi", []byte{0x48, 0x31, 0xFF, 0xC3}},
 		{"untrusted_deref", []byte{0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0, 0x48, 0x8B, 0x88, 0, 0, 0, 0, 0xC3}},

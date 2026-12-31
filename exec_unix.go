@@ -67,6 +67,11 @@ var wxPool wxSlabPool
 
 // wxSlabBucket returns the bucket index for an exact power-of-two slab size
 // within [4 KiB, 64 KiB], or -1 if the size should not be pooled.
+func callBatchArgsDirect(codePtr uintptr, args *batchArgs) {
+	callJITCode(codePtr, unsafe.Pointer(args))
+	runtime.KeepAlive(args)
+}
+
 func wxSlabBucket(size int) int {
 	if size < (1<<wxSlabPoolMinShift) || size > (1<<wxSlabPoolMaxShift) {
 		return -1
