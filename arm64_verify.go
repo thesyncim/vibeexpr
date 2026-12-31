@@ -441,7 +441,7 @@ func VerifyARM64Code(words []uint32) error {
 			}
 
 		// LDR Qd, [Xn, Xm, LSL #4] / STR Qd, [Xn, Xm] / STR Qd, [Xn, Xm, LSL #4]
-		case (w&0xFFE0FC00) == 0x3CC07800 || (w&0xFFE0FC00) == 0x3C806800 || (w&0xFFE0FC00) == 0x3C807800:
+		case (w&0xFFE0FC00) == 0x3CE07800 || (w&0xFFE0FC00) == 0x3CA06800 || (w&0xFFE0FC00) == 0x3CA07800:
 			if !isAllowedARM64VReg(rd) || !isAllowedARM64MemBase(rn) || !isAllowedARM64GPR(rm) {
 				return fmt.Errorf("%w: pc=%d NEON indexed LDR/STR Q invalid V%d, [X%d, X%d]", ErrVerifyRejected, pc, rd, rn, rm)
 			}
@@ -577,7 +577,7 @@ func VerifyARM64Code(words []uint32) error {
 
 		// NEON UMOV Xd, Vn.D[0/1] / UMOV Wd, Vn.S[0..3]
 		case (w&0xFFFFFC00) == 0x4E083C00 || (w&0xFFFFFC00) == 0x4E183C00 ||
-			(w&0xFFE0FC00) == 0x0E043C00:
+			(w&0xFFE7FC00) == 0x0E043C00:
 			if err := checkDst(pc, rd, false); err != nil {
 				return err
 			}

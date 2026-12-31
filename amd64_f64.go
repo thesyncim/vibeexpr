@@ -699,7 +699,7 @@ func (vp *VerifiedProgram) EligibleForAMD64F64AVX2() bool {
 // Supported sinks: SinkCount, SinkSumF64, SinkMinMaxSumCountF64,
 // SinkFilterIndices, SinkFilterBitmask, SinkProjectF64.
 func (vp *VerifiedProgram) EmitAMD64F64AVX2() ([]byte, error) {
-	nodeReg, pinned, lastUse, fmaSkip, fmaMulOf, _, reason := vp.amd64F64AVX2Plan()
+	nodeReg, pinned, lastUse, fmaSkip, fmaMulOf, poolSize, reason := vp.amd64F64AVX2Plan()
 	if reason != "" {
 		return nil, fmt.Errorf("%w: %s", ErrUnsupported, reason)
 	}
@@ -738,6 +738,87 @@ func (vp *VerifiedProgram) EmitAMD64F64AVX2() ([]byte, error) {
 		outF64Reg = basePool[baseUsed]
 		baseUsed++
 	}
+	hoistOutFI := p.Sink == SinkFilterIndices && baseUsed < len(basePool)
+	outFIReg := uint8(x64R9)
+	if hoistOutFI {
+		outFIReg = basePool[baseUsed]
+		baseUsed++
+	}
+
+	var usedYMM uint16
+	for i, r := range nodeReg {
+		if lastUse[i] >= 0 && r >= 0 {
+			usedYMM |= 1 << uint(r)
+		}
+	}
+	takeSpareYMM := func() (uint8, bool) {
+		for r := poolSize - 1; r >= 0; r-- {
+			if (usedYMM & (1 << uint(r))) == 0 {
+				usedYMM |= 1 << uint(r)
+				return uint8(r), true
+			}
+		}
+		return 0, false
+	}
+	useCompressFI := false
+	var yRowIdx, yFour uint8
+	hoistLUTPtr := false
+	lutPtrReg := uint8(x64R9)
+	if p.Sink == SinkFilterIndices && p.FilterNode >= 0 {
+		var r0, r1 uint8
+		var ok0, ok1 bool
+		r0, ok0 = takeSpareYMM()
+		if ok0 {
+			r1, ok1 = takeSpareYMM()
+		}
+		if ok0 && ok1 {
+			yRowIdx, yFour = r0, r1
+			useCompressFI = true
+			if baseUsed < len(basePool) {
+				lutPtrReg = basePool[baseUsed]
+				baseUsed++
+				hoistLUTPtr = true
+			}
+		}
+	}
+	predNodes, payloadNodes, _, useLateMat := splitSIMDPredicatePhases(p)
+	if useLateMat {
+		var predLiveMask uint16
+		predSet := make(map[int]bool, len(predNodes))
+		for _, pi := range predNodes {
+			predSet[pi] = true
+		}
+		if p.FilterNode >= 0 && nodeReg[p.FilterNode] >= 0 {
+			predLiveMask |= 1 << uint(nodeReg[p.FilterNode])
+		}
+		for _, qi := range payloadNodes {
+			nd := nodes[qi]
+			for _, u := range [3]int32{nd.A, nd.B, nd.C} {
+				if u >= 0 && predSet[int(u)] && nodeReg[u] >= 0 {
+					predLiveMask |= 1 << uint(nodeReg[u])
+				}
+			}
+		}
+		for _, qi := range payloadNodes {
+			if lastUse[qi] >= 0 && !(fmaSkip != nil && fmaSkip[qi]) && nodeReg[qi] >= 0 && (predLiveMask&(1<<uint(nodeReg[qi]))) != 0 {
+				useLateMat = false
+				break
+			}
+		}
+		for _, qi := range payloadNodes {
+			nd := nodes[qi]
+			for _, u := range [3]int32{nd.A, nd.B, nd.C} {
+				if u >= 0 && predSet[int(u)] && nodeReg[u] >= 0 {
+					for _, pi := range predNodes {
+						if pi > int(u) && lastUse[pi] >= 0 && !(fmaSkip != nil && fmaSkip[pi]) && nodeReg[pi] == nodeReg[u] {
+							useLateMat = false
+							break
+						}
+					}
+				}
+			}
+		}
+	}
 
 	a.loadDisp32(x64R8, x64RDI, offRowCount)
 	a.testRR(x64R8, x64R8)
@@ -761,6 +842,38 @@ func (vp *VerifiedProgram) EmitAMD64F64AVX2() ([]byte, error) {
 	}
 	if hoistOutF64 {
 		a.loadDisp32(outF64Reg, x64RDI, offOutF64Ptr)
+	}
+	if hoistOutFI {
+		a.loadDisp32(outFIReg, x64RDI, offOutIndices)
+	}
+	if hoistLUTPtr {
+		a.loadDisp32(lutPtrReg, x64RDI, offCompressLUTPtr)
+	}
+	if useCompressFI {
+		a.loadDisp32(x64R9, x64RDI, offSpill)
+		a.loadDisp32(x64RCX, x64RDI, offRowBase)
+		a.movRR(x64RDX, x64RCX)
+		a.addImm8(x64RDX, 1)
+		a.shlImm(x64RDX, 32)
+		a.shlImm(x64RCX, 32)
+		a.shrImm(x64RCX, 32)
+		a.orRR(x64RCX, x64RDX)
+		a.storeDisp32(x64R9, x64RCX, 0)
+		a.loadDisp32(x64RCX, x64RDI, offRowBase)
+		a.addImm8(x64RCX, 2)
+		a.movRR(x64RDX, x64RCX)
+		a.addImm8(x64RDX, 1)
+		a.shlImm(x64RDX, 32)
+		a.shlImm(x64RCX, 32)
+		a.shrImm(x64RCX, 32)
+		a.orRR(x64RCX, x64RDX)
+		a.storeDisp32(x64R9, x64RCX, 8)
+		a.xorRR(x64RDX, x64RDX)
+		a.vmovdquLoad128SIB1(yRowIdx, x64R9, x64RDX)
+		a.movImm64(x64RCX, int64((uint64(4)<<32)|4))
+		a.storeDisp32(x64R9, x64RCX, 0)
+		a.storeDisp32(x64R9, x64RCX, 8)
+		a.vmovdquLoad128SIB1(yFour, x64R9, x64RDX)
 	}
 	if isSum {
 		if strictSeqSum {
@@ -786,11 +899,11 @@ func (vp *VerifiedProgram) EmitAMD64F64AVX2() ([]byte, error) {
 
 	a.emitAVX2F64HoistConsts(nodes, nodeReg, pinned)
 
-	vecHead := len(a.b)
-	for i, n := range nodes {
+	emitF64DAGNode := func(i int) {
 		if lastUse[i] < 0 || (fmaSkip != nil && fmaSkip[i]) {
-			continue
+			return
 		}
+		n := nodes[i]
 		yd := uint8(nodeReg[i])
 		if fmaMulOf != nil && fmaMulOf[i] >= 0 {
 			mn := nodes[fmaMulOf[i]]
@@ -815,9 +928,27 @@ func (vp *VerifiedProgram) EmitAMD64F64AVX2() ([]byte, error) {
 			if dst != yd {
 				a.vpor(yd, dst, dst)
 			}
-			continue
+			return
 		}
 		a.emitAVX2F64Node(i, n, nodeReg, pinned, &colReg, yScr)
+	}
+
+	vecHead := len(a.b)
+	skipLateF64 := -1
+	if useLateMat {
+		for _, i := range predNodes {
+			emitF64DAGNode(i)
+		}
+		yf := uint8(nodeReg[p.FilterNode])
+		a.vptest(yf, yf)
+		skipLateF64 = a.jccRel32(x64CondE)
+		for _, i := range payloadNodes {
+			emitF64DAGNode(i)
+		}
+	} else {
+		for i := range nodes {
+			emitF64DAGNode(i)
+		}
 	}
 
 	switch p.Sink {
@@ -922,47 +1053,72 @@ func (vp *VerifiedProgram) EmitAMD64F64AVX2() ([]byte, error) {
 		a.storeIdx8(x64R9, x64RCX, x64R11)
 
 	case SinkFilterIndices:
-		a.loadDisp32(x64R9, x64RDI, offOutIndices)
-		a.loadDisp32(x64RCX, x64RDI, offRowBase)
-		a.addRR(x64RCX, x64RSI)
-		if p.FilterNode >= 0 {
-			a.vmovmskpd(x64RDX, uint8(nodeReg[p.FilterNode]))
-			// Branchless fast path when rCnt + 3 < rowCount (all 4 writes stay inside len(OutIndices) >= rowCount).
-			a.movRR(x64R11, rCnt)
-			a.addImm8(x64R11, 3)
-			a.cmpRR(x64R11, x64R8)
-			safePath := a.jccRel32(x64CondGE)
-			for lane := range 4 {
-				a.storeWIdx4(x64R9, rCnt, x64RCX)
-				a.movImm64(x64R11, 1)
-				a.andRR(x64R11, x64RDX)
-				a.addRR(rCnt, x64R11)
-				if lane < 3 {
-					a.shrImm(x64RDX, 1)
-					a.addImm1(x64RCX)
-				}
+		if p.FilterNode >= 0 && useCompressFI {
+			yf := uint8(nodeReg[p.FilterNode])
+			a.vmovmskpd(x64RDX, yf)
+			a.testRR(x64RDX, x64RDX)
+			skipEmit := a.jccRel32(x64CondE)
+			a.popcnt(x64R11, x64RDX)
+			a.shlImm(x64RDX, 4)
+			lReg := lutPtrReg
+			if !hoistLUTPtr {
+				a.loadDisp32(x64R9, x64RDI, offCompressLUTPtr)
+				lReg = x64R9
 			}
-			doneFI := a.jmpRel32()
-			a.patchRel32(safePath, len(a.b))
-			for lane := range 4 {
-				a.movImm64(x64R11, 1)
-				a.andRR(x64R11, x64RDX)
-				skipLane := a.jccRel32(x64CondE)
-				a.storeWIdx4(x64R9, rCnt, x64RCX)
-				a.addImm1(rCnt)
-				a.patchRel32(skipLane, len(a.b))
-				if lane < 3 {
-					a.shrImm(x64RDX, 1)
-					a.addImm1(x64RCX)
-				}
+			a.vmovdquLoad128SIB1(yScr, lReg, x64RDX)
+			a.vpshufb128(yScr, yRowIdx, yScr)
+			oReg := outFIReg
+			if !hoistOutFI {
+				a.loadDisp32(x64R9, x64RDI, offOutIndices)
+				oReg = x64R9
 			}
-			a.patchRel32(doneFI, len(a.b))
+			a.vmovdquStore128SIB4(oReg, rCnt, yScr)
+			a.addRR(rCnt, x64R11)
+			a.patchRel32(skipEmit, len(a.b))
+			a.vpaddd128(yRowIdx, yRowIdx, yFour)
 		} else {
-			for lane := range 4 {
-				a.storeWIdx4(x64R9, rCnt, x64RCX)
-				a.addImm1(rCnt)
-				if lane < 3 {
-					a.addImm1(x64RCX)
+			a.loadDisp32(x64R9, x64RDI, offOutIndices)
+			a.loadDisp32(x64RCX, x64RDI, offRowBase)
+			a.addRR(x64RCX, x64RSI)
+			if p.FilterNode >= 0 {
+				a.vmovmskpd(x64RDX, uint8(nodeReg[p.FilterNode]))
+				// Branchless fast path when rCnt + 3 < rowCount (all 4 writes stay inside len(OutIndices) >= rowCount).
+				a.movRR(x64R11, rCnt)
+				a.addImm8(x64R11, 3)
+				a.cmpRR(x64R11, x64R8)
+				safePath := a.jccRel32(x64CondGE)
+				for lane := range 4 {
+					a.storeWIdx4(x64R9, rCnt, x64RCX)
+					a.movImm64(x64R11, 1)
+					a.andRR(x64R11, x64RDX)
+					a.addRR(rCnt, x64R11)
+					if lane < 3 {
+						a.shrImm(x64RDX, 1)
+						a.addImm1(x64RCX)
+					}
+				}
+				doneFI := a.jmpRel32()
+				a.patchRel32(safePath, len(a.b))
+				for lane := range 4 {
+					a.movImm64(x64R11, 1)
+					a.andRR(x64R11, x64RDX)
+					skipLane := a.jccRel32(x64CondE)
+					a.storeWIdx4(x64R9, rCnt, x64RCX)
+					a.addImm1(rCnt)
+					a.patchRel32(skipLane, len(a.b))
+					if lane < 3 {
+						a.shrImm(x64RDX, 1)
+						a.addImm1(x64RCX)
+					}
+				}
+				a.patchRel32(doneFI, len(a.b))
+			} else {
+				for lane := range 4 {
+					a.storeWIdx4(x64R9, rCnt, x64RCX)
+					a.addImm1(rCnt)
+					if lane < 3 {
+						a.addImm1(x64RCX)
+					}
 				}
 			}
 		}
@@ -976,6 +1132,9 @@ func (vp *VerifiedProgram) EmitAMD64F64AVX2() ([]byte, error) {
 			a.vmovupdStoreSIB(x64R9, x64RSI, yv)
 		}
 		a.addImm8(rCnt, 4)
+	}
+	if skipLateF64 >= 0 {
+		a.patchRel32(skipLateF64, len(a.b))
 	}
 
 	// Verified 4-row loop advance: ADD RSI, 4; MOV R9, RSI; ADD R9, 3; CMP R9, R8; JL vecHead

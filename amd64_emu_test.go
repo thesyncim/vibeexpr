@@ -334,6 +334,11 @@ func (m *emuMem) writeU64(addr, val uint64) error {
 	case addr >= emuSpillBase && addr+8 <= emuSpillBase+MaxOps*8:
 		m.spill[(addr-emuSpillBase)/8] = int64(val)
 		return nil
+	case addr >= emuOutBase && addr+8 <= emuOutBase+uint64(len(m.in.OutIndices))*4 && (addr-emuOutBase)%4 == 0:
+		idx := (addr - emuOutBase) / 4
+		m.in.OutIndices[idx] = uint32(val)
+		m.in.OutIndices[idx+1] = uint32(val >> 32)
+		return nil
 	case addr >= emuGSumBase && addr < emuGSumBase+uint64(len(m.in.GroupSums))*8:
 		m.in.GroupSums[(addr-emuGSumBase)/8] = int64(val)
 		return nil

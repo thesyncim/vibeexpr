@@ -836,7 +836,7 @@ func runARM64EmuMem(words []uint32, m a64EmuMemIF) error {
 					return err
 				}
 			}
-		case (w&0xFFE0FC00) == 0x3CC07800 || (w&0xFFE0FC00) == 0x3C806800 || (w&0xFFE0FC00) == 0x3C807800: // indexed LDR/STR Q
+		case (w&0xFFE0FC00) == 0x3CE07800 || (w&0xFFE0FC00) == 0x3CA06800 || (w&0xFFE0FC00) == 0x3CA07800: // indexed LDR/STR Q
 			if err := checkV(rd); err != nil {
 				return err
 			}
@@ -1588,7 +1588,7 @@ func runARM64EmuMem(words []uint32, m a64EmuMemIF) error {
 			u := uint64(uint32(getX(rn)))
 			v[rd][0] = u | (u << 32)
 			v[rd][1] = u | (u << 32)
-		case (w & 0xFFE0FC00) == 0x0E043C00: // UMOV Wd, Vn.S[idx]
+		case (w & 0xFFE7FC00) == 0x0E043C00: // UMOV Wd, Vn.S[idx]
 			idx := (w >> 19) & 3
 			sh := uint((idx & 1) * 32)
 			if err := setX(rd, uint64(uint32(v[rn][idx>>1]>>sh))); err != nil {
