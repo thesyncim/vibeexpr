@@ -5,7 +5,6 @@ import (
 	"fmt"
 	"math"
 	"reflect"
-	"runtime"
 	"testing"
 
 	"github.com/thesyncim/vibeexpr/jsonb"
@@ -711,7 +710,7 @@ func TestV080GroupedArgMaxArgMinParity(t *testing.T) {
 			}
 			defer cp.Release()
 			info := cp.Info()
-			if runtime.GOARCH == "arm64" || runtime.GOARCH == "amd64" {
+			if NativeJITSupported() {
 				if !info.Native {
 					t.Fatalf("expected native compilation, got info=%+v", info)
 				}
