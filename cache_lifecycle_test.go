@@ -4,6 +4,7 @@ package exprjit
 
 import (
 	"errors"
+	"runtime"
 	"sync"
 	"testing"
 )
@@ -325,6 +326,10 @@ func TestCacheEvictionAndCloseKeepLiveHandlesValid(t *testing.T) {
 }
 
 func TestCompileBatchSlabLifetimeAndNoLeak(t *testing.T) {
+	// Drain queued runtime.AddCleanup hooks from prior tests before snapshotting
+	// the process-global executable memory counter.
+	runtime.GC()
+	runtime.GC()
 	before := ExecMemoryStats()
 	cache := NewCodeCache(DefaultCodeCacheBytes)
 
@@ -352,14 +357,24 @@ func TestCompileBatchSlabLifetimeAndNoLeak(t *testing.T) {
 	if len(cps) != nProgs {
 		t.Fatalf("CompileBatch len=%d want %d", len(cps), nProgs)
 	}
+	slab := cps[0].entry.slab
+	if slab == nil {
+		t.Fatalf("expected non-nil shared slab for CompileBatch")
+	}
+	for i := 1; i < nProgs; i++ {
+		if cps[i].entry.slab != slab {
+			t.Fatalf("expected handle %d to share slab with handle 0", i)
+		}
+	}
 
 	// Close the cache; the shared slab must stay mapped while handles live.
 	if err := cache.Close(); err != nil {
 		t.Fatalf("cache.Close: %v", err)
 	}
-	mid := ExecMemoryStats()
-	if mid.LiveBytes <= before.LiveBytes {
-		t.Fatalf("expected shared slab to stay mapped after cache.Close with live handles (before=%d mid=%d)", before.LiveBytes, mid.LiveBytes)
+	// Assert directly on the shared slab's refcount so asynchronous cleanup of
+	// unrelated prior tests cannot cause a false failure against global LiveBytes.
+	if refs := slab.refs.Load(); refs != int64(nProgs) {
+		t.Fatalf("expected shared slab refs=%d after cache.Close with live handles, got %d", nProgs, refs)
 	}
 
 	// Release handles one by one; every remaining handle must stay valid.
@@ -374,11 +389,9 @@ func TestCompileBatchSlabLifetimeAndNoLeak(t *testing.T) {
 			}
 		}
 		cps[i].Release()
-		if i < nProgs-1 {
-			still := ExecMemoryStats()
-			if still.LiveBytes <= before.LiveBytes {
-				t.Fatalf("slab unmapped early at release %d (before=%d still=%d)", i, before.LiveBytes, still.LiveBytes)
-			}
+		wantRefs := int64(nProgs - 1 - i)
+		if refs := slab.refs.Load(); refs != wantRefs {
+			t.Fatalf("unexpected shared slab refs at release %d: got %d want %d", i, refs, wantRefs)
 		}
 	}
 
