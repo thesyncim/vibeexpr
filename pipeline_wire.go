@@ -19,6 +19,15 @@ const WireColInt4 PipelineWireColKind = WireColStrView16 + 1
 // WireColInt2 emits int64 values as 2-byte big-endian PGv3 INT2 (OID 21) binary cells.
 const WireColInt2 PipelineWireColKind = WireColStrView16 + 2
 
+// WireColUUID16 emits a 128-bit UUID split across Cols[c] (high 64 bits) and
+// UUIDLoCols[c] (low 64 bits) as a 16-byte big-endian PGv3 UUID (OID 2950) binary cell.
+const WireColUUID16 PipelineWireColKind = WireColInt2 + 1
+
+// WireColUUID16Biased emits a sign-biased ordered-comparison 128-bit UUID split
+// across Cols[c] and UUIDLoCols[c], XORing bit 63 on both 64-bit halves to emit
+// an exact 16-byte big-endian PGv3 UUID (OID 2950) binary cell without copying.
+const WireColUUID16Biased PipelineWireColKind = WireColUUID16 + 1
+
 func appendPGInt32Bin(dst []byte, v int64) []byte {
 	u := uint32(int32(v))
 	return append(dst, 0, 0, 0, 4, byte(u>>24), byte(u>>16), byte(u>>8), byte(u))
@@ -181,7 +190,7 @@ func (cols *PipelineCols) validateWireCols(wireCols []PipelineWireCol) error {
 			if len(cols.BytesCols[c]) < rowCount {
 				return ErrBounds
 			}
-		case WireColStrView16:
+		case WireColStrView16, WireColUUID16, WireColUUID16Biased:
 			return ErrUnsupported
 		default:
 			return ErrInvalidIR

@@ -430,12 +430,12 @@ type Node struct {
 type Program struct {
 	Nodes        []Node
 	NumCols      int
-	FilterNode   int       // -1 means all rows pass
-	ValueNode    int       // -1 if unused (e.g. SinkCount / SinkFilterIndices / SinkMultiAgg)
-	GroupCol     int       // column index for SinkGroupCodeSum (-1 if unused)
-	GroupCol2    int       // optional second grouping column when HasGroupCol2 is true
-	HasGroupCol2 bool      // enables 2-column composite key on hash-group sinks
-	MaxGroups    int       // 1..MaxGroups for SinkGroupCodeSum
+	FilterNode   int        // -1 means all rows pass
+	ValueNode    int        // -1 if unused (e.g. SinkCount / SinkFilterIndices / SinkMultiAgg)
+	GroupCol     int        // column index for SinkGroupCodeSum (-1 if unused)
+	GroupCol2    int        // optional second grouping column when HasGroupCol2 is true
+	HasGroupCol2 bool       // enables 2-column composite key on hash-group sinks
+	MaxGroups    int        // 1..MaxGroups for SinkGroupCodeSum
 	Sink         SinkKind   // reduction or output sink
 	FloatMode    FloatMode  // floating-point reduction semantics (default FloatStrict)
 	Aggs         []AggSpec  // required (1..MaxAggs) for SinkMultiAgg

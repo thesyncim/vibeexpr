@@ -10,7 +10,8 @@ import (
 
 // WireColSpec describes one projected column emitted in PostgreSQL v3 binary
 // DataRow ('D') format by EvalWireBinaryFallback or CompileWireBinary.
-// Supported kinds: WireColInt64, WireColFloat64, WireColBool, WireColStrView16.
+// Supported kinds: WireColInt64, WireColInt4, WireColInt2, WireColFloat64,
+// WireColBool, WireColUUID16, WireColUUID16Biased, WireColStrView16.
 type WireColSpec struct {
 	Kind   PipelineWireColKind
 	ColIdx int // index into WireBinaryInput column arrays (0..MaxCols-1)
@@ -18,16 +19,18 @@ type WireColSpec struct {
 
 // WireBinaryInput supplies borrowed columnar buffers, optional LSB-first
 // 64-bit NULL bitmaps (1 = SQL NULL), optional selection indices, destination
-// output slice, and optional backing arena for out-of-line StringView16 values.
+// output slice, and optional backing arena(s) for out-of-line StringView16 values.
 type WireBinaryInput struct {
 	RowCount   int
 	Cols       [MaxCols][]int64
+	UUIDLoCols [MaxCols][]int64
 	F64Cols    [MaxCols][]float64
 	StrCols    [MaxCols][]StringView16
+	StrArenas  [MaxCols][]byte // optional per-column arena; falls back to Arena when empty
 	ColNulls   [MaxCols][]uint64
 	SelIndices []uint32 // optional; when non-empty, emits len(SelIndices) rows
 	Out        []byte   // destination buffer; returns ErrBounds if insufficient
-	Arena      []byte   // backing arena for out-of-line StringView16 descriptors
+	Arena      []byte   // shared backing arena for out-of-line StringView16 descriptors
 }
 
 // WireBinaryPlan holds immutable validated metadata for a compiled binary
@@ -91,6 +94,8 @@ func validateWireBinarySpecs(specs []WireColSpec) (WireBinaryPlan, error) {
 			maxRow += 6 // 4-byte length (2) + 2-byte BE payload
 		case WireColBool:
 			maxRow += 5 // 4-byte length (1) + 1-byte bool payload
+		case WireColUUID16, WireColUUID16Biased:
+			maxRow += 20 // 4-byte length (16) + 16-byte BE UUID payload
 		case WireColStrView16:
 			fixedOnly = false
 		default:
@@ -119,7 +124,7 @@ func CompileWireBinary(specs []WireColSpec) (*CompiledWireBinary, error) {
 	if err != nil {
 		return nil, err
 	}
-	if compileWireBinaryHook != nil && plan.fixedOnly && len(plan.specs) <= MaxCols {
+	if compileWireBinaryHook != nil && len(plan.specs) <= MaxCols {
 		emitFn, closeFn, err := compileWireBinaryHook(plan.specs)
 		if err == nil && emitFn != nil {
 			return &CompiledWireBinary{
@@ -239,6 +244,10 @@ func EvalWireBinaryFallback(specs []WireColSpec, in *WireBinaryInput) (written i
 			if rowCount > 0 && len(in.Cols[c]) < rowCount {
 				return 0, ErrBounds
 			}
+		case WireColUUID16, WireColUUID16Biased:
+			if rowCount > 0 && (len(in.Cols[c]) < rowCount || len(in.UUIDLoCols[c]) < rowCount) {
+				return 0, ErrBounds
+			}
 		case WireColFloat64:
 			if rowCount > 0 && len(in.F64Cols[c]) < rowCount {
 				return 0, ErrBounds
@@ -266,7 +275,6 @@ func EvalWireBinaryFallback(specs []WireColSpec, in *WireBinaryInput) (written i
 	out := in.Out
 	outCap := uint64(len(out))
 	arena := in.Arena
-	arenaLen := uint64(len(arena))
 	numCols := uint16(len(specs))
 	pos := 0
 
@@ -303,11 +311,18 @@ func EvalWireBinaryFallback(specs []WireColSpec, in *WireBinaryInput) (written i
 				rowBytes += 6
 			case WireColBool:
 				rowBytes += 5
+			case WireColUUID16, WireColUUID16Biased:
+				rowBytes += 20
 			case WireColStrView16:
 				v := in.StrCols[c][r]
 				sLen := uint64(v.Len)
 				if sLen > StringView16MaxInline {
-					if v.Tail > arenaLen || sLen > arenaLen-v.Tail {
+					colArena := in.StrArenas[c]
+					if len(colArena) == 0 {
+						colArena = arena
+					}
+					caLen := uint64(len(colArena))
+					if v.Tail > caLen || sLen > caLen-v.Tail {
 						return pos, ErrBounds
 					}
 				}
@@ -385,9 +400,27 @@ func EvalWireBinaryFallback(specs []WireColSpec, in *WireBinaryInput) (written i
 					out[pos+4] = 0
 				}
 				pos += 5
+			case WireColUUID16, WireColUUID16Biased:
+				hi := uint64(in.Cols[c][r])
+				lo := uint64(in.UUIDLoCols[c][r])
+				if sc.Kind == WireColUUID16Biased {
+					hi ^= uint64(1) << 63
+					lo ^= uint64(1) << 63
+				}
+				out[pos] = 0
+				out[pos+1] = 0
+				out[pos+2] = 0
+				out[pos+3] = 16
+				binary.BigEndian.PutUint64(out[pos+4:pos+12], hi)
+				binary.BigEndian.PutUint64(out[pos+12:pos+20], lo)
+				pos += 20
 			case WireColStrView16:
+				colArena := in.StrArenas[c]
+				if len(colArena) == 0 {
+					colArena = arena
+				}
 				var err error
-				pos, err = appendPGStrView16Into(out, pos, in.StrCols[c][r], arena)
+				pos, err = appendPGStrView16Into(out, pos, in.StrCols[c][r], colArena)
 				if err != nil {
 					return pos, err
 				}
