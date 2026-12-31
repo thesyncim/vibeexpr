@@ -6,12 +6,15 @@ import (
 	"math"
 	"sync"
 	"sync/atomic"
+
+	"github.com/thesyncim/vibekit/fastconv"
 )
 
 // WireColSpec describes one projected column emitted in PostgreSQL v3 binary
 // DataRow ('D') format by EvalWireBinaryFallback or CompileWireBinary.
 // Supported kinds: WireColInt64, WireColInt4, WireColInt2, WireColFloat64,
-// WireColBool, WireColUUID16, WireColUUID16Biased, WireColStrView16.
+// WireColBool, WireColBoolText, WireColInt64Text, WireColTimestamp64,
+// WireColUUID16, WireColUUID16Biased, WireColStrView16.
 type WireColSpec struct {
 	Kind   PipelineWireColKind
 	ColIdx int // index into WireBinaryInput column arrays (0..MaxCols-1)
@@ -86,17 +89,17 @@ func validateWireBinarySpecs(specs []WireColSpec) (WireBinaryPlan, error) {
 		}
 		minRow += 4 // NULL encodes as 4-byte int32(-1)
 		switch s.Kind {
-		case WireColInt64, WireColFloat64:
+		case WireColInt64, WireColFloat64, WireColTimestamp64:
 			maxRow += 12 // 4-byte length (8) + 8-byte BE payload
 		case WireColInt4:
 			maxRow += 8 // 4-byte length (4) + 4-byte BE payload
 		case WireColInt2:
 			maxRow += 6 // 4-byte length (2) + 2-byte BE payload
-		case WireColBool:
-			maxRow += 5 // 4-byte length (1) + 1-byte bool payload
+		case WireColBool, WireColBoolText:
+			maxRow += 5 // 4-byte length (1) + 1-byte payload
 		case WireColUUID16, WireColUUID16Biased:
 			maxRow += 20 // 4-byte length (16) + 16-byte BE UUID payload
-		case WireColStrView16:
+		case WireColStrView16, WireColInt64Text:
 			fixedOnly = false
 		default:
 			return WireBinaryPlan{}, fmt.Errorf("%w: wire col[%d] unsupported kind %d", ErrInvalidIR, i, s.Kind)
@@ -240,7 +243,8 @@ func EvalWireBinaryFallback(specs []WireColSpec, in *WireBinaryInput) (written i
 			return 0, ErrInvalidIR
 		}
 		switch sc.Kind {
-		case WireColInt64, WireColInt4, WireColInt2, WireColBool:
+		case WireColInt64, WireColInt4, WireColInt2, WireColBool,
+			WireColInt64Text, WireColBoolText, WireColTimestamp64:
 			if rowCount > 0 && len(in.Cols[c]) < rowCount {
 				return 0, ErrBounds
 			}
@@ -293,6 +297,7 @@ func EvalWireBinaryFallback(specs []WireColSpec, in *WireBinaryInput) (written i
 		bitMask := uint64(1) << (uint(r) & 63)
 
 		// Pass 1: compute exact row byte length with overflow-safe checks.
+		var numBuf [24]byte
 		rowBytes := uint64(7) // 'D' + int32BE len + int16BE ncols
 		for j := range specs {
 			sc := specs[j]
@@ -303,14 +308,21 @@ func EvalWireBinaryFallback(specs []WireColSpec, in *WireBinaryInput) (written i
 				continue
 			}
 			switch sc.Kind {
-			case WireColInt64, WireColFloat64:
+			case WireColInt64, WireColFloat64, WireColTimestamp64:
 				rowBytes += 12
 			case WireColInt4:
 				rowBytes += 8
 			case WireColInt2:
 				rowBytes += 6
-			case WireColBool:
+			case WireColBool, WireColBoolText:
 				rowBytes += 5
+			case WireColInt64Text:
+				s := fastconv.AppendInt64(numBuf[:0], in.Cols[c][r])
+				need := uint64(4 + len(s))
+				if rowBytes > uint64(math.MaxUint32)-need {
+					return pos, ErrBounds
+				}
+				rowBytes += need
 			case WireColUUID16, WireColUUID16Biased:
 				rowBytes += 20
 			case WireColStrView16:
@@ -400,6 +412,30 @@ func EvalWireBinaryFallback(specs []WireColSpec, in *WireBinaryInput) (written i
 					out[pos+4] = 0
 				}
 				pos += 5
+			case WireColBoolText:
+				out[pos] = 0
+				out[pos+1] = 0
+				out[pos+2] = 0
+				out[pos+3] = 1
+				if in.Cols[c][r] != 0 {
+					out[pos+4] = 't'
+				} else {
+					out[pos+4] = 'f'
+				}
+				pos += 5
+			case WireColTimestamp64:
+				v := uint64(in.Cols[c][r] - PGEpochUnixMicros)
+				out[pos] = 0
+				out[pos+1] = 0
+				out[pos+2] = 0
+				out[pos+3] = 8
+				binary.BigEndian.PutUint64(out[pos+4:pos+12], v)
+				pos += 12
+			case WireColInt64Text:
+				s := fastconv.AppendInt64(numBuf[:0], in.Cols[c][r])
+				binary.BigEndian.PutUint32(out[pos:pos+4], uint32(len(s)))
+				copy(out[pos+4:pos+4+len(s)], s)
+				pos += 4 + len(s)
 			case WireColUUID16, WireColUUID16Biased:
 				hi := uint64(in.Cols[c][r])
 				lo := uint64(in.UUIDLoCols[c][r])

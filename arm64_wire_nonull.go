@@ -29,7 +29,7 @@ func fixedWireRowBytes(specs []WireColSpec) uint64 {
 			total += 8
 		case WireColInt2:
 			total += 6
-		case WireColBool:
+		case WireColBool, WireColBoolText:
 			total += 5
 		case WireColUUID16, WireColUUID16Biased:
 			total += 20
@@ -186,7 +186,7 @@ func EmitARM64WireBinaryNoNull(specs []WireColSpec) ([]uint32, []byte, error) {
 				need = 8
 			case WireColInt2:
 				need = 6
-			case WireColBool:
+			case WireColBool, WireColBoolText:
 				need = 5
 			case WireColUUID16, WireColUUID16Biased:
 				need = 20
@@ -227,6 +227,13 @@ func EmitARM64WireBinaryNoNull(specs []WireColSpec) ([]uint32, []byte, error) {
 				a.rev64(rTmpA, rTmpA)
 				a.sturX(rTmpA, rCur, off+4)
 				off += 12
+			case WireColTimestamp64:
+				a.sturW(rBE8, rCur, off)
+				a.loadImm64(rTmpB, PGEpochUnixMicros)
+				a.sub(rTmpA, rTmpA, rTmpB)
+				a.rev64(rTmpA, rTmpA)
+				a.sturX(rTmpA, rCur, off+4)
+				off += 12
 			case WireColInt4:
 				a.movZ(rTmpB, 4, 0)
 				a.rev32(rTmpB, rTmpB)
@@ -246,6 +253,15 @@ func EmitARM64WireBinaryNoNull(specs []WireColSpec) ([]uint32, []byte, error) {
 				a.sturW(rBE1, rCur, off)
 				a.cmp(rTmpA, a64XZR)
 				a.cset(rTmpB, a64CondNE)
+				a.sturB(rTmpB, rCur, off+4)
+				off += 5
+			case WireColBoolText:
+				a.sturW(rBE1, rCur, off)
+				a.cmp(rTmpA, a64XZR)
+				a.cset(rTmpB, a64CondNE)
+				a.movZ(rTmpA, 't'-'f', 0)
+				a.mul(rTmpB, rTmpB, rTmpA)
+				a.addImm(rTmpB, rTmpB, 'f')
 				a.sturB(rTmpB, rCur, off+4)
 				off += 5
 			}

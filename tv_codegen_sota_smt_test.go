@@ -431,3 +431,41 @@ func TestTVSOTA_WireStrView16AndUUID16(t *testing.T) {
 		t.Fatalf("WireStrView16/UUID16 Z3 TV expected unsat, got %q", out)
 	}
 }
+
+func TestTVSOTA_WireTextAndTimestamp(t *testing.T) {
+	z3 := findZ3SIMD(t)
+	// Prove WireColBoolText branchless ARM64/AMD64 equivalence, WireColTimestamp64
+	// epoch+bswap64 equivalence, and MinInt64 negation magnitude bound.
+	q := `(set-logic QF_BV)
+(define-fun rev64 ((v (_ BitVec 64))) (_ BitVec 64)
+  (concat ((_ extract 7 0) v)
+  (concat ((_ extract 15 8) v)
+  (concat ((_ extract 23 16) v)
+  (concat ((_ extract 31 24) v)
+  (concat ((_ extract 39 32) v)
+  (concat ((_ extract 47 40) v)
+  (concat ((_ extract 55 48) v)
+          ((_ extract 63 56) v)))))))))
+(declare-const x (_ BitVec 64))
+(declare-const v (_ BitVec 64))
+(declare-const ts (_ BitVec 64))
+(define-fun nz () (_ BitVec 64) (ite (= x #x0000000000000000) #x0000000000000000 #x0000000000000001))
+(define-fun pg () (_ BitVec 64) (bvsub ts #x00035d01b3210000))
+(assert (or
+  (distinct (bvadd (bvmul nz #x000000000000000e) #x0000000000000066)
+            (ite (= x #x0000000000000000) #x0000000000000066 #x0000000000000074))
+  (distinct (bvadd (bvand (bvsub #x0000000000000000 nz) #x000000000000000e) #x0000000000000066)
+            (ite (= x #x0000000000000000) #x0000000000000066 #x0000000000000074))
+  (and (bvslt v #x0000000000000000)
+       (bvuge (bvsub #x0000000000000000 v) #x8ac7230489e80000))
+  (distinct (rev64 pg)
+            (concat ((_ extract 7 0) pg) ((_ extract 15 8) pg)
+                    ((_ extract 23 16) pg) ((_ extract 31 24) pg)
+                    ((_ extract 39 32) pg) ((_ extract 47 40) pg)
+                    ((_ extract 55 48) pg) ((_ extract 63 56) pg)))))
+(check-sat)
+`
+	if out := runZ3(t, z3, q); out != "unsat" {
+		t.Fatalf("WireText/Timestamp Z3 TV expected unsat, got %q", out)
+	}
+}

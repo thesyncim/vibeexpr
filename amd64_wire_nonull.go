@@ -137,6 +137,14 @@ func EmitAMD64WireBinaryNoNull(specs []WireColSpec) ([]byte, error) {
 				a.bswap64(x64RAX)
 				a.storeOutQDisp(x64R10, x64RAX, off+4)
 				off += 12
+			case WireColTimestamp64:
+				a.movImm64(x64RDX, int64(be32Eight))
+				a.storeOutWDisp(x64R10, x64RDX, off)
+				a.movImm64(x64RDX, PGEpochUnixMicros)
+				a.subRR(x64RAX, x64RDX)
+				a.bswap64(x64RAX)
+				a.storeOutQDisp(x64R10, x64RAX, off+4)
+				off += 12
 			case WireColInt4:
 				a.movImm64(x64RDX, int64(be32Four))
 				a.storeOutWDisp(x64R10, x64RDX, off)
@@ -156,6 +164,19 @@ func EmitAMD64WireBinaryNoNull(specs []WireColSpec) ([]byte, error) {
 				a.storeOutWDisp(x64R10, x64RDX, off)
 				a.testRR(x64RAX, x64RAX)
 				a.setCC(x64CondNE, x64RAX)
+				a.storeOutBDisp(x64R10, x64RAX, off+4)
+				off += 5
+			case WireColBoolText:
+				a.movImm64(x64RDX, int64(be32One))
+				a.storeOutWDisp(x64R10, x64RDX, off)
+				a.xorRR(x64RDX, x64RDX)
+				a.testRR(x64RAX, x64RAX)
+				a.setCC(x64CondNE, x64RDX)
+				a.xorRR(x64RAX, x64RAX)
+				a.subRR(x64RAX, x64RDX)
+				a.movImm64(x64RDX, 't'-'f')
+				a.andRR(x64RAX, x64RDX)
+				a.addImm8(x64RAX, 'f')
 				a.storeOutBDisp(x64R10, x64RAX, off+4)
 				off += 5
 			}

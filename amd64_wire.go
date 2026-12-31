@@ -17,6 +17,29 @@ import (
 //
 // Forbidden: RBX(3), RSP(4), RBP(5), R12, R13, R14(g), R15(zero).
 
+// emitAMD64CountDigitsU64 sets rLen = decimal digit count (1..19) of unsigned
+// magnitude rVal (assumed <= 2^63 < 10^19) using a balanced binary tree (at
+// most 5 comparisons, zero loops, preserves rVal).
+func emitAMD64CountDigitsU64(a *x64Asm, rVal, rLen, rTmp uint8) {
+	var emitRange func(lo, hi int)
+	emitRange = func(lo, hi int) {
+		if lo == hi {
+			a.movImm64(rLen, int64(lo))
+			return
+		}
+		mid := (lo + hi + 1) / 2
+		a.movImm64(rTmp, int64(pow10U64Table[mid-1]))
+		a.cmpRR(rVal, rTmp)
+		geBr := a.jccRel32(x64CondAE)
+		emitRange(lo, mid-1)
+		doneBr := a.jmpRel32()
+		a.patchRel32(geBr, len(a.b))
+		emitRange(mid, hi)
+		a.patchRel32(doneBr, len(a.b))
+	}
+	emitRange(1, 19)
+}
+
 // EmitAMD64WireBinary compiles PGv3 binary DataRow ('D') framing
 // (WireColInt64, WireColInt4, WireColInt2, WireColFloat64, WireColBool,
 // WireColUUID16, WireColUUID16Biased, WireColStrView16) into verified AMD64
@@ -89,7 +112,7 @@ func EmitAMD64WireBinary(specs []WireColSpec) ([]byte, error) {
 			colBytes = 8
 		case WireColInt2:
 			colBytes = 6
-		case WireColBool:
+		case WireColBool, WireColBoolText:
 			colBytes = 5
 		}
 		a.loadDisp32(x64R9, x64RDI, offWireColNullsPtrs+uint32(i)*8)
@@ -116,6 +139,25 @@ func EmitAMD64WireBinary(specs []WireColSpec) ([]byte, error) {
 		switch s.Kind {
 		case WireColUUID16, WireColUUID16Biased:
 			a.addImm8(x64RDX, 20)
+		case WireColInt64Text:
+			a.loadDisp32(x64R9, x64RDI, offWireColPtrs+uint32(i)*8)
+			a.loadIdx8(x64R12, x64R9, x64R11)
+			a.xorRR(x64R13, x64R13)
+			a.testRR(x64R12, x64R12)
+			nonNegSz := a.jccRel32(x64CondGE)
+			a.xorRR(x64RAX, x64RAX)
+			a.subRR(x64RAX, x64R12)
+			a.movRR(x64R12, x64RAX)
+			a.movImm64(x64R13, 1)
+			a.patchRel32(nonNegSz, len(a.b))
+			emitAMD64CountDigitsU64(&a, x64R12, x64RCX, x64RAX)
+			a.addRR(x64RCX, x64R13)
+			a.addImm8(x64RCX, 4)
+			a.movImm64(x64R9, 0xFFFFFFFF)
+			a.subRR(x64R9, x64RDX)
+			a.cmpRR(x64RCX, x64R9)
+			oobJumps = append(oobJumps, a.jccRel32(x64CondA))
+			a.addRR(x64RDX, x64RCX)
 		case WireColStrView16:
 			a.loadDisp32(x64R9, x64RDI, offWireColPtrs+uint32(i)*8)
 			a.movRR(x64RCX, x64R11)
@@ -430,6 +472,69 @@ func EmitAMD64WireBinary(specs []WireColSpec) ([]byte, error) {
 			a.addImm1(x64RCX)
 			a.storeWIdx4(x64R9, x64RCX, x64RAX)
 			a.addImm8(x64R10, 8)
+		case WireColTimestamp64:
+			a.movImm64(x64RDX, 8)
+			a.bswap32(x64RDX)
+			a.storeWIdx4(x64R9, x64RCX, x64RDX)
+			a.addImm8(x64R10, 4)
+			a.movRR(x64R9, x64R10)
+			a.movImm64(x64RDX, PGEpochUnixMicros)
+			a.subRR(x64RAX, x64RDX)
+			a.bswap64(x64RAX)
+			a.storeWIdx4(x64R9, x64RCX, x64RAX)
+			a.shrImm(x64RAX, 32)
+			a.addImm1(x64RCX)
+			a.storeWIdx4(x64R9, x64RCX, x64RAX)
+			a.addImm8(x64R10, 8)
+		case WireColInt64Text:
+			a.movRR(x64R12, x64RAX)
+			a.xorRR(x64RCX, x64RCX)
+			a.testRR(x64R12, x64R12)
+			nonNeg := a.jccRel32(x64CondGE)
+			a.xorRR(x64RAX, x64RAX)
+			a.subRR(x64RAX, x64R12)
+			a.movRR(x64R12, x64RAX)
+			a.movImm64(x64RCX, 1)
+			a.patchRel32(nonNeg, len(a.b))
+			emitAMD64CountDigitsU64(&a, x64R12, x64R15, x64RAX)
+			a.movRR(x64RDX, x64R15)
+			a.addRR(x64RDX, x64RCX)
+			a.bswap32(x64RDX)
+			a.xorRR(x64RAX, x64RAX)
+			a.storeWIdx4(x64R10, x64RAX, x64RDX)
+			a.addImm8(x64R10, 4)
+			a.testRR(x64RCX, x64RCX)
+			skipSign := a.jccRel32(x64CondE)
+			a.movImm64(x64RDX, '-')
+			a.xorRR(x64RAX, x64RAX)
+			a.storeBIdx(x64R10, x64RAX, x64RDX)
+			a.addImm8(x64R10, 1)
+			a.patchRel32(skipSign, len(a.b))
+			magic := wireMagicDiv10
+			a.movImm64(x64R9, int64(magic))
+			a.xorRR(x64R13, x64R13)
+			digitHead := len(a.b)
+			a.movRR(x64RAX, x64R12)
+			a.emit(rex(1, 0, 0, x64R9), 0xF7, modrm(3, 4, x64R9)) // MUL R9 -> RDX = mulhi
+			a.shrImm(x64RDX, 3)
+			a.movRR(x64RAX, x64RDX)
+			a.shlImm(x64RAX, 2)
+			a.addRR(x64RAX, x64RDX)
+			a.shlImm(x64RAX, 1)
+			a.movRR(x64RCX, x64R12)
+			a.subRR(x64RCX, x64RAX)
+			a.addImm8(x64RCX, '0')
+			a.movRR(x64R12, x64RDX)
+			a.movRR(x64RAX, x64R15)
+			a.subRR(x64RAX, x64R13)
+			a.movImm64(x64RDX, 1)
+			a.subRR(x64RAX, x64RDX)
+			a.storeBIdx(x64R10, x64RAX, x64RCX)
+			a.addImm1(x64R13)
+			a.cmpRR(x64R13, x64R15)
+			digitBack := a.jccRel32(x64CondL)
+			a.patchRel32(digitBack, digitHead)
+			a.addRR(x64R10, x64R15)
 		case WireColInt4:
 			a.movImm64(x64RDX, 4)
 			a.bswap32(x64RDX)
@@ -460,6 +565,22 @@ func EmitAMD64WireBinary(specs []WireColSpec) ([]byte, error) {
 			a.testRR(x64RAX, x64RAX)
 			a.setCC(x64CondNE, x64RAX)
 			a.storeBIdx(x64R9, x64RCX, x64RAX)
+			a.addImm8(x64R10, 1)
+		case WireColBoolText:
+			a.movImm64(x64RDX, 1)
+			a.bswap32(x64RDX)
+			a.storeWIdx4(x64R9, x64RCX, x64RDX)
+			a.addImm8(x64R10, 4)
+			a.xorRR(x64RDX, x64RDX)
+			a.testRR(x64RAX, x64RAX)
+			a.setCC(x64CondNE, x64RDX)
+			a.xorRR(x64RAX, x64RAX)
+			a.subRR(x64RAX, x64RDX)
+			a.movImm64(x64RDX, 't'-'f')
+			a.andRR(x64RAX, x64RDX)
+			a.addImm8(x64RAX, 'f')
+			a.xorRR(x64RCX, x64RCX)
+			a.storeBIdx(x64R10, x64RCX, x64RAX)
 			a.addImm8(x64R10, 1)
 		}
 		a.patchRel32(nextCol, len(a.b))

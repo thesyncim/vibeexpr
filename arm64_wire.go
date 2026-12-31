@@ -86,7 +86,8 @@ func validateNativeWireSpecs(specs []WireColSpec) error {
 		}
 		switch s.Kind {
 		case WireColInt64, WireColInt4, WireColInt2, WireColFloat64, WireColBool,
-			WireColUUID16, WireColUUID16Biased, WireColStrView16:
+			WireColUUID16, WireColUUID16Biased, WireColStrView16,
+			WireColInt64Text, WireColBoolText, WireColTimestamp64:
 		default:
 			return fmt.Errorf("%w: wire col[%d] unsupported kind %d", ErrInvalidIR, i, s.Kind)
 		}
@@ -99,11 +100,60 @@ func validateNativeWireNoNullSpecs(specs []WireColSpec) error {
 		return err
 	}
 	for _, s := range specs {
-		if s.Kind == WireColStrView16 {
-			return fmt.Errorf("%w: fixed-width no-null wire emitter does not support WireColStrView16", ErrUnsupported)
+		if s.Kind == WireColStrView16 || s.Kind == WireColInt64Text {
+			return fmt.Errorf("%w: fixed-width no-null wire emitter does not support variable-width kind %d", ErrUnsupported, s.Kind)
 		}
 	}
 	return nil
+}
+
+const wireMagicDiv10 uint64 = 0xCCCCCCCCCCCCCCCD
+
+var pow10U64Table = [19]uint64{
+	1,
+	10,
+	100,
+	1_000,
+	10_000,
+	100_000,
+	1_000_000,
+	10_000_000,
+	100_000_000,
+	1_000_000_000,
+	10_000_000_000,
+	100_000_000_000,
+	1_000_000_000_000,
+	10_000_000_000_000,
+	100_000_000_000_000,
+	1_000_000_000_000_000,
+	10_000_000_000_000_000,
+	100_000_000_000_000_000,
+	1_000_000_000_000_000_000,
+}
+
+// emitARM64CountDigitsU64 sets rLen = decimal digit count (1..19) of unsigned
+// magnitude rVal (assumed <= 2^63 < 10^19) using a balanced binary tree (at
+// most 5 comparisons, zero loops, preserves rVal).
+func emitARM64CountDigitsU64(a *a64Asm, rVal, rLen, rTmp uint32) {
+	var emitRange func(lo, hi int)
+	emitRange = func(lo, hi int) {
+		if lo == hi {
+			a.movZ(rLen, uint32(lo), 0)
+			return
+		}
+		mid := (lo + hi + 1) / 2
+		a.loadImm64(rTmp, int64(pow10U64Table[mid-1]))
+		a.cmp(rVal, rTmp)
+		geBr := a.pos()
+		a.bCond(a64CondHS, 0)
+		emitRange(lo, mid-1)
+		doneBr := a.pos()
+		a.b(0)
+		a.patchBCond(geBr, a64CondHS, a.pos())
+		emitRange(mid, hi)
+		a.patchB(doneBr, a.pos())
+	}
+	emitRange(1, 19)
 }
 
 func (a *a64Asm) strXIdx8(rt, rn, rm uint32) {
@@ -208,7 +258,7 @@ func EmitARM64WireBinary(specs []WireColSpec) ([]uint32, []byte, error) {
 			colBytes = 8
 		case WireColInt2:
 			colBytes = 6
-		case WireColBool:
+		case WireColBool, WireColBoolText:
 			colBytes = 5
 		}
 		a.ldrOff(w64Ptr, w64Args, offWireColNullsPtrs+uint32(i)*8)
@@ -237,6 +287,26 @@ func EmitARM64WireBinary(specs []WireColSpec) ([]uint32, []byte, error) {
 		switch s.Kind {
 		case WireColUUID16, WireColUUID16Biased:
 			a.addImm(w64RowBytes, w64RowBytes, 20)
+		case WireColInt64Text:
+			a.ldrOff(w64Ptr, w64Args, offWireColPtrs+uint32(i)*8)
+			a.ldrIdx8(w64TmpA, w64Ptr, w64Row)
+			a.movZ(w64TmpB, 0, 0)
+			a.cmp(w64TmpA, w64Zero)
+			nonNegSz := a.pos()
+			a.bCond(a64CondGE, 0)
+			a.sub(w64TmpA, w64Zero, w64TmpA)
+			a.movZ(w64TmpB, 1, 0)
+			a.patchBCond(nonNegSz, a64CondGE, a.pos())
+			emitARM64CountDigitsU64(&a, w64TmpA, w64TmpC, w64Ptr)
+			a.add(w64TmpC, w64TmpC, w64TmpB)
+			a.addImm(w64TmpC, w64TmpC, 4) // need = 4 + isNeg + dLen (5..24)
+			a.movZ(w64Ptr, 0xFFFF, 0)
+			a.movK(w64Ptr, 0xFFFF, 1)
+			a.sub(w64Ptr, w64Ptr, w64RowBytes)
+			a.cmp(w64TmpC, w64Ptr)
+			oobBranches = append(oobBranches, a.pos())
+			a.bCond(a64CondHI, 0)
+			a.add(w64RowBytes, w64RowBytes, w64TmpC)
 		case WireColStrView16:
 			a.ldrOff(w64Ptr, w64Args, offWireColPtrs+uint32(i)*8)
 			a.add(w64TmpA, w64Row, w64Row)
@@ -512,6 +582,64 @@ func EmitARM64WireBinary(specs []WireColSpec) ([]uint32, []byte, error) {
 			a.lsrImm(w64TmpC, w64TmpA, 32)
 			a.strWIdx4(w64TmpC, w64Cursor, w64One)
 			a.addImm(w64Cursor, w64Cursor, 8)
+		case WireColTimestamp64:
+			a.movZ(w64TmpB, 8, 0)
+			a.rev32(w64TmpB, w64TmpB)
+			a.strWIdx4(w64TmpB, w64Cursor, w64Zero)
+			a.addImm(w64Cursor, w64Cursor, 4)
+			a.loadImm64(w64TmpB, PGEpochUnixMicros)
+			a.sub(w64TmpA, w64TmpA, w64TmpB)
+			a.rev64(w64TmpA, w64TmpA)
+			a.strWIdx4(w64TmpA, w64Cursor, w64Zero)
+			a.lsrImm(w64TmpC, w64TmpA, 32)
+			a.strWIdx4(w64TmpC, w64Cursor, w64One)
+			a.addImm(w64Cursor, w64Cursor, 8)
+		case WireColInt64Text:
+			const (
+				rIsNeg  uint32 = 20
+				rDigIdx uint32 = 21
+				rDigLen uint32 = 22
+				rMag    uint32 = 23
+				rMagic  uint32 = 24
+				rTen    uint32 = 25
+			)
+			a.orr(rMag, a64XZR, w64TmpA)
+			a.movZ(rIsNeg, 0, 0)
+			a.cmp(rMag, w64Zero)
+			nonNeg := a.pos()
+			a.bCond(a64CondGE, 0)
+			a.sub(rMag, w64Zero, rMag)
+			a.movZ(rIsNeg, 1, 0)
+			a.patchBCond(nonNeg, a64CondGE, a.pos())
+			emitARM64CountDigitsU64(&a, rMag, rDigLen, w64TmpC)
+			a.add(w64TmpA, rDigLen, rIsNeg)
+			a.rev32(w64TmpA, w64TmpA)
+			a.strWIdx4(w64TmpA, w64Cursor, w64Zero)
+			a.addImm(w64Cursor, w64Cursor, 4)
+			skipSign := a.pos()
+			a.cbz(rIsNeg, 0)
+			a.movZ(w64TmpA, '-', 0)
+			a.strbIdx(w64TmpA, w64Cursor, w64Zero)
+			a.addImm(w64Cursor, w64Cursor, 1)
+			a.patchCBZ(skipSign, rIsNeg, a.pos())
+			magic := wireMagicDiv10
+			a.loadImm64(rMagic, int64(magic))
+			a.movZ(rTen, 10, 0)
+			a.movZ(rDigIdx, 0, 0)
+			digitHead := a.pos()
+			a.umulh(w64TmpA, rMag, rMagic)
+			a.lsrImm(w64TmpA, w64TmpA, 3)
+			a.mul(w64TmpB, w64TmpA, rTen)
+			a.sub(w64TmpB, rMag, w64TmpB)
+			a.addImm(w64TmpB, w64TmpB, '0')
+			a.sub(w64TmpC, rDigLen, w64One)
+			a.sub(w64TmpC, w64TmpC, rDigIdx)
+			a.strbIdx(w64TmpB, w64Cursor, w64TmpC)
+			a.orr(rMag, a64XZR, w64TmpA)
+			a.addImm(rDigIdx, rDigIdx, 1)
+			a.cmp(rDigIdx, rDigLen)
+			a.bCond(a64CondLT, digitHead-a.pos())
+			a.add(w64Cursor, w64Cursor, rDigLen)
 		case WireColInt4:
 			a.movZ(w64TmpB, 4, 0)
 			a.rev32(w64TmpB, w64TmpB)
@@ -536,6 +664,17 @@ func EmitARM64WireBinary(specs []WireColSpec) ([]uint32, []byte, error) {
 			a.cmp(w64TmpA, a64XZR)
 			a.cset(w64TmpB, a64CondNE)
 			a.strbIdx(w64TmpB, w64Cursor, w64Zero)
+			a.addImm(w64Cursor, w64Cursor, 1)
+		case WireColBoolText:
+			a.rev32(w64TmpB, w64One)
+			a.strWIdx4(w64TmpB, w64Cursor, w64Zero)
+			a.addImm(w64Cursor, w64Cursor, 4)
+			a.cmp(w64TmpA, a64XZR)
+			a.cset(w64TmpA, a64CondNE)
+			a.movZ(w64TmpB, 't'-'f', 0)
+			a.mul(w64TmpA, w64TmpA, w64TmpB)
+			a.addImm(w64TmpA, w64TmpA, 'f')
+			a.strbIdx(w64TmpA, w64Cursor, w64Zero)
 			a.addImm(w64Cursor, w64Cursor, 1)
 		}
 		a.patchB(nextCol, a.pos())
