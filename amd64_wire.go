@@ -329,6 +329,9 @@ func VerifyAMD64WireCode(code []byte) error {
 				return fmt.Errorf("%w: pc=%d out-of-bounds Jcc target %d", ErrVerifyRejected, start, t)
 			}
 			cond := code[pos+1] & 0x0F
+			if !x64AllowedCond(cond) {
+				return fmt.Errorf("%w: pc=%d forbidden wire Jcc cond %#x", ErrVerifyRejected, start, cond)
+			}
 			insts = append(insts, xwInst{
 				pc:     start,
 				next:   pos + 6,
@@ -414,6 +417,9 @@ func VerifyAMD64WireCode(code []byte) error {
 			}
 			switch {
 			case op2 >= 0x90 && op2 <= 0x9F:
+				if !x64AllowedCond(op2 & 0x0F) {
+					return fmt.Errorf("%w: pc=%d forbidden wire SETcc cond %#x", ErrVerifyRejected, start, op2&0x0F)
+				}
 				if rm == x64RDI {
 					return fmt.Errorf("%w: pc=%d SETcc writes RDI", ErrVerifyRejected, start)
 				}

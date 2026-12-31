@@ -56,7 +56,7 @@ func TestWave4LateMatAndCompressStoreParity(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if runtime.GOARCH == "arm64" && cpi.Info().FastKernel != KernelARM64NEON {
+		if runtime.GOARCH == "arm64" && NativeJITSupported() && cpi.Info().FastKernel != KernelARM64NEON {
 			t.Fatalf("expected native KernelARM64NEON for i64 FilterIndices, got %v", cpi.Info().FastKernel)
 		}
 

@@ -11,6 +11,17 @@ func x64AllowedReg(r uint8) bool {
 	return r <= 15 && r != 4 && r != 5 && r != 14
 }
 
+// x64AllowedCond reports whether cond is one of the 10 condition codes emitted
+// by the AMD64 backends and modeled in the reference emulator.
+func x64AllowedCond(cond uint8) bool {
+	switch cond {
+	case x64CondB, x64CondAE, x64CondE, x64CondNE, x64CondBE, x64CondA,
+		x64CondL, x64CondGE, x64CondLE, x64CondG:
+		return true
+	}
+	return false
+}
+
 func isArgsPtrOffset(off uint32) bool {
 	return isBatchArgsPointerOffset(off)
 }
@@ -185,6 +196,10 @@ func VerifyAMD64Code(code []byte) error {
 
 		// Conditional rel32 Jcc (0F 80..8F)
 		if b0 == 0x0F && pos+6 <= len(code)-1 && code[pos+1] >= 0x80 && code[pos+1] <= 0x8F {
+			cond := code[pos+1] & 0x0F
+			if !x64AllowedCond(cond) {
+				return fmt.Errorf("%w: pc=%d forbidden Jcc cond %#x", ErrVerifyRejected, start, cond)
+			}
 			rel := int32(binary.LittleEndian.Uint32(code[pos+2 : pos+6]))
 			t := pos + 6 + int(rel)
 			if t < 0 || t >= len(code) {
@@ -313,11 +328,17 @@ func VerifyAMD64Code(code []byte) error {
 			var clob uint16
 			switch {
 			case op2 == 0xAF || (op2 >= 0x40 && op2 <= 0x4F) || op2 == 0xB6:
+				if op2 >= 0x40 && op2 <= 0x4F && !x64AllowedCond(op2&0x0F) {
+					return fmt.Errorf("%w: pc=%d forbidden CMOVcc cond %#x", ErrVerifyRejected, start, op2&0x0F)
+				}
 				if reg == x64RDI {
 					return fmt.Errorf("%w: pc=%d writes immutable argsPtr RDI", ErrVerifyRejected, start)
 				}
 				clob = 1 << reg
 			case op2 >= 0x90 && op2 <= 0x9F:
+				if !x64AllowedCond(op2 & 0x0F) {
+					return fmt.Errorf("%w: pc=%d forbidden SETcc cond %#x", ErrVerifyRejected, start, op2&0x0F)
+				}
 				if rm == x64RDI {
 					return fmt.Errorf("%w: pc=%d SETcc writes immutable argsPtr RDI", ErrVerifyRejected, start)
 				}
@@ -828,8 +849,8 @@ func decodeX64VEX3(code []byte, pos int) (x64Inst, int, error) {
 			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d invalid VMOVDQU/VMOVUPD mod=%d rm=%d", ErrVerifyRejected, start, mod, rm)
 		}
 
-	// VBROADCASTSD ymm, xmm / VPBROADCASTD ymm/xmm, xmm / VPBROADCASTQ ymm, xmm
-	case mmmmm == vexMap0F38 && w == 0 && vvvv == 0 && pp == vexPP66 && (op == 0x19 || op == 0x58 || op == 0x59):
+	// VBROADCASTSD ymm, xmm / VPBROADCASTQ ymm, xmm (L=1 required) / VPBROADCASTD ymm/xmm, xmm
+	case mmmmm == vexMap0F38 && w == 0 && vvvv == 0 && pp == vexPP66 && (op == 0x58 || (l == 1 && (op == 0x19 || op == 0x59))):
 		if mod != 3 {
 			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d invalid VBROADCAST/VPBROADCAST mod=%d", ErrVerifyRejected, start, mod)
 		}
@@ -988,17 +1009,6 @@ func decodeX64VEX3(code []byte, pos int) (x64Inst, int, error) {
 		}
 		inst.kind = x64KindDerefSIB
 		inst.src = base
-
-	// VPSRLD yd(vvvv), ym(rm), imm8 (modrm.reg must be 2, imm8 <= 31)
-	case mmmmm == vexMap0F && w == 0 && l == 1 && pp == vexPP66 && op == 0x72:
-		if pos+6 > len(code)-1 {
-			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d truncated VPSRLD", ErrVerifyRejected, start)
-		}
-		imm := code[pos+5]
-		end = pos + 6
-		if mod != 3 || reg != 2 || imm > 31 {
-			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d invalid VPSRLD reg=%d imm=%d", ErrVerifyRejected, start, reg, imm)
-		}
 
 	// VPSRLQ/VPSLLQ yd(vvvv), ym(rm), imm8 (modrm.reg must be 2 or 6, imm8 <= 63)
 	case mmmmm == vexMap0F && w == 0 && l == 1 && pp == vexPP66 && op == 0x73:
