@@ -1307,8 +1307,8 @@ func (vp *VerifiedProgram) planARM64NEON() (*neonPlan, string) {
 }
 
 // EligibleForARM64NEON reports whether vp can be compiled to the pure-register
-// 2-wide ARM64 NEON fast loop (caller-saved V0..V7, V16..V31; zero spills).
-func EligibleForARM64NEON(vp *VerifiedProgram) bool {
+// 2-wide ARM64 NEON fast loop.
+func (vp *VerifiedProgram) EligibleForARM64NEON() bool {
 	_, reason := vp.planARM64NEON()
 	return reason == ""
 }

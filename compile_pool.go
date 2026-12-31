@@ -101,20 +101,6 @@ func (s *CompileScratch) Reset() {
 	s.dedupAssigned = s.dedupAssigned[:0]
 }
 
-// VerifyIRPooled validates p using pooled scratch storage for type checking.
-// Returns a newly owned VerifiedProgram (without retaining the pooled buffer).
-func VerifyIRPooled(p *Program) (*VerifiedProgram, error) {
-	s := AcquireCompileScratch()
-	defer ReleaseCompileScratch(s)
-	var vp VerifiedProgram
-	if err := p.verifyOpts(&vp, true, false, &s.Types); err != nil {
-		return nil, err
-	}
-	vp.Program = p.clone()
-	vp.FP = vp.Program.Fingerprint()
-	return &vp, nil
-}
-
 // OptimizePooled runs 3VL-exact optimization using pooled node storage and
 // returns a Program whose Nodes slice references s.OptNodes (valid until s is
 // released or reused).

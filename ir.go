@@ -852,8 +852,8 @@ func (p *Program) Equal(other *Program) bool {
 		p.FilterNode != other.FilterNode ||
 		p.ValueNode != other.ValueNode ||
 		p.GroupCol != other.GroupCol ||
-		p.GroupCol2 != other.GroupCol2 ||
 		p.HasGroupCol2 != other.HasGroupCol2 ||
+		(p.HasGroupCol2 && p.GroupCol2 != other.GroupCol2) ||
 		p.MaxGroups != other.MaxGroups ||
 		p.Sink != other.Sink ||
 		p.FloatMode != other.FloatMode ||

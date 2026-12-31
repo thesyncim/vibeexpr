@@ -48,7 +48,7 @@ func TestLane31AARM64NEONExpandedOps(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s VerifyIR: %v", tc.name, err)
 		}
-		if !EligibleForARM64NEON(vp) {
+		if !vp.EligibleForARM64NEON() {
 			t.Fatalf("%s expected EligibleForARM64NEON", tc.name)
 		}
 		words, _, err := vp.EmitARM64NEON()
@@ -583,7 +583,7 @@ func TestWave51NEONAndNoNullExpandedOps(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s VerifyIR: %v", tc.name, err)
 		}
-		if !EligibleForARM64NEON(vp) {
+		if !vp.EligibleForARM64NEON() {
 			t.Fatalf("%s expected EligibleForARM64NEON", tc.name)
 		}
 		words, _, err := vp.EmitARM64NEON()

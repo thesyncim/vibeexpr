@@ -3,8 +3,6 @@ package exprjit
 import (
 	"math"
 	"sync/atomic"
-
-	"github.com/thesyncim/vibemem/memlife"
 )
 
 const (
@@ -46,59 +44,6 @@ var (
 	stencilF64CmpOps = [stencilF64CmpOpCount]Op{OpF64Gt, OpF64Ge, OpF64Lt, OpF64Le, OpF64Eq}
 	stencilF64Sinks  = [stencilF64SinkCount]SinkKind{SinkCount, SinkSumF64}
 )
-
-// CompilerScratch holds reusable fixed-size SSA buffers for cold compilation misses.
-type CompilerScratch struct {
-	Nodes [MaxOps]Node
-	Types [MaxOps]ValueType
-}
-
-// Reset clears both scratch buffers so the next borrower starts from zero state.
-func (s *CompilerScratch) Reset() {
-	if s == nil {
-		return
-	}
-	clear(s.Nodes[:])
-	clear(s.Types[:])
-}
-
-// CompilerScratchPool pools CompilerScratch buffers via vibemem/memlife.Pool
-// (zero raw sync.Pool) for cold IR verification and optimization passes.
-type CompilerScratchPool struct {
-	pool memlife.Pool[CompilerScratch]
-}
-
-// NewCompilerScratchPool returns a concurrent pool of reusable CompilerScratch buffers.
-func NewCompilerScratchPool() *CompilerScratchPool {
-	p := &CompilerScratchPool{}
-	p.pool = memlife.NewPool(
-		func() *CompilerScratch { return &CompilerScratch{} },
-		func(s *CompilerScratch) bool {
-			if s == nil {
-				return false
-			}
-			s.Reset()
-			return true
-		},
-	)
-	return p
-}
-
-// Get acquires a clean CompilerScratch buffer from the pool.
-func (p *CompilerScratchPool) Get() *CompilerScratch {
-	if p == nil {
-		return &CompilerScratch{}
-	}
-	return p.pool.Get()
-}
-
-// Put resets and returns s to the pool. Safe on nil receiver or nil s.
-func (p *CompilerScratchPool) Put(s *CompilerScratch) {
-	if p == nil || s == nil {
-		return
-	}
-	p.pool.Put(s)
-}
 
 // StencilBank holds pre-verified, oracle-checked parameterized SQL stencils
 // packed into a single sealed W^X RX slab via CodeCache.CompileBatch.

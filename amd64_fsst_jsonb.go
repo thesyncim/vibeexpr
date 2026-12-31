@@ -145,33 +145,6 @@ func EvalFSSTMatchFast(col FSSTCol, pat FSSTPattern, row int, prefix bool) bool 
 	return evalFSSTMatch(col, pat, row, prefix)
 }
 
-// EvalFSSTBatch evaluates pat over all rows in col (honoring optional nulls),
-// writing matching bits into outMask when non-nil and returning the match count.
-// Allocates zero heap bytes.
-func EvalFSSTBatch(col FSSTCol, pat FSSTPattern, prefix bool, nulls, outMask []uint64) uint64 {
-	if len(col.Offsets) < 2 {
-		return 0
-	}
-	rows := len(col.Offsets) - 1
-	nWords := (rows + 63) >> 6
-	if len(outMask) >= nWords {
-		clear(outMask[:nWords])
-	}
-	var total uint64
-	for r := range rows {
-		if len(nulls) > 0 && evalColNull(nulls, r>>6, uint64(1)<<uint(r&63)) {
-			continue
-		}
-		if evalFSSTMatch(col, pat, r, prefix) {
-			if len(outMask) >= nWords {
-				outMask[r>>6] |= uint64(1) << uint(r&63)
-			}
-			total++
-		}
-	}
-	return total
-}
-
 // EvalJSONBGetI64Fast is a zero-allocation wrapper matching evalJSONBGetI64
 // bit-for-bit.
 func EvalJSONBGetI64Fast(col JSONBCol, row int, key []byte) (int64, bool) {

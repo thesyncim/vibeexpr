@@ -699,9 +699,9 @@ func TestStrView16ArenaAndDescriptor(t *testing.T) {
 			t.Fatalf("ViewBytes mismatch for len=%d: ok=%v got=%q", len(s), ok, got)
 		}
 		if len(s) <= 12 {
-			v2 := MakeStringView16Inline([]byte(s))
+			v2 := MakeInlineStringView16([]byte(s))
 			if v2 != v {
-				t.Fatalf("MakeStringView16Inline mismatch for %q", s)
+				t.Fatalf("MakeInlineStringView16 mismatch for %q", s)
 			}
 		}
 	}
@@ -803,7 +803,7 @@ func TestStrView16ZeroArenaDereference(t *testing.T) {
 	inlineStrings := []string{"", "a", "a\x00", "abcd", "abcde", "abcdefghijkl"}
 	inlineCol := make([]StringView16, len(inlineStrings))
 	for i, s := range inlineStrings {
-		inlineCol[i] = MakeStringView16Inline([]byte(s))
+		inlineCol[i] = MakeInlineStringView16([]byte(s))
 	}
 	for _, op := range ops {
 		for _, tgt := range [][]byte{[]byte(""), []byte("abcd"), []byte("abcdefghijkl"), []byte("abcdefghijklm")} {

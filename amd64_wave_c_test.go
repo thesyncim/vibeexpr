@@ -120,7 +120,10 @@ func TestAMD64WaveCFSSTMatch(t *testing.T) {
 					}
 					nWords := (n + 63) >> 6
 					wantMask := make([]uint64, nWords)
-					wantCnt := EvalFSSTBatch(sub, pat, prefix, nl, wantMask)
+					wantCnt, err := EvalFSSTMatchBatch(sub, pat, prefix, nl, wantMask)
+					if err != nil {
+						t.Fatal(err)
+					}
 
 					gotMask := make([]uint64, nWords)
 					gotCnt, gotMask := runFSSTKernel(t, code, sub, starts, ends, nl, gotMask, true)

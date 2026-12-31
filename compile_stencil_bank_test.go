@@ -777,54 +777,6 @@ func TestStencilBankConcurrent(t *testing.T) {
 	wg.Wait()
 }
 
-func TestCompilerScratchPool(t *testing.T) {
-	pool := NewCompilerScratchPool()
-	s := pool.Get()
-	if s == nil {
-		t.Fatal("Get returned nil")
-	}
-	s.Nodes[0] = ColRef(3)
-	s.Nodes[MaxOps-1] = ConstI64(99)
-	s.Types[0] = TypeInt64
-	s.Types[MaxOps-1] = TypeFloat64
-	pool.Put(s)
-
-	s2 := pool.Get()
-	for i := range MaxOps {
-		if s2.Nodes[i] != (Node{}) {
-			t.Fatalf("Nodes[%d] not cleared after Put/Get", i)
-		}
-		if s2.Types[i] != TypeInvalid {
-			t.Fatalf("Types[%d] not cleared after Put/Get", i)
-		}
-	}
-	pool.Put(s2)
-
-	var nilPool *CompilerScratchPool
-	if nilPool.Get() == nil {
-		t.Fatal("nil pool Get returned nil")
-	}
-	nilPool.Put(nil)
-	pool.Put(nil)
-
-	const workers = 4
-	iters := scaleRaceIters(400)
-	var wg sync.WaitGroup
-	wg.Add(workers)
-	for range workers {
-		go func() {
-			defer wg.Done()
-			for i := range iters {
-				sc := pool.Get()
-				sc.Nodes[i%MaxOps] = ConstI64(int64(i))
-				sc.Types[i%MaxOps] = TypeBool
-				pool.Put(sc)
-			}
-		}()
-	}
-	wg.Wait()
-}
-
 func BenchmarkStencilBank(b *testing.B) {
 	bank, err := NewStencilBank(nil)
 	if err != nil {

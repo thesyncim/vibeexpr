@@ -56,8 +56,10 @@ func (vp *VerifiedProgram) CheckBounds(in *EvalInput) error {
 // (src < dst), bounds on ops/cols/groups, static type checking across all
 // operands and sink roots, and zero drift from metadata definitions.
 func VerifyIR(p *Program) (*VerifiedProgram, error) {
+	s := AcquireCompileScratch()
+	defer ReleaseCompileScratch(s)
 	var vp VerifiedProgram
-	if err := p.verify(&vp, true); err != nil {
+	if err := p.verifyOpts(&vp, true, true, &s.Types); err != nil {
 		return nil, err
 	}
 	vp.Program = p.clone()

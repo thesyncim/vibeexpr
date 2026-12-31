@@ -202,7 +202,7 @@ func TestDifferentialFuzz10000Programs(t *testing.T) {
 		if _, _, err := vp.EmitARM64NoNull(); err != nil {
 			t.Fatalf("iter %d EmitARM64NoNull: %v", iter, err)
 		}
-		if EligibleForARM64NEON(vp) {
+		if vp.EligibleForARM64NEON() {
 			if _, _, err := vp.EmitARM64NEON(); err != nil {
 				t.Fatalf("iter %d EmitARM64NEON: %v", iter, err)
 			}
@@ -907,7 +907,7 @@ func TestARM64NEONParityAndNegativeSecurity(t *testing.T) {
 		if err != nil {
 			t.Fatalf("%s VerifyIR: %v", tc.name, err)
 		}
-		if !EligibleForARM64NEON(vp) {
+		if !vp.EligibleForARM64NEON() {
 			t.Fatalf("%s should be NEON-eligible", tc.name)
 		}
 		if _, _, err := vp.EmitARM64NEON(); err != nil {

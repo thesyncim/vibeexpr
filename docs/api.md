@@ -91,7 +91,7 @@ Import path: `github.com/thesyncim/vibeexpr` (package name `exprjit`).
 
 - `VerifyARM64Code`, `VerifyARM64HashCode`, `VerifyARM64PackedCode`
 - `VerifyAMD64Code`, `VerifyAMD64HashCode`, `VerifyAMD64PackedCode`
-- `EmitARM64Packed`, `EmitAMD64Packed`, `EligibleForARM64NEON`
+- `EmitARM64Packed`, `EmitAMD64Packed`, `(*VerifiedProgram).EligibleForARM64NEON`
 - `ComputeMagicDiv64`, `HashMix64`, `EncodePrefixBE`, `F64ToI64Trunc`
 
 ## v0.3.0 Additions

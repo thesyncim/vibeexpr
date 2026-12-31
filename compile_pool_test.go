@@ -106,15 +106,6 @@ func TestCompilePoolVerifyAndOptimizeParity(t *testing.T) {
 			if err != nil {
 				t.Fatalf("VerifyIR: %v", err)
 			}
-			gotVP, err := VerifyIRPooled(tc.prog)
-			if err != nil {
-				t.Fatalf("VerifyIRPooled: %v", err)
-			}
-			if gotVP.FP != wantVP.FP || gotVP.UsedCol != wantVP.UsedCol ||
-				gotVP.ParamMask != wantVP.ParamMask || gotVP.UsesF64 != wantVP.UsesF64 ||
-				!gotVP.Program.Equal(&wantVP.Program) {
-				t.Fatalf("VerifyIRPooled metadata mismatch: got=%+v want=%+v", gotVP, wantVP)
-			}
 			coldVP, err := verifyCold(tc.prog)
 			if err != nil {
 				t.Fatalf("verifyCold: %v", err)
@@ -146,8 +137,8 @@ func TestCompilePoolVerifyAndOptimizeParity(t *testing.T) {
 
 	// Invalid program must fail closed identically.
 	bad := &Program{NumCols: 1, Nodes: []Node{ColRef(99)}, FilterNode: -1, ValueNode: 0, Sink: SinkSumI64}
-	if _, err := VerifyIRPooled(bad); !errors.Is(err, ErrInvalidIR) {
-		t.Fatalf("VerifyIRPooled invalid err = %v, want ErrInvalidIR", err)
+	if _, err := VerifyIR(bad); !errors.Is(err, ErrInvalidIR) {
+		t.Fatalf("VerifyIR invalid err = %v, want ErrInvalidIR", err)
 	}
 	if _, err := verifyCold(bad); !errors.Is(err, ErrInvalidIR) {
 		t.Fatalf("verifyCold invalid err = %v, want ErrInvalidIR", err)
@@ -212,7 +203,7 @@ func TestCompilePoolConcurrentRace(t *testing.T) {
 					// Contend on index 0 to exercise singleflight waiters.
 					p = progs[0]
 				}
-				vp, err := VerifyIRPooled(p)
+				vp, err := VerifyIR(p)
 				if err != nil {
 					errs <- err
 					return
@@ -354,14 +345,6 @@ func BenchmarkCompilePool(b *testing.B) {
 		b.ReportAllocs()
 		for b.Loop() {
 			if _, err := VerifyIR(prog); err != nil {
-				b.Fatal(err)
-			}
-		}
-	})
-	b.Run("VerifyIRPooled", func(b *testing.B) {
-		b.ReportAllocs()
-		for b.Loop() {
-			if _, err := VerifyIRPooled(prog); err != nil {
 				b.Fatal(err)
 			}
 		}

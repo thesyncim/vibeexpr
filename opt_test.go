@@ -450,7 +450,7 @@ func TestOptAlgebraic3VLAndZoneMap(t *testing.T) {
 		t.Fatalf("expected 12-node OR-chain -> 2-node OpInBitset64, got %+v", optIn.Nodes)
 	}
 	vpIn, _ := VerifyIR(optIn)
-	if !EligibleForARM64NEON(vpIn) && !vpIn.EligibleForAMD64AVX2() {
+	if !vpIn.EligibleForARM64NEON() && !vpIn.EligibleForAMD64AVX2() {
 		// Note: OpInBitset64 is scalar-fast (3 insns); check node shrinkage holds.
 		t.Logf("collapsed 12 -> %d nodes (OpInBitset64 base=%d mask=%#x)", len(optIn.Nodes), optIn.Nodes[1].Imm, optIn.Nodes[1].Mask)
 	}
