@@ -57,6 +57,7 @@ const (
 	emuSPKeysBase      uint64 = 0x2_5000_0000
 	emuSPArenaBase     uint64 = 0x2_6000_0000
 	emuSPOccBase       uint64 = 0x2_7000_0000
+	emuCompressLUTBase uint64 = 0x2_8000_0000
 	emuStride          uint64 = 0x0010_0000 // 1 MiB per column slot
 )
 
@@ -249,6 +250,24 @@ func (m *emuMem) readU64(addr uint64) (uint64, error) {
 			return 0, fmt.Errorf("OOB strview null read s=%d off=%d", s, off)
 		}
 		return m.in.StrViewNulls[s][off/8], nil
+	case addr >= emuSVArenaBase && addr < emuSVArenaBase+MaxStrViewCols*emuStride:
+		s := (addr - emuSVArenaBase) / emuStride
+		off := (addr - emuSVArenaBase) % emuStride
+		if int(s) >= MaxStrViewCols || int(off)+8 > len(m.in.StrViewArenas[s]) {
+			return 0, fmt.Errorf("OOB strview arena read64 s=%d off=%d", s, off)
+		}
+		return binary.LittleEndian.Uint64(m.in.StrViewArenas[s][off:]), nil
+	case addr >= emuSPArenaBase && addr < emuSPArenaBase+MaxStrProbeTables*emuStride:
+		s := (addr - emuSPArenaBase) / emuStride
+		off := (addr - emuSPArenaBase) % emuStride
+		if int(s) >= MaxStrProbeTables || int(off)+8 > len(m.in.StrProbeTables[s].Arena) {
+			return 0, fmt.Errorf("OOB strprobe arena read64 s=%d off=%d", s, off)
+		}
+		return binary.LittleEndian.Uint64(m.in.StrProbeTables[s].Arena[off:]), nil
+	case addr >= emuCompressLUTBase && addr+8 <= emuCompressLUTBase+256:
+		off := int(addr - emuCompressLUTBase)
+		row, col := off/16, off%16
+		return binary.LittleEndian.Uint64(compressLUT16[row][col:]), nil
 	}
 	return 0, fmt.Errorf("OOB read64 addr=%#x", addr)
 }
@@ -328,6 +347,11 @@ func (m *emuMem) writeU64(addr, val uint64) error {
 		return nil
 	case addr >= emuSpillBase && addr+8 <= emuSpillBase+(MaxOps+spillScratchSlots)*8:
 		m.spill[(addr-emuSpillBase)/8] = int64(val)
+		return nil
+	case addr >= emuOutBase && addr+8 <= emuOutBase+uint64(len(m.in.OutIndices))*4 && (addr-emuOutBase)%4 == 0:
+		idx := (addr - emuOutBase) / 4
+		m.in.OutIndices[idx] = uint32(val)
+		m.in.OutIndices[idx+1] = uint32(val >> 32)
 		return nil
 	case addr >= emuGSumBase && addr < emuGSumBase+uint64(len(m.in.GroupSums))*8:
 		m.in.GroupSums[(addr-emuGSumBase)/8] = int64(val)
@@ -634,6 +658,9 @@ func newEmuMem(p *Program, in *EvalInput, res *EvalResult) *emuMem {
 			put(offStrProbeArenaLen+s*8, uint64(len(tbl.Arena)))
 		}
 	}
+	if len(in.OutIndices) > 0 {
+		put(offCompressLUTPtr, emuCompressLUTBase)
+	}
 	put(offSpill, emuSpillBase)
 	return m
 }
@@ -728,9 +755,23 @@ func (fl x64Flags) eval(cond uint8) bool {
 	panic(fmt.Sprintf("unsupported cond %#x", cond))
 }
 
+type amd64EmuMetrics struct {
+	Insts    uint64
+	MemLoads uint64
+	MemStore uint64
+	Branches uint64
+	VecOps   uint64
+}
+
 func runAMD64Emu(code []byte, m *emuMem) error {
+	return runAMD64EmuMetrics(code, m, nil)
+}
+
+func runAMD64EmuMetrics(code []byte, m *emuMem, met *amd64EmuMetrics) error {
 	var regs [16]uint64
-	var ymms [16][4]uint64
+	var ymms [32][4]uint64
+	var zhi [32][4]uint64
+	var kmasks [8]uint16
 	regs[x64RDI] = emuArgsBase
 	var fl x64Flags
 	ymmDirty := false
@@ -744,7 +785,7 @@ func runAMD64Emu(code []byte, m *emuMem) error {
 		return nil
 	}
 	checkYMM := func(r uint8) error {
-		if r > 7 {
+		if r > 15 {
 			return fmt.Errorf("sandbox trap: touched forbidden YMM%d at pc=%d", r, pc)
 		}
 		return nil
@@ -753,6 +794,9 @@ func runAMD64Emu(code []byte, m *emuMem) error {
 	for {
 		if steps++; steps > maxSteps {
 			return fmt.Errorf("emulator step cap exceeded")
+		}
+		if met != nil {
+			met.Insts++
 		}
 		if pc < 0 || pc >= len(code) {
 			return fmt.Errorf("pc out of bounds: %d", pc)
@@ -764,6 +808,27 @@ func runAMD64Emu(code []byte, m *emuMem) error {
 			}
 			return nil
 		}
+		// POPCNT r64, r64 (F3 REX.W 0F B8 /r)
+		if b0 == 0xF3 {
+			if pc+5 > len(code) || code[pc+1] < 0x48 || code[pc+1] > 0x4F || code[pc+2] != 0x0F || code[pc+3] != 0xB8 {
+				return fmt.Errorf("unexpected 0xF3 instruction at pc=%d", pc)
+			}
+			rexB := code[pc+1]
+			modrm := code[pc+4]
+			reg := (((rexB >> 2) & 1) << 3) | ((modrm >> 3) & 7)
+			rm := ((rexB & 1) << 3) | (modrm & 7)
+			if err := checkAllowed(reg); err != nil {
+				return err
+			}
+			if err := checkAllowed(rm); err != nil {
+				return err
+			}
+			cnt := uint64(bits.OnesCount64(regs[rm]))
+			regs[reg] = cnt
+			fl = x64Flags{zf: cnt == 0}
+			pc += 5
+			continue
+		}
 		// VEX2: VZEROUPPER (C5 F8 77)
 		if b0 == 0xC5 {
 			if pc+3 > len(code) || code[pc+1] != x64VZeroUpperB1 || code[pc+2] != x64VZeroUpperB2 {
@@ -774,6 +839,301 @@ func runAMD64Emu(code []byte, m *emuMem) error {
 			}
 			ymmDirty = false
 			pc += 3
+			continue
+		}
+		// EVEX AVX-512 (0x62 P0 P1 P2 op modrm ...)
+		if b0 == 0x62 {
+			if pc+6 > len(code) {
+				return fmt.Errorf("truncated EVEX at pc=%d", pc)
+			}
+			p0, p1, p2, op, modrm := code[pc+1], code[pc+2], code[pc+3], code[pc+4], code[pc+5]
+			rexR := ((^p0) >> 7) & 1
+			rexX := ((^p0) >> 6) & 1
+			rexB := ((^p0) >> 5) & 1
+			rexRP := ((^p0) >> 4) & 1
+			mmm := p0 & 0x07
+			w := (p1 >> 7) & 1
+			vP := ((^p2) >> 3) & 1
+			vvvv := (vP << 4) | (((^p1) >> 3) & 0x0F)
+			ll := (p2 >> 5) & 3
+			pp := p1 & 3
+			zBit := (p2 >> 7) & 1
+			aaa := p2 & 7
+			mod := modrm >> 6
+			reg := (rexRP << 4) | (rexR << 3) | ((modrm >> 3) & 7)
+			rm := (rexB << 3) | (modrm & 7)
+			if mod == 3 {
+				rm = (rexX << 4) | rm
+			}
+			nextPC := pc + 6
+			getZ := func(r uint8, lane int) uint64 {
+				if lane < 4 {
+					return ymms[r][lane]
+				}
+				return zhi[r][lane-4]
+			}
+			setZ := func(r uint8, lane int, v uint64) {
+				if lane < 4 {
+					ymms[r][lane] = v
+				} else {
+					zhi[r][lane-4] = v
+				}
+			}
+			maskBit := func(k uint8, lane int) bool {
+				if k == 0 {
+					return true
+				}
+				return (kmasks[k]>>uint(lane))&1 != 0
+			}
+			if met != nil {
+				met.VecOps++
+			}
+			ymmDirty = true
+			switch {
+			case (mmm == vexMap0F && w == 1 && ll == evexLL512 && pp == vexPPF3 && (op == 0x6F || op == 0x7F)) ||
+				(mmm == vexMap0F && w == 1 && ll == evexLL512 && pp == vexPP66 && (op == 0x10 || op == 0x11)):
+				sib := code[pc+6]
+				nextPC = pc + 7
+				idx := (rexX << 3) | ((sib >> 3) & 7)
+				base := (rexB << 3) | (sib & 7)
+				if err := checkAllowed(base); err != nil {
+					return err
+				}
+				if err := checkAllowed(idx); err != nil {
+					return err
+				}
+				addr := regs[base] + (regs[idx] << (sib >> 6))
+				if op == 0x7F || op == 0x11 {
+					if met != nil {
+						met.MemStore++
+					}
+					for lane := range 8 {
+						if err := m.writeU64(addr+uint64(lane)*8, getZ(reg, lane)); err != nil {
+							return err
+						}
+					}
+				} else {
+					if met != nil {
+						met.MemLoads++
+					}
+					for lane := range 8 {
+						v, err := m.readU64(addr + uint64(lane)*8)
+						if err != nil {
+							return err
+						}
+						setZ(reg, lane, v)
+					}
+				}
+			case mmm == vexMap0F && w == 0 && ll == evexLL256 && pp == vexPPF3 && op == 0x6F: // VMOVDQU32 ymm, [base+disp32]
+				disp := int64(int32(binary.LittleEndian.Uint32(code[pc+6 : pc+10])))
+				nextPC = pc + 10
+				if err := checkAllowed(rm); err != nil {
+					return err
+				}
+				addr := uint64(int64(regs[rm]) + disp)
+				if met != nil {
+					met.MemLoads++
+				}
+				for lane := range 4 {
+					v, err := m.readU64(addr + uint64(lane)*8)
+					if err != nil {
+						return err
+					}
+					ymms[reg][lane] = v
+					zhi[reg][lane] = 0
+				}
+			case mmm == vexMap0F38 && w == 0 && ll == evexLL256 && pp == vexPP66 && op == 0x8B: // VPCOMPRESSD [base+idx*4]{k}, ymm
+				sib := code[pc+6]
+				nextPC = pc + 7
+				idx := (rexX << 3) | ((sib >> 3) & 7)
+				base := (rexB << 3) | (sib & 7)
+				if err := checkAllowed(base); err != nil {
+					return err
+				}
+				if err := checkAllowed(idx); err != nil {
+					return err
+				}
+				addr := regs[base] + (regs[idx] << (sib >> 6))
+				outPos := 0
+				for lane := range 8 {
+					if maskBit(aaa, lane) {
+						d := uint32(ymms[reg][lane>>1] >> uint((lane&1)*32))
+						if err := m.writeU32(addr+uint64(outPos)*4, d); err != nil {
+							return err
+						}
+						outPos++
+					}
+				}
+				if met != nil && outPos > 0 {
+					met.MemStore++
+				}
+			case mmm == vexMap0F38 && w == 1 && ll == evexLL512 && pp == vexPP66 && op == 0x7C: // VPBROADCASTQ zmm, r64
+				if err := checkAllowed(rm); err != nil {
+					return err
+				}
+				v := regs[rm]
+				for lane := range 8 {
+					setZ(reg, lane, v)
+				}
+			case mmm == vexMap0F && w == 1 && ll == evexLL512 && pp == vexPP66 && op == 0xD4: // VPADDQ
+				for lane := range 8 {
+					if maskBit(aaa, lane) {
+						setZ(reg, lane, getZ(vvvv, lane)+getZ(rm, lane))
+					} else if zBit != 0 {
+						setZ(reg, lane, 0)
+					}
+				}
+			case mmm == vexMap0F && w == 1 && ll == evexLL512 && pp == vexPP66 && op == 0xFB: // VPSUBQ
+				for lane := range 8 {
+					setZ(reg, lane, getZ(vvvv, lane)-getZ(rm, lane))
+				}
+			case mmm == vexMap0F38 && w == 1 && ll == evexLL512 && pp == vexPP66 && op == 0x40: // VPMULLQ
+				for lane := range 8 {
+					setZ(reg, lane, getZ(vvvv, lane)*getZ(rm, lane))
+				}
+			case mmm == vexMap0F38 && w == 1 && ll == evexLL512 && pp == vexPP66 && (op == 0x39 || op == 0x3D): // VPMINSQ/VPMAXSQ
+				for lane := range 8 {
+					if maskBit(aaa, lane) {
+						a, b := int64(getZ(vvvv, lane)), int64(getZ(rm, lane))
+						if (op == 0x39 && a < b) || (op == 0x3D && a > b) {
+							setZ(reg, lane, uint64(a))
+						} else {
+							setZ(reg, lane, uint64(b))
+						}
+					} else if zBit != 0 {
+						setZ(reg, lane, 0)
+					}
+				}
+			case mmm == vexMap0F && w == 1 && ll == evexLL512 && pp == vexPP66 && (op == 0xDB || op == 0xEB || op == 0xEF): // VPANDQ/VPORQ/VPXORQ
+				for lane := range 8 {
+					a, b := getZ(vvvv, lane), getZ(rm, lane)
+					switch op {
+					case 0xDB:
+						setZ(reg, lane, a&b)
+					case 0xEB:
+						setZ(reg, lane, a|b)
+					case 0xEF:
+						setZ(reg, lane, a^b)
+					}
+				}
+			case mmm == vexMap0F && w == 1 && ll == evexLL512 && pp == vexPP66 && op == 0x73: // VPSLLQ/VPSRLQ imm
+				imm := code[pc+6] & 63
+				nextPC = pc + 7
+				sub := (modrm >> 3) & 7
+				for lane := range 8 {
+					if sub == 6 {
+						setZ(vvvv, lane, getZ(rm, lane)<<imm)
+					} else {
+						setZ(vvvv, lane, getZ(rm, lane)>>imm)
+					}
+				}
+			case mmm == vexMap0F3A && w == 1 && ll == evexLL512 && pp == vexPP66 && op == 0x1F: // VPCMPQ k, zmm, zmm, imm
+				imm := code[pc+6] & 7
+				nextPC = pc + 7
+				var mask uint16
+				for lane := range 8 {
+					a, b := int64(getZ(vvvv, lane)), int64(getZ(rm, lane))
+					var hit bool
+					switch imm {
+					case 0:
+						hit = a == b
+					case 1:
+						hit = a < b
+					case 2:
+						hit = a <= b
+					case 4:
+						hit = a != b
+					case 5:
+						hit = a >= b
+					case 6:
+						hit = a > b
+					case 7:
+						hit = true
+					}
+					if hit {
+						mask |= 1 << uint(lane)
+					}
+				}
+				kmasks[reg&7] = mask
+			case mmm == vexMap0F && w == 1 && ll == evexLL512 && pp == vexPP66 && (op == 0x58 || op == 0x5C || op == 0x59 || op == 0x5E): // VADDPD/VSUBPD/VMULPD/VDIVPD
+				for lane := range 8 {
+					if maskBit(aaa, lane) {
+						a, b := math.Float64frombits(getZ(vvvv, lane)), math.Float64frombits(getZ(rm, lane))
+						var r float64
+						switch op {
+						case 0x58:
+							r = a + b
+						case 0x5C:
+							r = a - b
+						case 0x59:
+							r = a * b
+						case 0x5E:
+							r = a / b
+						}
+						setZ(reg, lane, math.Float64bits(r))
+					} else if zBit != 0 {
+						setZ(reg, lane, 0)
+					}
+				}
+			case mmm == vexMap0F38 && w == 1 && ll == evexLL512 && pp == vexPP66 && (op == 0xB8 || op == 0xBA): // VFMADD231PD/VFMSUB231PD
+				for lane := range 8 {
+					a, b, c := math.Float64frombits(getZ(vvvv, lane)), math.Float64frombits(getZ(rm, lane)), math.Float64frombits(getZ(reg, lane))
+					if op == 0xBA {
+						c = -c
+					}
+					setZ(reg, lane, math.Float64bits(math.FMA(a, b, c)))
+				}
+			case mmm == vexMap0F && w == 1 && ll == evexLL512 && pp == vexPP66 && op == 0xC2: // VCMPPD k, zmm, zmm, pred
+				pred := code[pc+6]
+				nextPC = pc + 7
+				var mask uint16
+				for lane := range 8 {
+					a, b := math.Float64frombits(getZ(vvvv, lane)), math.Float64frombits(getZ(rm, lane))
+					var hit bool
+					switch pred {
+					case 0:
+						hit = a == b
+					case 1:
+						hit = a < b
+					case 2:
+						hit = a <= b
+					case 4:
+						hit = a != b
+					case 13:
+						hit = a >= b
+					case 14:
+						hit = a > b
+					default:
+						return fmt.Errorf("unsupported EVEX VCMPPD pred=%d at pc=%d", pred, pc)
+					}
+					if hit {
+						mask |= 1 << uint(lane)
+					}
+				}
+				kmasks[reg&7] = mask
+			case mmm == vexMap0F && w == 0 && ll == evexLL256 && pp == vexPP66 && op == 0xFE: // VPADDD ymm
+				for lane := range 4 {
+					a, b := getZ(vvvv, lane), getZ(rm, lane)
+					lo := uint32(a) + uint32(b)
+					hi := uint32(a>>32) + uint32(b>>32)
+					ymms[reg][lane] = uint64(lo) | (uint64(hi) << 32)
+					zhi[reg][lane] = 0
+				}
+			case mmm == vexMap0F3A && w == 1 && ll == evexLL512 && pp == vexPP66 && (op == 0x3B || op == 0x1B): // VEXTRACTI64X4 / VEXTRACTF64X4
+				imm := code[pc+6] & 1
+				nextPC = pc + 7
+				for lane := range 4 {
+					if imm == 0 {
+						ymms[rm][lane] = ymms[reg][lane]
+					} else {
+						ymms[rm][lane] = zhi[reg][lane]
+					}
+					zhi[rm][lane] = 0
+				}
+			default:
+				return fmt.Errorf("unsupported EVEX m=%d w=%d ll=%d pp=%d op=%#x at pc=%d", mmm, w, ll, pp, op, pc)
+			}
+			pc = nextPC
 			continue
 		}
 		// VEX3 AVX2
@@ -792,30 +1152,223 @@ func runAMD64Emu(code []byte, m *emuMem) error {
 			nextPC := pc + 5
 
 			switch {
-			case (mmmmm == vexMap0F && w == 0 && l == 1 && pp == vexPPF3 && op == 0x6F) ||
-				(mmmmm == vexMap0F && w == 0 && l == 1 && pp == vexPP66 && op == 0x10): // VMOVDQU / VMOVUPD ymm, [base+idx*8]
-				sib := code[pc+5]
-				nextPC = pc + 6
-				idx := (rexX << 3) | ((sib >> 3) & 7)
-				base := (rexB << 3) | (sib & 7)
+			case (mmmmm == vexMap0F && w == 0 && pp == vexPPF3 && (op == 0x6F || op == 0x7F)) ||
+				(mmmmm == vexMap0F && w == 0 && pp == vexPP66 && (op == 0x10 || op == 0x11)): // VMOVDQU/VMOVUPD load/store 128/256
+				mod := modrm >> 6
+				isStore := op == 0x7F || op == 0x11
+				var addr uint64
+				if mod == 0 && (modrm&7) == 4 {
+					sib := code[pc+5]
+					nextPC = pc + 6
+					idx := (rexX << 3) | ((sib >> 3) & 7)
+					base := (rexB << 3) | (sib & 7)
+					if err := checkAllowed(base); err != nil {
+						return err
+					}
+					if err := checkAllowed(idx); err != nil {
+						return err
+					}
+					addr = regs[base] + (regs[idx] << (sib >> 6))
+				} else if mod == 2 {
+					disp := int64(int32(binary.LittleEndian.Uint32(code[pc+5 : pc+9])))
+					nextPC = pc + 9
+					if err := checkAllowed(rm); err != nil {
+						return err
+					}
+					addr = uint64(int64(regs[rm]) + disp)
+				} else if mod == 0 && (modrm&7) != 4 && (modrm&7) != 5 {
+					if err := checkAllowed(rm); err != nil {
+						return err
+					}
+					addr = regs[rm]
+				} else {
+					return fmt.Errorf("unsupported VMOVDQU/VMOVUPD mod=%d at pc=%d", mod, pc)
+				}
 				if err := checkYMM(reg); err != nil {
 					return err
 				}
-				if err := checkAllowed(base); err != nil {
-					return err
+				lanes := 2
+				if l == 1 {
+					lanes = 4
 				}
-				if err := checkAllowed(idx); err != nil {
-					return err
-				}
-				addr := regs[base] + (regs[idx] << (sib >> 6))
-				for lane := range 4 {
-					val, err := m.readU64(addr + uint64(lane)*8)
-					if err != nil {
-						return err
+				if isStore {
+					if met != nil {
+						met.MemStore++
 					}
-					ymms[reg][lane] = val
+					for lane := range lanes {
+						if err := m.writeU64(addr+uint64(lane)*8, ymms[reg][lane]); err != nil {
+							return err
+						}
+					}
+				} else {
+					if met != nil {
+						met.MemLoads++
+					}
+					for lane := range lanes {
+						val, err := m.readU64(addr + uint64(lane)*8)
+						if err != nil {
+							return err
+						}
+						ymms[reg][lane] = val
+					}
+					if l == 0 {
+						ymms[reg][2], ymms[reg][3] = 0, 0
+					}
+				}
+				if l == 1 {
+					ymmDirty = true
+				}
+			case mmmmm == vexMap0F38 && w == 0 && pp == vexPP66 && op == 0x17: // VPTEST ymm, ymm
+				if err := checkYMM(reg); err != nil {
+					return err
+				}
+				if err := checkYMM(rm); err != nil {
+					return err
+				}
+				var andAcc, andnAcc uint64
+				lanes := 2
+				if l == 1 {
+					lanes = 4
+				}
+				for lane := range lanes {
+					andAcc |= ymms[reg][lane] & ymms[rm][lane]
+					andnAcc |= (^ymms[reg][lane]) & ymms[rm][lane]
+				}
+				fl = x64Flags{zf: andAcc == 0, cf: andnAcc == 0}
+			case mmmmm == vexMap0F38 && w == 0 && pp == vexPP66 && op == 0x00: // VPSHUFB xmm/ymm
+				if err := checkYMM(reg); err != nil {
+					return err
+				}
+				if err := checkYMM(vvvv); err != nil {
+					return err
+				}
+				if err := checkYMM(rm); err != nil {
+					return err
+				}
+				chunks := 1
+				if l == 1 {
+					chunks = 2
+					ymmDirty = true
+				}
+				for ch := range chunks {
+					var src, ctl, out [16]byte
+					binary.LittleEndian.PutUint64(src[0:8], ymms[vvvv][ch*2])
+					binary.LittleEndian.PutUint64(src[8:16], ymms[vvvv][ch*2+1])
+					binary.LittleEndian.PutUint64(ctl[0:8], ymms[rm][ch*2])
+					binary.LittleEndian.PutUint64(ctl[8:16], ymms[rm][ch*2+1])
+					for i := range 16 {
+						if (ctl[i] & 0x80) != 0 {
+							out[i] = 0
+						} else {
+							out[i] = src[ctl[i]&0x0F]
+						}
+					}
+					ymms[reg][ch*2] = binary.LittleEndian.Uint64(out[0:8])
+					ymms[reg][ch*2+1] = binary.LittleEndian.Uint64(out[8:16])
+				}
+				if l == 0 {
+					ymms[reg][2], ymms[reg][3] = 0, 0
+				}
+			case mmmmm == vexMap0F38 && w == 0 && pp == vexPP66 && op == 0x40: // VPMULLD
+				if err := checkYMM(reg); err != nil {
+					return err
+				}
+				lanes := 2
+				if l == 1 {
+					lanes = 4
+					ymmDirty = true
+				}
+				for lane := range lanes {
+					a0, a1 := uint32(ymms[vvvv][lane]), uint32(ymms[vvvv][lane]>>32)
+					b0, b1 := uint32(ymms[rm][lane]), uint32(ymms[rm][lane]>>32)
+					ymms[reg][lane] = uint64(a0*b0) | (uint64(a1*b1) << 32)
+				}
+				if l == 0 {
+					ymms[reg][2], ymms[reg][3] = 0, 0
+				}
+			case mmmmm == vexMap0F38 && w == 0 && vvvv == 0 && l == 1 && pp == vexPP66 && (op == 0x25 || op == 0x35): // VPMOVSXDQ / VPMOVZXDQ
+				if err := checkYMM(reg); err != nil {
+					return err
+				}
+				for lane := range 4 {
+					raw := uint32(ymms[rm][lane>>1] >> uint((lane&1)*32))
+					if op == 0x25 {
+						ymms[reg][lane] = uint64(int64(int32(raw)))
+					} else {
+						ymms[reg][lane] = uint64(raw)
+					}
 				}
 				ymmDirty = true
+			case mmmmm == vexMap0F38 && w == 0 && vvvv == 0 && pp == vexPP66 && op == 0x58: // VPBROADCASTD
+				if err := checkYMM(reg); err != nil {
+					return err
+				}
+				d := uint64(uint32(ymms[rm][0]))
+				rep := d | (d << 32)
+				if l == 1 {
+					ymms[reg] = [4]uint64{rep, rep, rep, rep}
+					ymmDirty = true
+				} else {
+					ymms[reg] = [4]uint64{rep, rep, 0, 0}
+				}
+			case mmmmm == vexMap0F38 && w == 1 && l == 1 && pp == vexPP66 && (op == 0xB8 || op == 0xBA): // VFMADD231PD / VFMSUB231PD
+				if err := checkYMM(reg); err != nil {
+					return err
+				}
+				for lane := range 4 {
+					va := math.Float64frombits(ymms[vvvv][lane])
+					vb := math.Float64frombits(ymms[rm][lane])
+					vc := math.Float64frombits(ymms[reg][lane])
+					if op == 0xBA {
+						vc = -vc
+					}
+					ymms[reg][lane] = math.Float64bits(math.FMA(va, vb, vc))
+				}
+				ymmDirty = true
+			case mmmmm == vexMap0F && w == 0 && vvvv == 0 && l == 1 && pp == vexPPNone && op == 0x50: // VMOVMSKPS
+				if err := checkAllowed(reg); err != nil {
+					return err
+				}
+				var mask uint64
+				for lane := range 8 {
+					w32 := uint32(ymms[rm][lane>>1] >> uint((lane&1)*32))
+					if (w32 >> 31) != 0 {
+						mask |= 1 << uint(lane)
+					}
+				}
+				regs[reg] = mask
+			case mmmmm == vexMap0F && w == 0 && pp == vexPP66 && op == 0x72: // VPSRLD/VPSRAD/VPSLLD
+				imm := uint(code[pc+5] & 31)
+				nextPC = pc + 6
+				if err := checkYMM(vvvv); err != nil {
+					return err
+				}
+				lanes := 2
+				if l == 1 {
+					lanes = 4
+					ymmDirty = true
+				}
+				for lane := range lanes {
+					var out uint64
+					for sub := range 2 {
+						sh := uint(sub * 32)
+						v32 := uint32(ymms[rm][lane] >> sh)
+						var r32 uint32
+						switch reg {
+						case 2:
+							r32 = v32 >> imm
+						case 4:
+							r32 = uint32(int32(v32) >> imm)
+						case 6:
+							r32 = v32 << imm
+						}
+						out |= uint64(r32) << sh
+					}
+					ymms[vvvv][lane] = out
+				}
+				if l == 0 {
+					ymms[vvvv][2], ymms[vvvv][3] = 0, 0
+				}
 			case mmmmm == vexMap0F38 && w == 0 && l == 1 && pp == vexPP66 && op == 0x19: // VBROADCASTSD ymm, xmm
 				if err := checkYMM(reg); err != nil {
 					return err
@@ -1042,7 +1595,7 @@ func runAMD64Emu(code []byte, m *emuMem) error {
 					}
 				}
 				ymmDirty = true
-			case mmmmm == vexMap0F && w == 0 && l == 1 && pp == vexPP66: // VPADDQ/VPSUBQ/VPAND/VPANDN/VPOR/VPXOR/VPMULUDQ
+			case mmmmm == vexMap0F38 && w == 0 && l == 1 && pp == vexPP66 && op == 0x28: // VPMULDQ yd, yn, ym
 				if err := checkYMM(reg); err != nil {
 					return err
 				}
@@ -1053,6 +1606,87 @@ func runAMD64Emu(code []byte, m *emuMem) error {
 					return err
 				}
 				for lane := range 4 {
+					a := int64(int32(ymms[vvvv][lane]))
+					b := int64(int32(ymms[rm][lane]))
+					ymms[reg][lane] = uint64(a * b)
+				}
+				ymmDirty = true
+			case mmmmm == vexMap0F38 && w == 0 && l == 1 && pp == vexPP66 && (op == 0x39 || op == 0x3D): // VPMINSD/VPMAXSD
+				for lane := range 4 {
+					a0, a1 := int32(ymms[vvvv][lane]), int32(ymms[vvvv][lane]>>32)
+					b0, b1 := int32(ymms[rm][lane]), int32(ymms[rm][lane]>>32)
+					if op == 0x39 {
+						ymms[reg][lane] = uint64(uint32(min(a0, b0))) | (uint64(uint32(min(a1, b1))) << 32)
+					} else {
+						ymms[reg][lane] = uint64(uint32(max(a0, b0))) | (uint64(uint32(max(a1, b1))) << 32)
+					}
+				}
+				ymmDirty = true
+			case mmmmm == vexMap0F38 && w == 0 && vvvv == 0 && l == 1 && pp == vexPP66 && (op == 0x33 || op == 0x31): // VPMOVZXWD / VPMOVZXBD
+				mod := modrm >> 6
+				var src [16]byte
+				if mod == 3 {
+					binary.LittleEndian.PutUint64(src[0:8], ymms[rm][0])
+					binary.LittleEndian.PutUint64(src[8:16], ymms[rm][1])
+				} else {
+					sib := code[pc+5]
+					nextPC = pc + 6
+					idx := (rexX << 3) | ((sib >> 3) & 7)
+					base := (rexB << 3) | (sib & 7)
+					addr := regs[base] + (regs[idx] << (sib >> 6))
+					nBytes := 8
+					if op == 0x33 {
+						nBytes = 16
+					}
+					if met != nil {
+						met.MemLoads++
+					}
+					for bi := range nBytes {
+						bVal, err := m.readU8(addr + uint64(bi))
+						if err != nil {
+							return err
+						}
+						src[bi] = bVal
+					}
+				}
+				for lane := range 4 {
+					var d0, d1 uint32
+					if op == 0x33 {
+						d0 = uint32(binary.LittleEndian.Uint16(src[lane*4 : lane*4+2]))
+						d1 = uint32(binary.LittleEndian.Uint16(src[lane*4+2 : lane*4+4]))
+					} else {
+						d0 = uint32(src[lane*2])
+						d1 = uint32(src[lane*2+1])
+					}
+					ymms[reg][lane] = uint64(d0) | (uint64(d1) << 32)
+				}
+				ymmDirty = true
+			case mmmmm == vexMap0F && w == 0 && l == 1 && pp == vexPP66 && op == 0x72: // VPSRLD imm
+				imm := code[pc+5] & 31
+				nextPC = pc + 6
+				for lane := range 4 {
+					d0 := uint32(ymms[rm][lane]) >> imm
+					d1 := uint32(ymms[rm][lane]>>32) >> imm
+					ymms[vvvv][lane] = uint64(d0) | (uint64(d1) << 32)
+				}
+				ymmDirty = true
+			case mmmmm == vexMap0F && w == 0 && pp == vexPP66 &&
+				(op == 0xD4 || op == 0xFB || op == 0xFE || op == 0xFA || op == 0xDB || op == 0xDF ||
+					op == 0xEB || op == 0xEF || op == 0xF4 || op == 0x76 || op == 0x66): // VPADD/SUB/AND/OR/XOR/PMULUDQ/CMP*D
+				if err := checkYMM(reg); err != nil {
+					return err
+				}
+				if err := checkYMM(vvvv); err != nil {
+					return err
+				}
+				if err := checkYMM(rm); err != nil {
+					return err
+				}
+				lanes := 2
+				if l == 1 {
+					lanes = 4
+				}
+				for lane := range lanes {
 					a, b := ymms[vvvv][lane], ymms[rm][lane]
 					switch op {
 					case 0xD4:
@@ -1069,11 +1703,37 @@ func runAMD64Emu(code []byte, m *emuMem) error {
 						ymms[reg][lane] = a ^ b
 					case 0xF4:
 						ymms[reg][lane] = uint64(uint32(a)) * uint64(uint32(b))
+					case 0xFE: // VPADDD
+						ymms[reg][lane] = uint64(uint32(a)+uint32(b)) | (uint64(uint32(a>>32)+uint32(b>>32)) << 32)
+					case 0xFA: // VPSUBD
+						ymms[reg][lane] = uint64(uint32(a)-uint32(b)) | (uint64(uint32(a>>32)-uint32(b>>32)) << 32)
+					case 0x76: // VPCMPEQD
+						var out uint64
+						if uint32(a) == uint32(b) {
+							out |= 0xFFFFFFFF
+						}
+						if uint32(a>>32) == uint32(b>>32) {
+							out |= 0xFFFFFFFF << 32
+						}
+						ymms[reg][lane] = out
+					case 0x66: // VPCMPGTD
+						var out uint64
+						if int32(a) > int32(b) {
+							out |= 0xFFFFFFFF
+						}
+						if int32(a>>32) > int32(b>>32) {
+							out |= 0xFFFFFFFF << 32
+						}
+						ymms[reg][lane] = out
 					default:
 						return fmt.Errorf("unsupported AVX2 0F op %#x", op)
 					}
 				}
-				ymmDirty = true
+				if l == 1 {
+					ymmDirty = true
+				} else {
+					ymms[reg][2], ymms[reg][3] = 0, 0
+				}
 			case mmmmm == vexMap0F38 && w == 0 && l == 1 && pp == vexPP66 && (op == 0x29 || op == 0x37): // VPCMPEQQ / VPCMPGTQ
 				if err := checkYMM(reg); err != nil {
 					return err
@@ -1165,6 +1825,25 @@ func runAMD64Emu(code []byte, m *emuMem) error {
 					return err
 				}
 				ymms[reg] = [4]uint64{ymms[vvvv][1], ymms[rm][1], 0, 0}
+			case mmmmm == vexMap0F && w == 0 && pp == vexPPNone && op == 0x41: // KANDW
+				kmasks[reg&7] = kmasks[vvvv&7] & kmasks[rm&7]
+			case mmmmm == vexMap0F && w == 0 && pp == vexPPNone && op == 0x45: // KORW
+				kmasks[reg&7] = kmasks[vvvv&7] | kmasks[rm&7]
+			case mmmmm == vexMap0F && w == 0 && pp == vexPPNone && op == 0x44: // KNOTW
+				kmasks[reg&7] = ^kmasks[rm&7]
+			case mmmmm == vexMap0F && w == 0 && pp == vexPPNone && op == 0x98: // KORTESTW
+				orVal := kmasks[reg&7] | kmasks[rm&7]
+				fl = x64Flags{zf: orVal == 0, cf: orVal == 0xFFFF}
+			case mmmmm == vexMap0F && w == 0 && pp == vexPPNone && op == 0x93: // KMOVW r32, k
+				if err := checkAllowed(reg); err != nil {
+					return err
+				}
+				regs[reg] = uint64(kmasks[rm&7])
+			case mmmmm == vexMap0F && w == 0 && pp == vexPPNone && op == 0x92: // KMOVW k, r32
+				if err := checkAllowed(rm); err != nil {
+					return err
+				}
+				kmasks[reg&7] = uint16(regs[rm])
 			default:
 				return fmt.Errorf("unsupported VEX3 map=%d w=%d l=%d pp=%d op=%#x at pc=%d", mmmmm, w, l, pp, op, pc)
 			}
@@ -1307,7 +1986,7 @@ func runAMD64Emu(code []byte, m *emuMem) error {
 		mod := modrm >> 6
 		reg := (rexR << 3) | ((modrm >> 3) & 7)
 		rm := (rexB << 3) | (modrm & 7)
-		isSIB := (op == 0x8B || op == 0x89) && mod == 0 && (modrm&7) == 4
+		isSIB := (op == 0x8B || op == 0x89 || op == 0x8D) && (mod == 0 || mod == 2) && (modrm&7) == 4
 		if !isSIB {
 			if err := checkAllowed(rm); err != nil {
 				return err
@@ -1338,11 +2017,75 @@ func runAMD64Emu(code []byte, m *emuMem) error {
 			fl.setSub(regs[rm], regs[reg])
 		case 0x85:
 			fl.setLogic(regs[rm] & regs[reg])
+		case 0x81:
+			sub := (modrm >> 3) & 7
+			imm := uint64(int64(int32(binary.LittleEndian.Uint32(code[pos : pos+4]))))
+			pos += 4
+			switch sub {
+			case 0:
+				fl.setAdd(regs[rm], imm)
+				regs[rm] += imm
+			case 5:
+				fl.setSub(regs[rm], imm)
+				regs[rm] -= imm
+			case 7:
+				fl.setSub(regs[rm], imm)
+			default:
+				return fmt.Errorf("unsupported 0x81 /%d", sub)
+			}
 		case 0x83:
+			sub := (modrm >> 3) & 7
 			imm := uint64(int64(int8(code[pos])))
 			pos++
-			fl.setAdd(regs[rm], imm)
-			regs[rm] += imm
+			switch sub {
+			case 0:
+				fl.setAdd(regs[rm], imm)
+				regs[rm] += imm
+			case 5:
+				fl.setSub(regs[rm], imm)
+				regs[rm] -= imm
+			case 7:
+				fl.setSub(regs[rm], imm)
+			default:
+				return fmt.Errorf("unsupported 0x83 /%d", sub)
+			}
+		case 0x69, 0x6B: // IMUL r64, r64, imm32 / imm8
+			if err := checkAllowed(reg); err != nil {
+				return err
+			}
+			var imm int64
+			if op == 0x69 {
+				imm = int64(int32(binary.LittleEndian.Uint32(code[pos : pos+4])))
+				pos += 4
+			} else {
+				imm = int64(int8(code[pos]))
+				pos++
+			}
+			regs[reg] = uint64(int64(regs[rm]) * imm)
+		case 0x8D: // LEA r64, [base + idx*scale + disp]
+			if err := checkAllowed(reg); err != nil {
+				return err
+			}
+			var addr uint64
+			if (mod == 0 || mod == 2) && (modrm&7) == 4 {
+				sib := code[pos]
+				pos++
+				base := (rexB << 3) | (sib & 7)
+				idx := (rexX << 3) | ((sib >> 3) & 7)
+				scale := uint(sib >> 6)
+				addr = regs[base] + (regs[idx] << scale)
+				if mod == 2 {
+					addr += uint64(int64(int32(binary.LittleEndian.Uint32(code[pos : pos+4]))))
+					pos += 4
+				}
+			} else if mod == 1 {
+				addr = uint64(int64(regs[rm]) + int64(int8(code[pos])))
+				pos++
+			} else if mod == 2 {
+				addr = uint64(int64(regs[rm]) + int64(int32(binary.LittleEndian.Uint32(code[pos:pos+4]))))
+				pos += 4
+			}
+			regs[reg] = addr
 		case 0xC1:
 			sh := uint(code[pos] & 63)
 			pos++
@@ -1366,7 +2109,11 @@ func runAMD64Emu(code []byte, m *emuMem) error {
 			}
 		case 0xF7:
 			sub := (modrm >> 3) & 7
-			if sub == 3 {
+			if sub == 0 {
+				imm := uint64(int64(int32(binary.LittleEndian.Uint32(code[pos : pos+4]))))
+				pos += 4
+				fl.setLogic(regs[rm] & imm)
+			} else if sub == 3 {
 				a := regs[rm]
 				fl.setSub(0, a)
 				regs[rm] = 0 - a
@@ -1406,12 +2153,18 @@ func runAMD64Emu(code []byte, m *emuMem) error {
 				pos += 4
 				addr := uint64(int64(regs[rm]) + disp)
 				if op == 0x8B {
+					if met != nil {
+						met.MemLoads++
+					}
 					v, err := m.readU64(addr)
 					if err != nil {
 						return err
 					}
 					regs[reg] = v
 				} else {
+					if met != nil {
+						met.MemStore++
+					}
 					if err := m.writeU64(addr, regs[reg]); err != nil {
 						return err
 					}
@@ -1430,6 +2183,9 @@ func runAMD64Emu(code []byte, m *emuMem) error {
 				scale := uint(sib >> 6)
 				addr := regs[base] + (regs[idx] << scale)
 				if op == 0x8B {
+					if met != nil {
+						met.MemLoads++
+					}
 					if scale == 2 && (b0&0x08) == 0 {
 						v, err := m.readU32(addr)
 						if err != nil {
@@ -1444,10 +2200,16 @@ func runAMD64Emu(code []byte, m *emuMem) error {
 						regs[reg] = v
 					}
 				} else if scale == 2 {
+					if met != nil {
+						met.MemStore++
+					}
 					if err := m.writeU32(addr, uint32(regs[reg])); err != nil {
 						return err
 					}
 				} else {
+					if met != nil {
+						met.MemStore++
+					}
 					if err := m.writeU64(addr, regs[reg]); err != nil {
 						return err
 					}
@@ -1568,10 +2330,8 @@ func TestAMD64VerifierNegativeSecurity(t *testing.T) {
 		{"indirect_jmp_rax", []byte{0xFF, 0xE0, 0xC3}},
 		{"write_r14_g", []byte{0x49, 0xC7, 0xC6, 0, 0, 0, 0, 0xC3}},
 		{"mov_r14_imm64", []byte{0x49, 0xBE, 0, 0, 0, 0, 0, 0, 0, 0, 0xC3}},
-		{"mov_rbx_imm64", []byte{0x48, 0xBB, 0, 0, 0, 0, 0, 0, 0, 0, 0xC3}},
 		{"mov_rbp_imm64", []byte{0x48, 0xBD, 0, 0, 0, 0, 0, 0, 0, 0, 0xC3}},
 		{"mov_rsp_imm64", []byte{0x48, 0xBC, 0, 0, 0, 0, 0, 0, 0, 0, 0xC3}},
-		{"mov_r15_imm64", []byte{0x49, 0xBF, 0, 0, 0, 0, 0, 0, 0, 0, 0xC3}},
 		{"missing_ret", []byte{0x48, 0x31, 0xC0}},
 		{"empty", nil},
 	}
@@ -2181,12 +2941,12 @@ func TestAMD64VerifierNewOffsetsAndVMovMskPD(t *testing.T) {
 	if err := VerifyAMD64Code(badRDI.b); err == nil {
 		t.Errorf("VerifyAMD64Code accepted VMOVMSKPD writing RDI")
 	}
-	var badYMM x64Asm
-	badYMM.vmovmskpd(x64RDX, 8)
-	badYMM.vzeroupper()
-	badYMM.emit(0xC3)
-	if err := VerifyAMD64Code(badYMM.b); err == nil {
-		t.Errorf("VerifyAMD64Code accepted VMOVMSKPD reading YMM8")
+	var okYMM x64Asm
+	okYMM.vmovmskpd(x64RDX, 8)
+	okYMM.vzeroupper()
+	okYMM.emit(0xC3)
+	if err := VerifyAMD64Code(okYMM.b); err != nil {
+		t.Errorf("VerifyAMD64Code rejected VMOVMSKPD reading YMM8: %v", err)
 	}
 }
 

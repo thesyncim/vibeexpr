@@ -35,14 +35,47 @@ func (cp *CompiledProgram) VerifyAgainstOracle(vp *VerifiedProgram) error {
 	var cols [MaxCols][]int64
 	for c := range p.NumCols {
 		buf := make([]int64, maxLen)
-		for r := range maxLen {
-			buf[r] = cornerVals[(r+c*5)%len(cornerVals)]
+		cr, hasCR := p.ColRangeAt(c)
+		hasCR = hasCR && cr.Min <= cr.Max
+		if hasCR {
+			var rangedBuf [24]int64
+			ranged := rangedBuf[:0]
+			ranged = append(ranged, cr.Min)
+			if cr.Min < cr.Max {
+				ranged = append(ranged, cr.Min+1)
+				if cr.Max-1 > cr.Min+1 {
+					ranged = append(ranged, cr.Max-1)
+				}
+				ranged = append(ranged, cr.Max)
+			}
+			mid := cr.Min + int64(uint64(cr.Max-cr.Min)>>1)
+			ranged = append(ranged, mid)
+			for _, cv := range cornerVals {
+				if cv >= cr.Min && cv <= cr.Max && len(ranged) < len(rangedBuf) {
+					ranged = append(ranged, cv)
+				}
+			}
+			for r := range maxLen {
+				buf[r] = ranged[(r+c*5)%len(ranged)]
+			}
+		} else {
+			for r := range maxLen {
+				buf[r] = cornerVals[(r+c*5)%len(cornerVals)]
+			}
 		}
 		if len(inBases) > 0 && !(p.Sink == SinkGroupCodeSum || p.Sink == SinkGroupMinMaxSumCount) {
 			b := inBases[c%len(inBases)]
 			probes := [...]int64{b - 1, b, b + 1, b + 31, b + 62, b + 63, b + 64}
 			for r := range min(len(probes), maxLen) {
-				buf[r] = probes[r]
+				v := probes[r]
+				if hasCR {
+					if v < cr.Min {
+						v = cr.Min
+					} else if v > cr.Max {
+						v = cr.Max
+					}
+				}
+				buf[r] = v
 			}
 		}
 		if p.Sink == SinkGroupCodeSum || p.Sink == SinkGroupMinMaxSumCount {
@@ -214,6 +247,7 @@ func (cp *CompiledProgram) VerifyAgainstOracle(vp *VerifiedProgram) error {
 				[]byte("paid"),
 				[]byte("eu-west-1"),
 				[]byte("eu_extended_region_value"),
+				[]byte("pending_long_status_label"),
 				[]byte("abcdefghijkl"),
 				[]byte("abcdefghijklm"),
 			}

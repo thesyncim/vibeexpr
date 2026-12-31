@@ -67,6 +67,11 @@ var wxPool wxSlabPool
 
 // wxSlabBucket returns the bucket index for an exact power-of-two slab size
 // within [4 KiB, 64 KiB], or -1 if the size should not be pooled.
+func callBatchArgsDirect(codePtr uintptr, args *batchArgs) {
+	callJITCode(codePtr, unsafe.Pointer(args))
+	runtime.KeepAlive(args)
+}
+
 func wxSlabBucket(size int) int {
 	if size < (1<<wxSlabPoolMinShift) || size > (1<<wxSlabPoolMaxShift) {
 		return -1
@@ -622,20 +627,26 @@ func carveOffHeapHashTable(buf []byte, capPow2, maxAggs int) (
 }
 
 func compileWireBinaryNative(specs []WireColSpec) (func(in *WireBinaryInput) (int, error), func() error, error) {
-	var code []byte
+	var code, noNullCode []byte
 	var err error
 	switch runtime.GOARCH {
 	case "arm64":
 		_, code, err = EmitARM64WireBinary(specs)
+		if err == nil {
+			_, noNullCode, _ = EmitARM64WireBinaryNoNull(specs)
+		}
 	case "amd64":
 		code, err = EmitAMD64WireBinary(specs)
+		if err == nil {
+			noNullCode, _ = EmitAMD64WireBinaryNoNull(specs)
+		}
 	default:
 		return nil, nil, ErrUnsupported
 	}
 	if err != nil {
 		return nil, nil, err
 	}
-	mem, ptr, _, used, err := mapWXExecutablePair(code, nil, nativePageSize())
+	mem, ptr, noNullPtr, used, err := mapWXExecutablePair(code, noNullCode, nativePageSize())
 	if err != nil {
 		return nil, nil, err
 	}
@@ -653,7 +664,20 @@ func compileWireBinaryNative(specs []WireColSpec) (func(in *WireBinaryInput) (in
 		if err := prepareWireBinaryArgs(specCopy, in, &wa); err != nil {
 			return 0, err
 		}
-		callJITCode(ptr, unsafe.Pointer(&wa))
+		target := ptr
+		if noNullPtr != 0 {
+			allNoNull := true
+			for i := range specCopy {
+				if wa.ColNullsPtrs[i] != 0 {
+					allNoNull = false
+					break
+				}
+			}
+			if allNoNull {
+				target = noNullPtr
+			}
+		}
+		callJITCode(target, unsafe.Pointer(&wa))
 		runtime.KeepAlive(slab)
 		runtime.KeepAlive(in)
 		runtime.KeepAlive(&wa)

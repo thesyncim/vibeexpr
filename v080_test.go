@@ -1298,3 +1298,115 @@ func BenchmarkV080DynamicTopKWithStrViewFilter(b *testing.B) {
 		}
 	}
 }
+
+func TestV080StrViewHashProbeBoundaryTail8Collisions(t *testing.T) {
+	// Test boundary lengths L = 12, 13, 14, 15, 16, 36 including pairs that share
+	// BOTH the 4-byte prefix and 8-byte suffix, differing only at middle byte 4 or L-9.
+	makeStr := func(L int, mid byte, idx int) []byte {
+		b := make([]byte, L)
+		copy(b, "PREF")
+		for i := 4; i < L; i++ {
+			b[i] = 'm'
+		}
+		if L > 8 {
+			copy(b[L-8:], "SUFF1234")
+		}
+		if L > 12 {
+			b[idx] = mid
+		}
+		return b
+	}
+	hits := [][]byte{
+		makeStr(12, 'A', 4),
+		makeStr(13, 'A', 4),
+		makeStr(14, 'A', 4),
+		makeStr(15, 'A', 4),
+		makeStr(16, 'A', 4),
+		makeStr(36, 'A', 4),
+		makeStr(36, 'A', 27), // L-9 = 27
+	}
+	tbl := BuildStrProbeTable(hits)
+
+	rows := []string{
+		// Exact hits
+		string(makeStr(12, 'A', 4)),
+		string(makeStr(13, 'A', 4)),
+		string(makeStr(14, 'A', 4)),
+		string(makeStr(15, 'A', 4)),
+		string(makeStr(16, 'A', 4)),
+		string(makeStr(36, 'A', 4)),
+		string(makeStr(36, 'A', 27)),
+		// Same prefix[0..3] AND same suffix[L-8..L-1], different middle byte (hash collision!)
+		string(makeStr(13, 'B', 4)),
+		string(makeStr(14, 'B', 4)),
+		string(makeStr(14, 'B', 5)),
+		string(makeStr(15, 'B', 6)),
+		string(makeStr(16, 'B', 7)),
+		string(makeStr(36, 'B', 4)),
+		string(makeStr(36, 'B', 27)),
+		// Different suffix byte (caught by tail8 fast-reject!)
+		"PREF_middle_body_00000000000SUFF1235",
+		// Empty string & NULL row
+		"",
+		string(makeStr(36, 'A', 4)),
+	}
+	nulls := map[int]bool{16: true}
+	svCol, svArena, svNulls := buildSVColumn(rows, nulls)
+
+	prog := Program{
+		NumCols: 0, FilterNode: 0, ValueNode: -1, Sink: SinkFilterIndices,
+		Nodes: []Node{StrViewHashProbe(0, 0)},
+	}
+	vp, err := VerifyIR(&prog)
+	if err != nil {
+		t.Fatalf("VerifyIR: %v", err)
+	}
+	a64, _, err := vp.EmitARM64()
+	if err != nil {
+		t.Fatalf("EmitARM64: %v", err)
+	}
+	if err := VerifyARM64Code(a64); err != nil {
+		t.Fatalf("VerifyARM64Code: %v", err)
+	}
+	x64, err := vp.EmitAMD64()
+	if err != nil {
+		t.Fatalf("EmitAMD64: %v", err)
+	}
+	if err := VerifyAMD64Code(x64); err != nil {
+		t.Fatalf("VerifyAMD64Code: %v", err)
+	}
+
+	cache := NewCodeCache(0)
+	defer cache.Close()
+	cp, err := cache.Compile(&prog)
+	if err != nil {
+		t.Fatalf("Compile: %v", err)
+	}
+	defer cp.Release()
+
+	gotIdx := make([]uint32, len(rows))
+	wantIdx := make([]uint32, len(rows))
+	var inGot, inWant EvalInput
+	inGot.RowCount, inWant.RowCount = len(rows), len(rows)
+	inGot.StrViewCols[0], inWant.StrViewCols[0] = svCol, svCol
+	inGot.StrViewArenas[0], inWant.StrViewArenas[0] = svArena, svArena
+	inGot.StrViewNulls[0], inWant.StrViewNulls[0] = svNulls, svNulls
+	inGot.StrProbeTables[0], inWant.StrProbeTables[0] = tbl, tbl
+	inGot.OutIndices, inWant.OutIndices = gotIdx, wantIdx
+
+	var rGot, rWant EvalResult
+	if err := cp.Eval(&inGot, &rGot); err != nil {
+		t.Fatalf("cp.Eval: %v", err)
+	}
+	if err := EvalInterpreted(&prog, &inWant, &rWant); err != nil {
+		t.Fatalf("EvalInterpreted: %v", err)
+	}
+	if rGot.Count != rWant.Count || rGot.Count != uint64(len(hits)) {
+		t.Fatalf("count mismatch: got=%d want=%d expected=%d", rGot.Count, rWant.Count, len(hits))
+	}
+	for i := range int(rGot.Count) {
+		if gotIdx[i] != wantIdx[i] {
+			t.Fatalf("idx[%d]: got=%d want=%d", i, gotIdx[i], wantIdx[i])
+		}
+	}
+}

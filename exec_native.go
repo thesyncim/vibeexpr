@@ -966,6 +966,16 @@ func (vp *VerifiedProgram) emitAndVerifyHost() ([]byte, []byte, CompileInfo, err
 			info.Native = true
 			info.PrimaryKernel = KernelAMD64F64Scalar
 			info.CodeBytes = len(raw)
+			if !vp.UsesStrView && hostHasAVX512() {
+				if avx512Raw, aerr := vp.EmitAMD64AVX512(); aerr == nil {
+					info.FastKernel = KernelAMD64AVX512
+					info.HasFastKernel = true
+					info.NoNullCodeBytes = len(avx512Raw)
+					info.VectorWidth = 8
+					info.Unroll = 1
+					return raw, avx512Raw, info, nil
+				}
+			}
 			if !vp.UsesStrView && hostHasAVX2() {
 				if avxRaw, aerr := vp.EmitAMD64F64AVX2(); aerr == nil {
 					info.FastKernel = KernelAMD64F64AVX2
@@ -987,13 +997,21 @@ func (vp *VerifiedProgram) emitAndVerifyHost() ([]byte, []byte, CompileInfo, err
 		var raw []byte
 		var err error
 		if !vp.UsesStrView && vp.CompressedColMask != 0 && hostHasAVX2() {
-			if compRaw, cerr := vp.EmitAMD64CompressedAVX2(); cerr == nil {
+			compRaw, cerr := vp.EmitAMD64CompressedAVX2()
+			fastRaw, ferr := vp.EmitAMD64CompressedAVX2NoNull()
+			if cerr == nil {
 				raw = compRaw
 				info.Native = true
 				info.PrimaryKernel = KernelAMD64AVX2Nullable
 				info.FastKernel = KernelAMD64AVX2
 				info.HasFastKernel = true
 				info.CodeBytes = len(compRaw)
+				if ferr == nil {
+					info.NoNullCodeBytes = len(fastRaw)
+					info.VectorWidth = 8
+					info.Unroll = 1
+					return raw, fastRaw, info, nil
+				}
 				info.NoNullCodeBytes = len(compRaw)
 				info.VectorWidth = 4
 				info.Unroll = 1
@@ -1018,6 +1036,16 @@ func (vp *VerifiedProgram) emitAndVerifyHost() ([]byte, []byte, CompileInfo, err
 			info.Native = true
 			info.PrimaryKernel = KernelAMD64Scalar
 			info.CodeBytes = len(raw)
+		}
+		if !vp.UsesStrView && hostHasAVX512() {
+			if avx512Raw, aerr := vp.EmitAMD64AVX512(); aerr == nil {
+				info.FastKernel = KernelAMD64AVX512
+				info.HasFastKernel = true
+				info.NoNullCodeBytes = len(avx512Raw)
+				info.VectorWidth = 8
+				info.Unroll = 1
+				return raw, avx512Raw, info, nil
+			}
 		}
 		if !vp.UsesStrView && hostHasAVX2() {
 			if avxRaw, aerr := vp.EmitAMD64AVX2(); aerr == nil {
@@ -1409,6 +1437,7 @@ func init() {
 		unsafe.Offsetof(a.StrProbeCap) != offStrProbeCap ||
 		unsafe.Offsetof(a.StrProbeArenaLen) != offStrProbeArenaLen ||
 		unsafe.Offsetof(a.HashAggArgRowsPtr) != offHashAggArgRowsPtr ||
+		unsafe.Offsetof(a.CompressLUTPtr) != offCompressLUTPtr ||
 		unsafe.Sizeof(a) != batchArgsSize {
 		panic("exprjit: batchArgs ABI offset mismatch")
 	}
@@ -1505,7 +1534,7 @@ func prepareWireBinaryArgs(specCopy []WireColSpec, in *WireBinaryInput, wa *wire
 		c := sp.ColIdx
 		wa.ColKinds[i] = uint64(sp.Kind)
 		switch sp.Kind {
-		case WireColInt64, WireColBool:
+		case WireColInt64, WireColInt4, WireColInt2, WireColBool:
 			if len(in.Cols[c]) < in.RowCount {
 				return ErrBounds
 			}
@@ -1745,6 +1774,7 @@ func evalNativeCore(entry *execEntry, vp *VerifiedProgram, in *EvalInput, res *E
 
 	if p.Sink == SinkFilterIndices && len(in.OutIndices) > 0 {
 		args.OutIndices = uintptr(unsafe.Pointer(&in.OutIndices[0]))
+		args.CompressLUTPtr = uintptr(unsafe.Pointer(&compressLUT16[0][0]))
 	}
 	if (p.Sink == SinkGroupCodeSum || p.Sink == SinkGroupMinMaxSumCount || p.Sink == SinkGroupCodeSumF64) && len(in.GroupSums) > 0 {
 		args.GroupSums = uintptr(unsafe.Pointer(&in.GroupSums[0]))

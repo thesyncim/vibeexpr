@@ -81,7 +81,7 @@ func validateNativeWireSpecs(specs []WireColSpec) error {
 			return fmt.Errorf("%w: wire col[%d].ColIdx %d out of [0,%d)", ErrInvalidIR, i, s.ColIdx, MaxCols)
 		}
 		switch s.Kind {
-		case WireColInt64, WireColFloat64, WireColBool:
+		case WireColInt64, WireColInt4, WireColInt2, WireColFloat64, WireColBool:
 		case WireColStrView16:
 			return fmt.Errorf("%w: native fixed-width wire emitter does not support WireColStrView16", ErrUnsupported)
 		default:
@@ -152,11 +152,19 @@ func EmitARM64WireBinary(specs []WireColSpec) ([]uint32, []byte, error) {
 	a.orr(w64Row, a64XZR, w64Idx)
 	a.patchB(haveRow, a.pos())
 
-	// Pass 1: compute exact rowBytes (7 + sum(4 if NULL else fixedWidth)).
+	// Pass 1: compute exact rowBytes (7 + sum(4 if NULL else fixedWidth)) and
+	// cache per-column null bits in callee-saved X19 so Pass 2 never reloads ColNulls.
+	const w64NullMask uint32 = 19
+	a.movZ(w64NullMask, 0, 0)
 	a.movZ(w64RowBytes, 7, 0)
 	for i, s := range specs {
 		colBytes := uint32(12)
-		if s.Kind == WireColBool {
+		switch s.Kind {
+		case WireColInt4:
+			colBytes = 8
+		case WireColInt2:
+			colBytes = 6
+		case WireColBool:
 			colBytes = 5
 		}
 		a.ldrOff(w64Ptr, w64Args, offWireColNullsPtrs+uint32(i)*8)
@@ -170,6 +178,12 @@ func EmitARM64WireBinary(specs []WireColSpec) ([]uint32, []byte, error) {
 		a.and(w64TmpA, w64TmpA, w64One)
 		notNullB := a.pos()
 		a.cbz(w64TmpA, 0)
+		a.movZ(w64TmpB, 1, 0)
+		if i > 0 {
+			a.movZ(w64TmpA, uint32(i), 0)
+			a.lslv(w64TmpB, w64TmpB, w64TmpA)
+		}
+		a.orr(w64NullMask, w64NullMask, w64TmpB)
 		a.addImm(w64RowBytes, w64RowBytes, 4)
 		doneSz := a.pos()
 		a.b(0)
@@ -211,14 +225,11 @@ func EmitARM64WireBinary(specs []WireColSpec) ([]uint32, []byte, error) {
 	a.addImm(w64Cursor, w64Cursor, 2)
 
 	for i, s := range specs {
-		a.ldrOff(w64Ptr, w64Args, offWireColNullsPtrs+uint32(i)*8)
-		emitValA := a.pos()
-		a.cbz(w64Ptr, 0)
-		a.lsrImm(w64TmpA, w64Row, 3)
-		a.ldrbIdx(w64TmpA, w64Ptr, w64TmpA)
-		a.movZ(w64TmpB, 7, 0)
-		a.and(w64TmpB, w64Row, w64TmpB)
-		a.lsrv(w64TmpA, w64TmpA, w64TmpB)
+		if i > 0 {
+			a.lsrImm(w64TmpA, w64NullMask, uint32(i))
+		} else {
+			a.orr(w64TmpA, a64XZR, w64NullMask)
+		}
 		a.and(w64TmpA, w64TmpA, w64One)
 		emitValB := a.pos()
 		a.cbz(w64TmpA, 0)
@@ -231,7 +242,6 @@ func EmitARM64WireBinary(specs []WireColSpec) ([]uint32, []byte, error) {
 		a.b(0)
 
 		emitValPos := a.pos()
-		a.patchCBZ(emitValA, w64Ptr, emitValPos)
 		a.patchCBZ(emitValB, w64TmpA, emitValPos)
 
 		a.ldrOff(w64Ptr, w64Args, offWireColPtrs+uint32(i)*8)
@@ -247,6 +257,23 @@ func EmitARM64WireBinary(specs []WireColSpec) ([]uint32, []byte, error) {
 			a.lsrImm(w64TmpC, w64TmpA, 32)
 			a.strWIdx4(w64TmpC, w64Cursor, w64One)
 			a.addImm(w64Cursor, w64Cursor, 8)
+		case WireColInt4:
+			a.movZ(w64TmpB, 4, 0)
+			a.rev32(w64TmpB, w64TmpB)
+			a.strWIdx4(w64TmpB, w64Cursor, w64Zero)
+			a.addImm(w64Cursor, w64Cursor, 4)
+			a.rev32(w64TmpA, w64TmpA)
+			a.strWIdx4(w64TmpA, w64Cursor, w64Zero)
+			a.addImm(w64Cursor, w64Cursor, 4)
+		case WireColInt2:
+			a.movZ(w64TmpB, 2, 0)
+			a.rev32(w64TmpB, w64TmpB)
+			a.strWIdx4(w64TmpB, w64Cursor, w64Zero)
+			a.addImm(w64Cursor, w64Cursor, 4)
+			a.rev32(w64TmpA, w64TmpA)
+			a.lsrImm(w64TmpA, w64TmpA, 16)
+			a.strhIdx(w64TmpA, w64Cursor, w64Zero)
+			a.addImm(w64Cursor, w64Cursor, 2)
 		case WireColBool:
 			a.rev32(w64TmpB, w64One)
 			a.strWIdx4(w64TmpB, w64Cursor, w64Zero)
@@ -309,6 +336,7 @@ const (
 	wProvOutCap
 	wProvOutPos
 	wProvOutRem
+	wProvOutTotal
 	wProvConflict
 )
 
@@ -387,6 +415,8 @@ func VerifyARM64WireCode(words []uint32) error {
 		wkAddImm
 		wkAddRR
 		wkSubRR
+		wkMul
+		wkUMulH
 		wkALU
 		wkCmpRR
 		wkLdrXOff
@@ -397,6 +427,8 @@ func VerifyARM64WireCode(words []uint32) error {
 		wkStrBIdx
 		wkStrHIdx
 		wkStrWIdx4
+		wkStrXIdx
+		wkStrOutOff
 		wkB
 		wkBCond
 		wkCBZ
@@ -417,13 +449,19 @@ func VerifyARM64WireCode(words []uint32) error {
 	backBranches := 0
 
 	checkDst := func(pc int, rd uint32) error {
-		if rd >= 16 {
+		if !isAllowedARM64GPR(rd) {
 			return fmt.Errorf("%w: pc=%d writes forbidden register X%d", ErrVerifyRejected, pc, rd)
 		}
 		if rd == w64Args {
 			return fmt.Errorf("%w: pc=%d modifies immutable argsPtr X0", ErrVerifyRejected, pc)
 		}
 		return nil
+	}
+	checkRead := func(pc int, r uint32, allowXZR bool) bool {
+		if allowXZR && r == a64XZR {
+			return true
+		}
+		return isAllowedARM64GPR(r)
 	}
 	checkLoopReg := func(pc int, rd uint32, ok bool) error {
 		if rd == w64Idx && !ok {
@@ -464,13 +502,17 @@ func VerifyARM64WireCode(words []uint32) error {
 			if err := checkDst(pc, rd); err != nil {
 				return err
 			}
-			if rn >= 16 {
+			if !checkRead(pc, rn, false) {
 				return fmt.Errorf("%w: pc=%d ADD imm reads forbidden X%d", ErrVerifyRejected, pc, rn)
 			}
 			isInc := w == 0x91000421 && pc+2 < len(words) &&
 				words[pc+1] == 0xEB02003F && // CMP X1, X2
 				(words[pc+2]&0xFF00001F) == (0x54000000|a64CondLT)
-			if err := checkLoopReg(pc, rd, isInc); err != nil {
+			isInc2 := w == 0x91000821 && pc+3 < len(words) &&
+				words[pc+1] == 0x9100042A && // ADD X10, X1, #1
+				words[pc+2] == 0xEB02015F && // CMP X10, X2
+				(words[pc+3]&0xFF00001F) == (0x54000000|a64CondLT)
+			if err := checkLoopReg(pc, rd, isInc || isInc2); err != nil {
 				return err
 			}
 			insts[pc] = wInst{kind: wkAddImm, rd: rd, rn: rn}
@@ -483,7 +525,7 @@ func VerifyARM64WireCode(words []uint32) error {
 			if err := checkLoopReg(pc, rd, false); err != nil {
 				return err
 			}
-			if rn >= 16 || rm >= 16 {
+			if !checkRead(pc, rn, false) || !checkRead(pc, rm, false) {
 				return fmt.Errorf("%w: pc=%d ADD reads forbidden reg", ErrVerifyRejected, pc)
 			}
 			insts[pc] = wInst{kind: wkAddRR, rd: rd, rn: rn, rm: rm}
@@ -496,10 +538,36 @@ func VerifyARM64WireCode(words []uint32) error {
 			if err := checkLoopReg(pc, rd, false); err != nil {
 				return err
 			}
-			if rn >= 16 || rm >= 16 {
+			if !checkRead(pc, rn, false) || !checkRead(pc, rm, false) {
 				return fmt.Errorf("%w: pc=%d SUB reads forbidden reg", ErrVerifyRejected, pc)
 			}
 			insts[pc] = wInst{kind: wkSubRR, rd: rd, rn: rn, rm: rm}
+
+		// MUL Xd, Xn, Xm (MADD Xd, Xn, Xm, XZR)
+		case (w & 0xFFE0FC00) == 0x9B007C00:
+			if err := checkDst(pc, rd); err != nil {
+				return err
+			}
+			if err := checkLoopReg(pc, rd, false); err != nil {
+				return err
+			}
+			if !checkRead(pc, rn, false) || !checkRead(pc, rm, false) {
+				return fmt.Errorf("%w: pc=%d MUL reads forbidden reg", ErrVerifyRejected, pc)
+			}
+			insts[pc] = wInst{kind: wkMul, rd: rd, rn: rn, rm: rm}
+
+		// UMULH Xd, Xn, Xm
+		case (w & 0xFFE0FC00) == 0x9BC07C00:
+			if err := checkDst(pc, rd); err != nil {
+				return err
+			}
+			if err := checkLoopReg(pc, rd, false); err != nil {
+				return err
+			}
+			if !checkRead(pc, rn, false) || !checkRead(pc, rm, false) {
+				return fmt.Errorf("%w: pc=%d UMULH reads forbidden reg", ErrVerifyRejected, pc)
+			}
+			insts[pc] = wInst{kind: wkUMulH, rd: rd, rn: rn, rm: rm}
 
 		// ORR Xd, XZR, Xm (register move)
 		case (w&0xFFE0FC00) == 0xAA000000 && rn == a64XZR:
@@ -509,7 +577,7 @@ func VerifyARM64WireCode(words []uint32) error {
 			if err := checkLoopReg(pc, rd, false); err != nil {
 				return err
 			}
-			if rm >= 16 {
+			if !checkRead(pc, rm, false) {
 				return fmt.Errorf("%w: pc=%d MOV reads forbidden X%d", ErrVerifyRejected, pc, rm)
 			}
 			insts[pc] = wInst{kind: wkMovRR, rd: rd, rn: rm}
@@ -524,7 +592,7 @@ func VerifyARM64WireCode(words []uint32) error {
 			if err := checkLoopReg(pc, rd, false); err != nil {
 				return err
 			}
-			if rn >= 16 || rm >= 16 {
+			if !checkRead(pc, rn, false) || !checkRead(pc, rm, false) {
 				return fmt.Errorf("%w: pc=%d ALU reads forbidden reg", ErrVerifyRejected, pc)
 			}
 			insts[pc] = wInst{kind: wkALU, rd: rd}
@@ -537,7 +605,7 @@ func VerifyARM64WireCode(words []uint32) error {
 			if err := checkLoopReg(pc, rd, false); err != nil {
 				return err
 			}
-			if rn >= 16 {
+			if !checkRead(pc, rn, false) {
 				return fmt.Errorf("%w: pc=%d UBFM reads forbidden X%d", ErrVerifyRejected, pc, rn)
 			}
 			insts[pc] = wInst{kind: wkALU, rd: rd}
@@ -550,7 +618,7 @@ func VerifyARM64WireCode(words []uint32) error {
 			if err := checkLoopReg(pc, rd, false); err != nil {
 				return err
 			}
-			if rn >= 16 {
+			if !checkRead(pc, rn, false) {
 				return fmt.Errorf("%w: pc=%d REV reads forbidden X%d", ErrVerifyRejected, pc, rn)
 			}
 			insts[pc] = wInst{kind: wkALU, rd: rd}
@@ -565,12 +633,22 @@ func VerifyARM64WireCode(words []uint32) error {
 			}
 			insts[pc] = wInst{kind: wkALU, rd: rd}
 
+		// CMP Xn, #imm12 (SUBS XZR, Xn, #imm12)
+		case (w & 0xFFC00000) == 0xF1000000:
+			if rd != a64XZR {
+				return fmt.Errorf("%w: pc=%d SUBS imm must target XZR", ErrVerifyRejected, pc)
+			}
+			if !checkRead(pc, rn, true) {
+				return fmt.Errorf("%w: pc=%d CMP imm reads forbidden reg X%d", ErrVerifyRejected, pc, rn)
+			}
+			insts[pc] = wInst{kind: wkCmpRR, rn: rn, rm: a64XZR}
+
 		// CMP Xn, Xm (SUBS XZR, Xn, Xm)
 		case (w & 0xFFE0FC00) == 0xEB000000:
 			if rd != a64XZR {
 				return fmt.Errorf("%w: pc=%d SUBS must target XZR", ErrVerifyRejected, pc)
 			}
-			if (rn >= 16 && rn != a64XZR) || (rm >= 16 && rm != a64XZR) {
+			if !checkRead(pc, rn, true) || !checkRead(pc, rm, true) {
 				return fmt.Errorf("%w: pc=%d CMP reads forbidden reg", ErrVerifyRejected, pc)
 			}
 			insts[pc] = wInst{kind: wkCmpRR, rn: rn, rm: rm}
@@ -583,7 +661,7 @@ func VerifyARM64WireCode(words []uint32) error {
 			if err := checkLoopReg(pc, rd, false); err != nil {
 				return err
 			}
-			if rn >= 16 {
+			if !checkRead(pc, rn, false) {
 				return fmt.Errorf("%w: pc=%d LDR base X%d forbidden", ErrVerifyRejected, pc, rn)
 			}
 			off := ((w >> 10) & 0xFFF) << 3
@@ -591,7 +669,7 @@ func VerifyARM64WireCode(words []uint32) error {
 
 		// STR Xt, [Xn, #uimm*8]
 		case (w & 0xFFC00000) == 0xF9000000:
-			if rd >= 16 || rn >= 16 {
+			if !checkRead(pc, rd, false) || !checkRead(pc, rn, false) {
 				return fmt.Errorf("%w: pc=%d STR forbidden reg X%d,[X%d]", ErrVerifyRejected, pc, rd, rn)
 			}
 			off := ((w >> 10) & 0xFFF) << 3
@@ -605,7 +683,7 @@ func VerifyARM64WireCode(words []uint32) error {
 			if err := checkLoopReg(pc, rd, false); err != nil {
 				return err
 			}
-			if rn >= 16 || rm >= 16 {
+			if !checkRead(pc, rn, false) || !checkRead(pc, rm, false) {
 				return fmt.Errorf("%w: pc=%d LDRB forbidden reg", ErrVerifyRejected, pc)
 			}
 			insts[pc] = wInst{kind: wkLdrBIdx, rd: rd, rn: rn, rm: rm}
@@ -618,7 +696,7 @@ func VerifyARM64WireCode(words []uint32) error {
 			if err := checkLoopReg(pc, rd, false); err != nil {
 				return err
 			}
-			if rn >= 16 || rm >= 16 {
+			if !checkRead(pc, rn, false) || !checkRead(pc, rm, false) {
 				return fmt.Errorf("%w: pc=%d LDRW forbidden reg", ErrVerifyRejected, pc)
 			}
 			insts[pc] = wInst{kind: wkLdrWIdx, rd: rd, rn: rn, rm: rm}
@@ -631,31 +709,50 @@ func VerifyARM64WireCode(words []uint32) error {
 			if err := checkLoopReg(pc, rd, false); err != nil {
 				return err
 			}
-			if rn >= 16 || rm >= 16 {
+			if !checkRead(pc, rn, false) || !checkRead(pc, rm, false) {
 				return fmt.Errorf("%w: pc=%d LDR idx8 forbidden reg", ErrVerifyRejected, pc)
 			}
 			insts[pc] = wInst{kind: wkLdrXIdx8, rd: rd, rn: rn, rm: rm}
 
 		// STRB Wt, [Xn, Xm]
 		case (w & 0xFFE0FC00) == 0x38206800:
-			if rd >= 16 || rn >= 16 || rm >= 16 {
+			if !checkRead(pc, rd, false) || !checkRead(pc, rn, false) || !checkRead(pc, rm, false) {
 				return fmt.Errorf("%w: pc=%d STRB forbidden reg", ErrVerifyRejected, pc)
 			}
 			insts[pc] = wInst{kind: wkStrBIdx, rd: rd, rn: rn, rm: rm}
 
 		// STRH Wt, [Xn, Xm, LSL #1]
 		case (w & 0xFFE0FC00) == 0x78207800:
-			if rd >= 16 || rn >= 16 || rm >= 16 {
+			if !checkRead(pc, rd, false) || !checkRead(pc, rn, false) || !checkRead(pc, rm, false) {
 				return fmt.Errorf("%w: pc=%d STRH forbidden reg", ErrVerifyRejected, pc)
 			}
 			insts[pc] = wInst{kind: wkStrHIdx, rd: rd, rn: rn, rm: rm}
 
 		// STR Wt, [Xn, Xm, LSL #2]
 		case (w & 0xFFE0FC00) == 0xB8207800:
-			if rd >= 16 || rn >= 16 || rm >= 16 {
+			if !checkRead(pc, rd, false) || !checkRead(pc, rn, false) || !checkRead(pc, rm, false) {
 				return fmt.Errorf("%w: pc=%d STRW idx4 forbidden reg", ErrVerifyRejected, pc)
 			}
 			insts[pc] = wInst{kind: wkStrWIdx4, rd: rd, rn: rn, rm: rm}
+
+		// STR Xt, [Xn, Xm]
+		case (w & 0xFFE0FC00) == 0xF8206800:
+			if !checkRead(pc, rd, false) || !checkRead(pc, rn, false) || !checkRead(pc, rm, false) {
+				return fmt.Errorf("%w: pc=%d STRX idx forbidden reg", ErrVerifyRejected, pc)
+			}
+			insts[pc] = wInst{kind: wkStrXIdx, rd: rd, rn: rn, rm: rm}
+
+		// STURB / STURH / STURW / STURX [Xn, #imm9] (non-negative imm9 in 0..255)
+		case (w&0xFFE00C00) == 0x38000000 || (w&0xFFE00C00) == 0x78000000 ||
+			(w&0xFFE00C00) == 0xB8000000 || (w&0xFFE00C00) == 0xF8000000:
+			imm9 := (w >> 12) & 0x1FF
+			if imm9 > 255 {
+				return fmt.Errorf("%w: pc=%d STUR negative offset rejected", ErrVerifyRejected, pc)
+			}
+			if !checkRead(pc, rd, false) || !checkRead(pc, rn, false) {
+				return fmt.Errorf("%w: pc=%d STUR forbidden reg X%d,[X%d]", ErrVerifyRejected, pc, rd, rn)
+			}
+			insts[pc] = wInst{kind: wkStrOutOff, rd: rd, rn: rn, off: imm9}
 
 		// B #imm26 (forward only)
 		case (w & 0xFC000000) == 0x14000000:
@@ -676,7 +773,8 @@ func VerifyARM64WireCode(words []uint32) error {
 			if target <= pc {
 				backBranches++
 				isLoop := pc >= 2 && words[pc-2] == 0x91000421 && words[pc-1] == 0xEB02003F && (w&15) == a64CondLT
-				if backBranches > 1 || !isLoop {
+				isLoop2 := pc >= 3 && words[pc-3] == 0x91000821 && words[pc-2] == 0x9100042A && words[pc-1] == 0xEB02015F && (w&15) == a64CondLT
+				if backBranches > 2 || (!isLoop && !isLoop2) {
 					return fmt.Errorf("%w: pc=%d unguarded or excessive backward branch", ErrVerifyRejected, pc)
 				}
 			}
@@ -702,8 +800,10 @@ func VerifyARM64WireCode(words []uint32) error {
 
 	// Forward abstract state tracking provenance + bounds-check dominance.
 	type wState struct {
-		regs          [16]wireProv
+		regs          [32]wireProv
 		lastCmp       uint8 // 0=none, 1=posLeCap, 2=rowLeRem
+		lastUmulhRd   uint8 // 0xFF = none
+		umulhZero     bool
 		posLeCap      bool
 		boundsChecked bool
 	}
@@ -716,8 +816,16 @@ func VerifyARM64WireCode(words []uint32) error {
 				changed = true
 			}
 		}
-		if dst.lastCmp != src.lastCmp {
+		if dst.lastCmp != 0 && dst.lastCmp != src.lastCmp {
 			dst.lastCmp = 0
+			changed = true
+		}
+		if dst.lastUmulhRd != 0xFF && dst.lastUmulhRd != src.lastUmulhRd {
+			dst.lastUmulhRd = 0xFF
+			changed = true
+		}
+		if dst.umulhZero && !src.umulhZero {
+			dst.umulhZero = false
 			changed = true
 		}
 		if dst.posLeCap && !src.posLeCap {
@@ -732,6 +840,9 @@ func VerifyARM64WireCode(words []uint32) error {
 	}
 
 	states := make([]wState, n)
+	for i := range states {
+		states[i].lastUmulhRd = 0xFF
+	}
 	visited := make([]bool, n)
 	if n > 0 {
 		visited[0] = true
@@ -792,10 +903,42 @@ func VerifyARM64WireCode(words []uint32) error {
 					changed = true
 				}
 			case wkCBZ, wkCBNZ:
-				if propagate(pc+1, st) {
+				fallSt := st
+				if ins.kind == wkCBNZ && ins.rd == uint32(st.lastUmulhRd) {
+					fallSt.umulhZero = true
+				}
+				if propagate(pc+1, fallSt) {
 					changed = true
 				}
 				if propagate(ins.target, st) {
+					changed = true
+				}
+			case wkUMulH:
+				if st.regs[ins.rd] == wProvOutPos {
+					st.posLeCap = false
+					st.boundsChecked = false
+				}
+				st.regs[ins.rd] = wProvNone
+				if ins.rn == w64LoopCnt && !isWirePtrProv(st.regs[ins.rm]) && st.regs[ins.rm] != wProvConflict {
+					st.lastUmulhRd = uint8(ins.rd)
+				} else {
+					st.lastUmulhRd = 0xFF
+				}
+				st.umulhZero = false
+				if propagate(pc+1, st) {
+					changed = true
+				}
+			case wkMul:
+				if st.regs[ins.rd] == wProvOutPos {
+					st.posLeCap = false
+					st.boundsChecked = false
+				}
+				if st.umulhZero && ins.rn == w64LoopCnt && !isWirePtrProv(st.regs[ins.rm]) && st.regs[ins.rm] != wProvConflict {
+					st.regs[ins.rd] = wProvOutTotal
+				} else {
+					st.regs[ins.rd] = wProvNone
+				}
+				if propagate(pc+1, st) {
 					changed = true
 				}
 			case wkMovImm, wkALU, wkLdrBIdx, wkLdrWIdx, wkLdrXIdx8:
@@ -825,7 +968,7 @@ func VerifyARM64WireCode(words []uint32) error {
 				switch p {
 				case wProvOutPtr, wProvOutElem:
 					st.regs[ins.rd] = wProvOutElem
-				case wProvNone, wProvOutCap, wProvOutPos, wProvOutRem:
+				case wProvNone, wProvOutCap, wProvOutPos, wProvOutRem, wProvOutTotal:
 					st.regs[ins.rd] = wProvNone
 				default:
 					st.regs[ins.rd] = wProvConflict
@@ -879,7 +1022,7 @@ func VerifyARM64WireCode(words []uint32) error {
 					changed = true
 				}
 			case wkCmpRR:
-				if ins.rn < 16 && ins.rm < 16 {
+				if isAllowedARM64GPR(ins.rn) && isAllowedARM64GPR(ins.rm) {
 					pN := st.regs[ins.rn]
 					pM := st.regs[ins.rm]
 					if pN == wProvOutPos && pM == wProvOutCap {
@@ -908,7 +1051,7 @@ func VerifyARM64WireCode(words []uint32) error {
 				if propagate(pc+1, st) {
 					changed = true
 				}
-			case wkStrXOff, wkStrBIdx, wkStrHIdx, wkStrWIdx4:
+			case wkStrXOff, wkStrBIdx, wkStrHIdx, wkStrWIdx4, wkStrXIdx, wkStrOutOff:
 				if propagate(pc+1, st) {
 					changed = true
 				}
@@ -924,7 +1067,7 @@ func VerifyARM64WireCode(words []uint32) error {
 		ins := insts[pc]
 		isMem := ins.kind == wkLdrXOff || ins.kind == wkStrXOff ||
 			ins.kind == wkLdrBIdx || ins.kind == wkLdrWIdx || ins.kind == wkLdrXIdx8 ||
-			ins.kind == wkStrBIdx || ins.kind == wkStrHIdx || ins.kind == wkStrWIdx4
+			ins.kind == wkStrBIdx || ins.kind == wkStrHIdx || ins.kind == wkStrWIdx4 || ins.kind == wkStrXIdx || ins.kind == wkStrOutOff
 		if !isMem {
 			continue
 		}
@@ -956,7 +1099,17 @@ func VerifyARM64WireCode(words []uint32) error {
 			if st.regs[ins.rn] != wProvColPtr || isWirePtrProv(st.regs[ins.rm]) || st.regs[ins.rm] == wProvConflict {
 				return fmt.Errorf("%w: pc=%d LDR idx8 forbidden base X%d (prov=%d)", ErrVerifyRejected, pc, ins.rn, st.regs[ins.rn])
 			}
-		case wkStrBIdx, wkStrHIdx, wkStrWIdx4:
+		case wkStrOutOff:
+			if st.regs[ins.rn] != wProvOutElem {
+				return fmt.Errorf("%w: pc=%d STUR output store forbidden base X%d (prov=%d)", ErrVerifyRejected, pc, ins.rn, st.regs[ins.rn])
+			}
+			if isWirePtrProv(st.regs[ins.rd]) || st.regs[ins.rd] == wProvConflict {
+				return fmt.Errorf("%w: pc=%d STUR output store leaks pointer X%d", ErrVerifyRejected, pc, ins.rd)
+			}
+			if !st.boundsChecked {
+				return fmt.Errorf("%w: pc=%d STUR output store missing dominating bounds check", ErrVerifyRejected, pc)
+			}
+		case wkStrBIdx, wkStrHIdx, wkStrWIdx4, wkStrXIdx:
 			if st.regs[ins.rn] != wProvOutElem || isWirePtrProv(st.regs[ins.rm]) || st.regs[ins.rm] == wProvConflict {
 				return fmt.Errorf("%w: pc=%d output store forbidden base X%d (prov=%d)", ErrVerifyRejected, pc, ins.rn, st.regs[ins.rn])
 			}

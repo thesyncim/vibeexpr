@@ -27,6 +27,11 @@ func (vp *VerifiedProgram) emitARM64CompressedNEON(noNull bool) ([]uint32, []byt
 		return nil, nil, ErrInvalidIR
 	}
 	p := &vp.Program
+	if noNull && canUseNarrow32Compressed(p) {
+		if words, raw, err := vp.emitARM64CompressedNEONNarrow32(); err == nil {
+			return words, raw, nil
+		}
+	}
 	pl, err := planARM64CompressedNEON(p, noNull)
 	if err != nil {
 		return nil, nil, err
@@ -148,6 +153,21 @@ func (vp *VerifiedProgram) emitARM64CompressedNEON(noNull bool) ([]uint32, []byt
 		a.dup2D(vreg(pl.vMax), a64TmpA)
 	}
 
+	// Hoist active compressed column base pointers into callee-saved X19..X26.
+	var colPtrGPR [MaxCols]int8
+	for c := range colPtrGPR {
+		colPtrGPR[c] = -1
+	}
+	ptrPool := [8]uint32{19, 20, 21, 22, 23, 24, 25, 26}
+	nextPtr := 0
+	for c := range p.NumCols {
+		if pl.colWidth[c] != 0 && nextPtr < len(ptrPool) {
+			colPtrGPR[c] = int8(ptrPool[nextPtr])
+			a.ldrOff(ptrPool[nextPtr], a64Args, offCompressedCols+uint32(c)*8)
+			nextPtr++
+		}
+	}
+
 	// 4-row unrolled packed main loop.
 	mainLoop := a.pos()
 	for c := range p.NumCols {
@@ -155,26 +175,31 @@ func (vp *VerifiedProgram) emitARM64CompressedNEON(noNull bool) ([]uint32, []byt
 			continue
 		}
 		regLo := uint32(pl.colGPR[c])
-		a.ldrOff(a64TmpA, a64Args, offCompressedCols+uint32(c)*8)
+		baseReg := a64TmpA
+		if colPtrGPR[c] >= 0 {
+			baseReg = uint32(colPtrGPR[c])
+		} else {
+			a.ldrOff(a64TmpA, a64Args, offCompressedCols+uint32(c)*8)
+		}
 		switch pl.colWidth[c] {
 		case 2:
 			a.lsrImm(a64TmpC, a64Row, 2)
-			a.ldrbIdx(regLo, a64TmpA, a64TmpC)
+			a.ldrbIdx(regLo, baseReg, a64TmpC)
 		case 4:
 			a.lsrImm(a64TmpC, a64Row, 2)
-			a.ldrhIdx(regLo, a64TmpA, a64TmpC)
+			a.ldrhIdx(regLo, baseReg, a64TmpC)
 		case 8:
 			a.lsrImm(a64TmpC, a64Row, 2)
-			a.ldrwIdx(regLo, a64TmpA, a64TmpC)
+			a.ldrwIdx(regLo, baseReg, a64TmpC)
 		case 16:
 			a.lsrImm(a64TmpC, a64Row, 2)
-			a.ldrIdx8(regLo, a64TmpA, a64TmpC)
+			a.ldrIdx8(regLo, baseReg, a64TmpC)
 		case 32:
 			regHi := uint32(pl.colGPRHi[c])
 			a.lsrImm(a64TmpC, a64Row, 1)
-			a.ldrIdx8(regLo, a64TmpA, a64TmpC)
+			a.ldrIdx8(regLo, baseReg, a64TmpC)
 			a.addImm(a64TmpC, a64TmpC, 1)
-			a.ldrIdx8(regHi, a64TmpA, a64TmpC)
+			a.ldrIdx8(regHi, baseReg, a64TmpC)
 		}
 	}
 
@@ -1025,7 +1050,7 @@ func tryPlanARM64CompressedNEON(p *Program, pinWidths, noNull bool) (*compNEONPl
 	}
 
 	dynCount := len(a64VecPool) - int(nextVec)
-	var owner [24]int
+	var owner [32]int
 	for r := range dynCount {
 		owner[r] = -1
 	}

@@ -73,7 +73,7 @@ type avx2NullPlan struct {
 	hasYSum    bool
 }
 
-func countFreeBits(m uint8) int {
+func countFreeBits(m uint16) int {
 	c := 0
 	for m != 0 {
 		m &= m - 1
@@ -242,7 +242,7 @@ func allocAVX2NullRegs(p *Program, poolSize int, mayNull []bool, pinConsts bool)
 		}
 	}
 
-	freeMask := uint8((1 << uint(poolSize)) - 1)
+	freeMask := uint16((1 << uint(poolSize)) - 1)
 	allocReg := func() int {
 		for r := range poolSize {
 			if (freeMask & (1 << uint(r))) != 0 {
@@ -396,12 +396,12 @@ func (vp *VerifiedProgram) amd64AVX2NullablePlan() (avx2NullPlan, string) {
 	}
 	p := &vp.Program
 	hasYSum := false
-	poolSize := 7 // YMM0..YMM6 allocatable, YMM7 = scratch
+	poolSize := 15 // YMM0..YMM14 allocatable, YMM15 = scratch
 	switch p.Sink {
 	case SinkCount, SinkFilterBitmask, SinkFilterIndices:
 	case SinkSumI64, SinkMinMaxSumCount:
 		hasYSum = true
-		poolSize = 6 // YMM0..YMM5 allocatable, YMM6 = vSum, YMM7 = scratch
+		poolSize = 14 // YMM0..YMM13 allocatable, YMM14 = vSum, YMM15 = scratch
 	default:
 		sm, _ := LookupSinkMeta(p.Sink)
 		return avx2NullPlan{}, fmt.Sprintf("AMD64 AVX2 nullable: unsupported sink %s", sm.Name)
@@ -420,18 +420,18 @@ func (vp *VerifiedProgram) amd64AVX2NullablePlan() (avx2NullPlan, string) {
 	yTmp2 := uint8(poolSize + 1)
 	mayNull := computeMayNull(p.Nodes)
 	if plan, ok := allocAVX2NullRegs(p, poolSize, mayNull, true); ok {
-		plan.yScr = 7
+		plan.yScr = 15
 		plan.yTmp1 = yTmp1
 		plan.yTmp2 = yTmp2
-		plan.ySum = 6
+		plan.ySum = 14
 		plan.hasYSum = hasYSum
 		return plan, ""
 	}
 	if plan, ok := allocAVX2NullRegs(p, poolSize, mayNull, false); ok {
-		plan.yScr = 7
+		plan.yScr = 15
 		plan.yTmp1 = yTmp1
 		plan.yTmp2 = yTmp2
-		plan.ySum = 6
+		plan.ySum = 14
 		plan.hasYSum = hasYSum
 		return plan, ""
 	}
@@ -439,12 +439,7 @@ func (vp *VerifiedProgram) amd64AVX2NullablePlan() (avx2NullPlan, string) {
 }
 
 func (a *x64Asm) emitAVX2Popcount4Add(rCnt, rMask4 uint8) {
-	a.movRR(x64RCX, rMask4)
-	a.shlImm(x64RCX, 2)
-	a.movImm64(x64R11, 0x4332322132212110)
-	a.shrCL(x64R11)
-	a.movImm64(x64RCX, 0xF)
-	a.andRR(x64R11, x64RCX)
+	a.popcnt(x64R11, rMask4)
 	a.addRR(rCnt, x64R11)
 }
 
@@ -459,6 +454,7 @@ func (vp *VerifiedProgram) EmitAMD64AVX2Nullable() ([]byte, error) {
 	}
 	p := &vp.Program
 	nodes := p.Nodes
+	ivs, hasIv := computeNodeIntervals(p)
 	mayNull := plan.mayNull
 	yScr := plan.yScr
 	ySum := plan.ySum
@@ -611,7 +607,14 @@ func (vp *VerifiedProgram) EmitAMD64AVX2Nullable() ([]byte, error) {
 
 		case OpMul:
 			if plan.valLive[i] {
-				a.emitAVX2Mul(yV, uint8(plan.valReg[n.A]), uint8(plan.valReg[n.B]), yScr, plan.yTmp1)
+				switch classifyMulInterval(&ivs, &hasIv, n.A, n.B) {
+				case mulUnsigned32:
+					a.vpmuludq(yV, uint8(plan.valReg[n.A]), uint8(plan.valReg[n.B]))
+				case mulSigned32:
+					a.vpmuldq(yV, uint8(plan.valReg[n.A]), uint8(plan.valReg[n.B]))
+				default:
+					a.emitAVX2Mul(yV, uint8(plan.valReg[n.A]), uint8(plan.valReg[n.B]), yScr, plan.yTmp1)
+				}
 			}
 			emitStrictNull()
 

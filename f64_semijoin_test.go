@@ -396,16 +396,16 @@ func TestFloat64AndSemijoinDifferential50K(t *testing.T) {
 }
 
 func TestFloat64FPVerifierNegatives(t *testing.T) {
-	// ARM64: forbid V8/D8 FP ops.
-	if err := VerifyARM64Code([]uint32{0x1E602808, a64RET}); err == nil { // FADD D8, D0, D0
-		t.Errorf("ARM64 verifier accepted forbidden D8 FP write")
+	// ARM64: accept V8/D8 FP ops (saved by callJITCode).
+	if err := VerifyARM64Code([]uint32{0x1E602808, a64RET}); err != nil { // FADD D8, D0, D0
+		t.Errorf("ARM64 verifier rejected D8 FP write: %v", err)
 	}
-	if err := VerifyARM64Code([]uint32{0x4E60D408, a64RET}); err == nil { // FADD.2D V8, V0, V0
-		t.Errorf("ARM64 verifier accepted forbidden V8 NEON FP write")
+	if err := VerifyARM64Code([]uint32{0x4E60D408, a64RET}); err != nil { // FADD.2D V8, V0, V0
+		t.Errorf("ARM64 verifier rejected V8 NEON FP write: %v", err)
 	}
-	// AMD64: forbid YMM8 FP, forbidden VCMPPD pred, missing VZEROUPPER.
-	if err := VerifyAMD64Code([]byte{0xC4, 0x61, 0x7D, 0x58, 0xC0, 0xC5, 0xF8, 0x77, 0xC3}); err == nil { // VADDPD YMM8,YMM0,YMM0
-		t.Errorf("AMD64 verifier accepted forbidden YMM8 FP write")
+	// AMD64: accept YMM8 FP, still forbid bad VCMPPD pred and missing VZEROUPPER.
+	if err := VerifyAMD64Code([]byte{0xC4, 0x61, 0x7D, 0x58, 0xC0, 0xC5, 0xF8, 0x77, 0xC3}); err != nil { // VADDPD YMM8,YMM0,YMM0
+		t.Errorf("AMD64 verifier rejected YMM8 FP write: %v", err)
 	}
 	if err := VerifyAMD64Code([]byte{0xC4, 0xE1, 0x7D, 0xC2, 0xC0, 0x09, 0xC5, 0xF8, 0x77, 0xC3}); err == nil { // bad pred 9
 		t.Errorf("AMD64 verifier accepted disallowed VCMPPD pred")

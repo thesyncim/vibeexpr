@@ -230,7 +230,7 @@ func CompilePipeline(cache *CodeCache, spec PipelineSpec) (*CompiledPipeline, er
 				return nil, fmt.Errorf("%w: WireCols[%d].ColIdx %d out of [0,%d)", ErrInvalidIR, i, wc.ColIdx, MaxCols)
 			}
 			switch wc.Kind {
-			case WireColInt64, WireColFloat64, WireColBool, WireColBytes:
+			case WireColInt64, WireColInt4, WireColInt2, WireColFloat64, WireColBool, WireColBytes:
 			default:
 				return nil, fmt.Errorf("%w: WireCols[%d] invalid kind %d", ErrInvalidIR, i, wc.Kind)
 			}

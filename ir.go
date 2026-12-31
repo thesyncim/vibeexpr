@@ -436,9 +436,24 @@ type Program struct {
 	GroupCol2    int       // optional second grouping column when HasGroupCol2 is true
 	HasGroupCol2 bool      // enables 2-column composite key on hash-group sinks
 	MaxGroups    int       // 1..MaxGroups for SinkGroupCodeSum
-	Sink         SinkKind  // reduction or output sink
-	FloatMode    FloatMode // floating-point reduction semantics (default FloatStrict)
-	Aggs         []AggSpec // required (1..MaxAggs) for SinkMultiAgg
+	Sink         SinkKind   // reduction or output sink
+	FloatMode    FloatMode  // floating-point reduction semantics (default FloatStrict)
+	Aggs         []AggSpec  // required (1..MaxAggs) for SinkMultiAgg
+	ColRanges    []ColRange // optional per-column zone-map/interval bounds (indexed by col when ColRangeMask bit is set)
+	ColRangeMask uint32     // bit c=1 means ColRanges[c] is valid; when 0, Fingerprint() is unchanged
+}
+
+// IntRange constructs an exact non-null integer ColRange [min, max].
+func IntRange(min, max int64) ColRange {
+	return ColRange{Min: min, Max: max}
+}
+
+// ColRangeAt returns the declared ColRange for column col when ColRangeMask bit col is set.
+func (p *Program) ColRangeAt(col int) (ColRange, bool) {
+	if p == nil || col < 0 || col >= MaxCols || (p.ColRangeMask&(1<<uint(col))) == 0 || col >= len(p.ColRanges) {
+		return ColRange{}, false
+	}
+	return p.ColRanges[col], true
 }
 
 // EvalInput supplies borrowed columnar buffers and optional output slices.
@@ -618,6 +633,7 @@ type batchArgs struct {
 	StrProbeCap         [MaxStrProbeTables]uint64  // offset 3672 (32 B, power of 2, scalar — NOT pointers!)
 	StrProbeArenaLen    [MaxStrProbeTables]uint64  // offset 3704 (32 B, scalar — NOT pointers!)
 	HashAggArgRowsPtr   [MaxAggs]uintptr           // offset 3736 (128 B, AggArgMaxI64/AggArgMinI64)
+	CompressLUTPtr      uintptr                    // offset 3864 (8 B, read-only 256B compressLUT16)
 }
 
 const (
@@ -692,7 +708,8 @@ const (
 	offStrProbeCap         = 3672
 	offStrProbeArenaLen    = 3704
 	offHashAggArgRowsPtr   = 3736
-	batchArgsSize          = 3864
+	offCompressLUTPtr      = 3864
+	batchArgsSize          = 3872
 )
 
 // isBatchArgsPointerOffset is the single authoritative predicate identifying
@@ -723,6 +740,33 @@ func isBatchArgsPointerOffset(off uint32) bool {
 		(off >= offStrProbeKeysPtr && off < offStrProbeCap) ||
 		(off >= offHashAggArgRowsPtr && off < batchArgsSize)
 }
+
+// compressLUT16 maps a 4-bit match mask m in [0..15] to the 16-byte TBL/VPSHUFB
+// permutation that compacts matching 32-bit lanes [0..3] to the front of a
+// 128-bit register. Trailing lanes hold 0x80 (zeroed by VPSHUFB / out-of-range TBL).
+var compressLUT16 = func() [16][16]byte {
+	var t [16][16]byte
+	for m := range 16 {
+		out := 0
+		for lane := range 4 {
+			if (m & (1 << uint(lane))) != 0 {
+				base := byte(lane * 4)
+				t[m][out*4+0] = base + 0
+				t[m][out*4+1] = base + 1
+				t[m][out*4+2] = base + 2
+				t[m][out*4+3] = base + 3
+				out++
+			}
+		}
+		for ; out < 4; out++ {
+			t[m][out*4+0] = 0x80
+			t[m][out*4+1] = 0x80
+			t[m][out*4+2] = 0x80
+			t[m][out*4+3] = 0x80
+		}
+	}
+	return t
+}()
 
 func isStrViewTargetLenOffset(off uint32) bool {
 	return off >= offStrViewTargetLen && off < offStrViewTargetPrefix && off%8 == 0
@@ -775,6 +819,26 @@ func (p *Program) Fingerprint() uint64 {
 		binary.LittleEndian.PutUint32(buf[4:8], uint32(p.Aggs[i].ValueNode))
 		_, _ = d.Write(buf[:8])
 	}
+	if p.ColRangeMask != 0 {
+		binary.LittleEndian.PutUint32(buf[0:4], p.ColRangeMask)
+		_, _ = d.Write(buf[:4])
+		for c := range MaxCols {
+			if (p.ColRangeMask & (1 << uint(c))) == 0 {
+				continue
+			}
+			var r ColRange
+			if c < len(p.ColRanges) {
+				r = p.ColRanges[c]
+			}
+			binary.LittleEndian.PutUint64(buf[0:8], uint64(r.Min))
+			binary.LittleEndian.PutUint64(buf[8:16], uint64(r.Max))
+			buf[16] = 0
+			if r.HasNulls {
+				buf[16] = 1
+			}
+			_, _ = d.Write(buf[:17])
+		}
+	}
 	return d.Sum64()
 }
 
@@ -791,14 +855,27 @@ func (p *Program) Equal(other *Program) bool {
 		p.FilterNode != other.FilterNode ||
 		p.ValueNode != other.ValueNode ||
 		p.GroupCol != other.GroupCol ||
-		p.GroupCol2 != other.GroupCol2 ||
 		p.HasGroupCol2 != other.HasGroupCol2 ||
+		(p.HasGroupCol2 && p.GroupCol2 != other.GroupCol2) ||
 		p.MaxGroups != other.MaxGroups ||
 		p.Sink != other.Sink ||
 		p.FloatMode != other.FloatMode ||
+		p.ColRangeMask != other.ColRangeMask ||
 		len(p.Nodes) != len(other.Nodes) ||
 		len(p.Aggs) != len(other.Aggs) {
 		return false
+	}
+	if p.ColRangeMask != 0 {
+		for c := range MaxCols {
+			if (p.ColRangeMask & (1 << uint(c))) == 0 {
+				continue
+			}
+			a, _ := p.ColRangeAt(c)
+			b, _ := other.ColRangeAt(c)
+			if a != b {
+				return false
+			}
+		}
 	}
 	for i := range p.Nodes {
 		if p.Nodes[i] != other.Nodes[i] {
@@ -1366,18 +1443,45 @@ func strViewHash64(v StringView16, arena []byte) (uint64, bool) {
 // (load factor <= 0.5) over strs matching OpStrViewHashProbe bit-for-bit.
 // Duplicate entries are deduplicated. Empty input returns a zero StrProbeTable.
 func BuildStrProbeTable(strs [][]byte) StrProbeTable {
-	if len(strs) == 0 {
-		return StrProbeTable{}
-	}
-	want := len(strs) * 2
+	var tbl StrProbeTable
+	BuildStrProbeTableInto(&tbl, strs)
+	return tbl
+}
+
+func resetStrProbeTable(dst *StrProbeTable, count int) (keys []StringView16, occupied []uint64, mask uint64) {
+	want := count * 2
 	capPow2 := 1
 	for capPow2 < want {
 		capPow2 <<= 1
 	}
-	mask := uint64(capPow2 - 1)
-	keys := make([]StringView16, capPow2)
-	occupied := make([]uint64, (capPow2+63)>>6)
-	var arena []byte
+	if cap(dst.Keys) < capPow2 {
+		dst.Keys = make([]StringView16, capPow2)
+	}
+	keys = dst.Keys[:capPow2]
+	occWords := (capPow2 + 63) >> 6
+	if cap(dst.Occupied) < occWords {
+		dst.Occupied = make([]uint64, occWords)
+	}
+	occupied = dst.Occupied[:occWords]
+	clear(occupied)
+	dst.Arena = dst.Arena[:0]
+	dst.Keys = keys
+	dst.Occupied = occupied
+	return keys, occupied, uint64(capPow2 - 1)
+}
+
+// BuildStrProbeTableInto rebuilds dst as a read-only power-of-2 open-addressed
+// hash table (load factor <= 0.5) matching BuildStrProbeTable bit-for-bit while
+// reusing dst.Keys, dst.Arena, and dst.Occupied capacities (0 allocs/op warm).
+func BuildStrProbeTableInto(dst *StrProbeTable, strs [][]byte) {
+	if len(strs) == 0 {
+		dst.Keys = dst.Keys[:0]
+		dst.Arena = dst.Arena[:0]
+		dst.Occupied = dst.Occupied[:0]
+		return
+	}
+	keys, occupied, mask := resetStrProbeTable(dst, len(strs))
+	arena := dst.Arena
 	for _, s := range strs {
 		var sv StringView16
 		sv.Len = uint32(len(s))
@@ -1415,11 +1519,58 @@ func BuildStrProbeTable(strs [][]byte) StrProbeTable {
 			slot = (slot + 1) & mask
 		}
 	}
-	return StrProbeTable{
-		Keys:     keys,
-		Arena:    arena,
-		Occupied: occupied,
+	dst.Arena = arena
+}
+
+// BuildStrProbeTableStringsInto rebuilds dst from string slices with zero heap
+// allocations once dst has sufficient capacity, matching BuildStrProbeTable bit-for-bit.
+func BuildStrProbeTableStringsInto(dst *StrProbeTable, strs []string) {
+	if len(strs) == 0 {
+		dst.Keys = dst.Keys[:0]
+		dst.Arena = dst.Arena[:0]
+		dst.Occupied = dst.Occupied[:0]
+		return
 	}
+	keys, occupied, mask := resetStrProbeTable(dst, len(strs))
+	arena := dst.Arena
+	for _, s := range strs {
+		var sv StringView16
+		sv.Len = uint32(len(s))
+		pfx, tail := encodeStringView16PrefixTailString(s)
+		sv.Prefix = pfx
+		if len(s) <= StringView16MaxInline {
+			sv.Tail = tail
+		} else {
+			sv.Tail = uint64(len(arena))
+			arena = append(arena, s...)
+		}
+		h, ok := strViewHash64(sv, arena)
+		if !ok {
+			continue
+		}
+		slot := h & mask
+		for {
+			w := slot >> 6
+			bit := uint64(1) << (slot & 63)
+			if (occupied[w] & bit) == 0 {
+				occupied[w] |= bit
+				keys[slot] = sv
+				break
+			}
+			cur := keys[slot]
+			if cur.Len == sv.Len && cur.Prefix == sv.Prefix {
+				if sv.Len <= StringView16MaxInline {
+					if cur.Tail == sv.Tail {
+						break
+					}
+				} else if string(arena[cur.Tail:cur.Tail+uint64(cur.Len)]) == s {
+					break
+				}
+			}
+			slot = (slot + 1) & mask
+		}
+	}
+	dst.Arena = arena
 }
 
 // BuildBlockedBloom builds a cache-line-aligned blocked Bloom filter (8 uint32 words

@@ -34,71 +34,298 @@ func isARM64F64MultiAggNEONOp(op Op) bool {
 	}
 }
 
-func (vp *VerifiedProgram) checkARM64F64NEON() string {
+const (
+	a64FMANone uint8 = iota
+	a64FMAAdd        // FMLA.2D: c + a*b
+	a64FMASub        // FMLS.2D: c - a*b
+)
+
+func computeARM64F64Liveness(p *Program, sinkRefs []int) []int {
+	nodes := p.Nodes
+	n := len(nodes)
+	lastUse := make([]int, n)
+	for i := range n {
+		lastUse[i] = -1
+	}
+	sinkUse := n
+	for _, r := range sinkRefs {
+		if r >= 0 && r < n {
+			lastUse[r] = sinkUse
+		}
+	}
+	for i := n - 1; i >= 0; i-- {
+		if lastUse[i] < 0 {
+			continue
+		}
+		nd := nodes[i]
+		mark := func(u int32) {
+			if u >= 0 && int(u) < i && lastUse[u] < i {
+				lastUse[u] = i
+			}
+		}
+		switch nd.Op {
+		case OpF64ColRef, OpColRef, OpF64Const, OpConstI64, OpParamF64, OpParamI64:
+		case OpI64ToF64, OpF64Neg, OpF64Abs, OpF64Sqrt, OpNot, OpNeg, OpAbs:
+			mark(nd.A)
+		case OpF64Between, OpF64Select, OpBetween, OpSelect:
+			mark(nd.A)
+			mark(nd.B)
+			mark(nd.C)
+		default:
+			mark(nd.A)
+			mark(nd.B)
+		}
+	}
+	return lastUse
+}
+
+// detectARM64F64FMA identifies single-use OpF64Mul nodes feeding OpF64Add
+// (either side -> FMLA.2D: c + a*b) or OpF64Sub (rhs only -> FMLS.2D: c - a*b)
+// under FloatFast. NEVER fuses under FloatStrict or FloatReproducible.
+func detectARM64F64FMA(p *Program, sinkRefs []int) (fmaSkip []bool, fmaMulOf []int, fmaKind []uint8) {
+	if p.FloatMode != FloatFast {
+		return nil, nil, nil
+	}
+	nodes := p.Nodes
+	n := len(nodes)
+	lastUse := computeARM64F64Liveness(p, sinkRefs)
+	uses := make([]int, n)
+	for i, nd := range nodes {
+		if lastUse[i] < 0 {
+			continue
+		}
+		switch nd.Op {
+		case OpF64ColRef, OpColRef, OpF64Const, OpConstI64, OpParamF64, OpParamI64:
+		case OpI64ToF64, OpF64Neg, OpF64Abs, OpF64Sqrt, OpNot, OpNeg, OpAbs:
+			if nd.A >= 0 {
+				uses[nd.A]++
+			}
+		case OpF64Between, OpF64Select, OpBetween, OpSelect:
+			for _, u := range [3]int32{nd.A, nd.B, nd.C} {
+				if u >= 0 {
+					uses[u]++
+				}
+			}
+		default:
+			if nd.A >= 0 {
+				uses[nd.A]++
+			}
+			if nd.B >= 0 {
+				uses[nd.B]++
+			}
+		}
+	}
+	for _, r := range sinkRefs {
+		if r >= 0 && r < n {
+			uses[r]++
+		}
+	}
+	fmaSkip = make([]bool, n)
+	fmaMulOf = make([]int, n)
+	fmaKind = make([]uint8, n)
+	for i := range n {
+		fmaMulOf[i] = -1
+	}
+	for i, nd := range nodes {
+		if lastUse[i] < 0 || (nd.Op != OpF64Add && nd.Op != OpF64Sub) {
+			continue
+		}
+		if nd.Op == OpF64Add {
+			if nd.A >= 0 && nodes[nd.A].Op == OpF64Mul && uses[nd.A] == 1 && !fmaSkip[nd.A] {
+				fmaSkip[nd.A] = true
+				fmaMulOf[i] = int(nd.A)
+				fmaKind[i] = a64FMAAdd
+			} else if nd.B >= 0 && nodes[nd.B].Op == OpF64Mul && uses[nd.B] == 1 && !fmaSkip[nd.B] {
+				fmaSkip[nd.B] = true
+				fmaMulOf[i] = int(nd.B)
+				fmaKind[i] = a64FMAAdd
+			}
+		} else if nd.Op == OpF64Sub {
+			// ARM64 FMLS.2D Vd, Vn, Vm computes Vd - Vn*Vm (i.e. c - a*b), so mul must be rhs (nd.B).
+			if nd.B >= 0 && nodes[nd.B].Op == OpF64Mul && uses[nd.B] == 1 && !fmaSkip[nd.B] {
+				fmaSkip[nd.B] = true
+				fmaMulOf[i] = int(nd.B)
+				fmaKind[i] = a64FMASub
+			}
+		}
+	}
+	return fmaSkip, fmaMulOf, fmaKind
+}
+
+func allocARM64F64Regs(p *Program, poolSize int, sinkRefs []int, fmaSkip []bool, fmaMulOf []int) (nodeSlot []int, lastUse []int, ok bool) {
+	nodes := p.Nodes
+	n := len(nodes)
+	nodeSlot = make([]int, n)
+	lastUse = make([]int, n)
+	for i := range n {
+		nodeSlot[i] = -1
+		lastUse[i] = -1
+	}
+	sinkUse := n
+	for _, r := range sinkRefs {
+		if r >= 0 && r < n {
+			lastUse[r] = sinkUse
+		}
+	}
+	for i := n - 1; i >= 0; i-- {
+		if lastUse[i] < 0 || (fmaSkip != nil && fmaSkip[i]) {
+			continue
+		}
+		nd := nodes[i]
+		mark := func(u int32) {
+			if u >= 0 && int(u) < i && lastUse[u] < i {
+				lastUse[u] = i
+			}
+		}
+		if fmaMulOf != nil && fmaMulOf[i] >= 0 {
+			mi := fmaMulOf[i]
+			mn := nodes[mi]
+			mark(mn.A)
+			mark(mn.B)
+			if int(nd.B) == mi {
+				mark(nd.A)
+			} else {
+				mark(nd.B)
+			}
+			continue
+		}
+		switch nd.Op {
+		case OpF64ColRef, OpColRef, OpF64Const, OpConstI64, OpParamF64, OpParamI64:
+		case OpI64ToF64, OpF64Neg, OpF64Abs, OpF64Sqrt, OpNot, OpNeg, OpAbs:
+			mark(nd.A)
+		case OpF64Between, OpF64Select, OpBetween, OpSelect:
+			mark(nd.A)
+			mark(nd.B)
+			mark(nd.C)
+		default:
+			mark(nd.A)
+			mark(nd.B)
+		}
+	}
+	freeMask := uint32((uint64(1) << uint(poolSize)) - 1)
+	allocReg := func() int {
+		for r := range poolSize {
+			if (freeMask & (1 << uint(r))) != 0 {
+				freeMask &^= 1 << uint(r)
+				return r
+			}
+		}
+		return -1
+	}
+	isPinned := func(op Op) bool {
+		return op == OpF64Const || op == OpConstI64 || op == OpParamF64 || op == OpParamI64
+	}
+	for i, nd := range nodes {
+		if lastUse[i] >= 0 && isPinned(nd.Op) {
+			r := allocReg()
+			if r < 0 {
+				return nil, nil, false
+			}
+			nodeSlot[i] = r
+			lastUse[i] = sinkUse + 1
+		}
+	}
+	tryFree := func(i int, u int32) {
+		if u >= 0 && int(u) < i && !isPinned(nodes[u].Op) && lastUse[u] == i && nodeSlot[u] >= 0 {
+			freeMask |= 1 << uint(nodeSlot[u])
+		}
+	}
+	for i := range n {
+		if lastUse[i] < 0 || isPinned(nodes[i].Op) || (fmaSkip != nil && fmaSkip[i]) {
+			continue
+		}
+		nd := nodes[i]
+		freeAfter := nd.Op == OpF64Between || nd.Op == OpBetween || nd.Op == OpF64Min2 || nd.Op == OpF64Max2 || nd.Op == OpF64Select || nd.Op == OpSelect
+		if fmaMulOf != nil && fmaMulOf[i] >= 0 {
+			mi := fmaMulOf[i]
+			mn := nodes[mi]
+			tryFree(i, mn.A)
+			tryFree(i, mn.B)
+			if int(nd.B) == mi {
+				tryFree(i, nd.A)
+			} else {
+				tryFree(i, nd.B)
+			}
+		} else if !freeAfter {
+			switch nd.Op {
+			case OpF64ColRef, OpColRef, OpF64Const, OpConstI64, OpParamF64, OpParamI64:
+			case OpI64ToF64, OpF64Neg, OpF64Abs, OpF64Sqrt, OpNot, OpNeg, OpAbs:
+				tryFree(i, nd.A)
+			default:
+				tryFree(i, nd.A)
+				tryFree(i, nd.B)
+			}
+		}
+		r := allocReg()
+		if r < 0 {
+			return nil, nil, false
+		}
+		nodeSlot[i] = r
+		if freeAfter && (fmaMulOf == nil || fmaMulOf[i] < 0) {
+			tryFree(i, nd.A)
+			tryFree(i, nd.B)
+			tryFree(i, nd.C)
+		}
+	}
+	return nodeSlot, lastUse, true
+}
+
+func (vp *VerifiedProgram) planARM64F64NEON() (nodeSlot []int, lastUse []int, fmaSkip []bool, fmaMulOf []int, fmaKind []uint8, poolSize int, reason string) {
 	if vp == nil {
-		return "nil program"
+		return nil, nil, nil, nil, nil, 0, "nil program"
 	}
 	p := &vp.Program
-	needsScr := false
 	for _, n := range p.Nodes {
 		if !isARM64F64NEONOp(n.Op) {
 			if om, ok := LookupOpMeta(n.Op); ok {
-				return fmt.Sprintf("unsupported float64 SIMD op %s", om.Name)
+				return nil, nil, nil, nil, nil, 0, fmt.Sprintf("unsupported float64 SIMD op %s", om.Name)
 			}
-			return fmt.Sprintf("unsupported float64 SIMD op %d", n.Op)
-		}
-		switch n.Op {
-		case OpF64Min2, OpF64Max2, OpF64Between:
-			needsScr = true
+			return nil, nil, nil, nil, nil, 0, fmt.Sprintf("unsupported float64 SIMD op %d", n.Op)
 		}
 	}
 	switch p.Sink {
-	case SinkSumF64, SinkCount:
-		if len(p.Nodes) > 21 {
-			return fmt.Sprintf("node count %d exceeds 21 float64 NEON registers", len(p.Nodes))
-		}
+	case SinkCount, SinkFilterBitmask:
+		poolSize = 30 // V0..V29; V30=vScr, V31=vCnt
+	case SinkSumF64:
+		poolSize = 29 // V0..V28; V29=vScr, V30=vSum, V31=vCnt
 	case SinkProjectF64:
 		if p.FilterNode >= 0 {
-			return "ProjectF64 with FilterNode is not SIMD-eligible"
+			return nil, nil, nil, nil, nil, 0, "ProjectF64 with FilterNode is not SIMD-eligible"
 		}
-		limit := 24
-		if needsScr {
-			limit = 23
-		}
-		if len(p.Nodes) > limit {
-			return fmt.Sprintf("node count %d exceeds %d float64 NEON registers", len(p.Nodes), limit)
-		}
+		poolSize = 31 // V0..V30; V31=vScr
 	case SinkFilterIndices:
-		limit := 24
-		if needsScr {
-			limit = 23
-		}
-		if len(p.Nodes) > limit {
-			return fmt.Sprintf("node count %d exceeds %d float64 NEON registers", len(p.Nodes), limit)
-		}
-	case SinkFilterBitmask:
-		if len(p.Nodes) > 22 {
-			return fmt.Sprintf("node count %d exceeds 22 float64 NEON registers", len(p.Nodes))
-		}
+		poolSize = 31 // V0..V30; V31=vScr
 	case SinkMinMaxSumCountF64:
-		limit := 16
-		if p.FilterNode >= 0 {
-			limit = 15
-		}
-		if len(p.Nodes) > limit {
-			return fmt.Sprintf("node count %d exceeds %d float64 NEON MinMaxSumCount registers", len(p.Nodes), limit)
-		}
+		poolSize = 23 // V0..V22; V23=vPrevF, V24=vPrevV, V25=vBad, V26=vNegZ, V27=vScr, V28=vMax, V29=vMin, V30=vSum, V31=vCnt
 	default:
 		if sm, ok := LookupSinkMeta(p.Sink); ok {
-			return fmt.Sprintf("unsupported float64 SIMD sink %s", sm.Name)
+			return nil, nil, nil, nil, nil, 0, fmt.Sprintf("unsupported float64 SIMD sink %s", sm.Name)
 		}
-		return fmt.Sprintf("unsupported float64 SIMD sink %d", p.Sink)
+		return nil, nil, nil, nil, nil, 0, fmt.Sprintf("unsupported float64 SIMD sink %d", p.Sink)
 	}
-	return ""
+	var sinkRefs []int
+	if p.FilterNode >= 0 {
+		sinkRefs = append(sinkRefs, p.FilterNode)
+	}
+	if p.Sink == SinkSumF64 || p.Sink == SinkMinMaxSumCountF64 || p.Sink == SinkProjectF64 {
+		sinkRefs = append(sinkRefs, p.ValueNode)
+	}
+	fmaSkip, fmaMulOf, fmaKind = detectARM64F64FMA(p, sinkRefs)
+	var ok bool
+	nodeSlot, lastUse, ok = allocARM64F64Regs(p, poolSize, sinkRefs, fmaSkip, fmaMulOf)
+	if !ok {
+		return nil, nil, nil, nil, nil, 0, fmt.Sprintf("live values exceed %d float64 NEON registers", poolSize)
+	}
+	return nodeSlot, lastUse, fmaSkip, fmaMulOf, fmaKind, poolSize, ""
+}
+
+func (vp *VerifiedProgram) checkARM64F64NEON() string {
+	_, _, _, _, _, _, reason := vp.planARM64F64NEON()
+	return reason
 }
 
 // EligibleForARM64F64NEON reports whether vp can execute on the 2-wide float64
-// NEON fast path (caller-saved V0..V7, V16..V31; zero spills).
+// NEON fast path (all 32 vector registers V0..V31; zero spills).
 func (vp *VerifiedProgram) EligibleForARM64F64NEON() bool {
 	return vp.checkARM64F64NEON() == ""
 }
@@ -205,20 +432,22 @@ func (a *a64Asm) emitF64NEONColHoist(vp *VerifiedProgram) [MaxCols]int8 {
 	for c := range colReg {
 		colReg[c] = -1
 	}
-	nextColGPR := uint32(8)
+	nextIdx := 0
 	for c := range p.NumCols {
 		bit := uint32(1) << uint(c)
 		if (vp.F64ColMask & bit) != 0 {
-			if nextColGPR < 16 {
-				colReg[c] = int8(nextColGPR)
-				a.ldrOff(nextColGPR, a64Args, offF64Cols+uint32(c)*8)
-				nextColGPR++
+			if nextIdx < len(a64ColGPRPool) {
+				r := a64ColGPRPool[nextIdx]
+				colReg[c] = int8(r)
+				a.ldrOff(r, a64Args, offF64Cols+uint32(c)*8)
+				nextIdx++
 			}
 		} else if (vp.UsedCol & bit) != 0 {
-			if nextColGPR < 16 {
-				colReg[c] = int8(nextColGPR)
-				a.ldrOff(nextColGPR, a64Args, offCols+uint32(c)*8)
-				nextColGPR++
+			if nextIdx < len(a64ColGPRPool) {
+				r := a64ColGPRPool[nextIdx]
+				colReg[c] = int8(r)
+				a.ldrOff(r, a64Args, offCols+uint32(c)*8)
+				nextIdx++
 			}
 		}
 	}
@@ -226,7 +455,14 @@ func (a *a64Asm) emitF64NEONColHoist(vp *VerifiedProgram) [MaxCols]int8 {
 }
 
 func (a *a64Asm) emitF64NEONConstHoist(nodes []Node, vreg func(int) uint32) {
+	a.emitF64NEONConstHoistLive(nodes, nil, vreg)
+}
+
+func (a *a64Asm) emitF64NEONConstHoistLive(nodes []Node, lastUse []int, vreg func(int) uint32) {
 	for i, n := range nodes {
+		if lastUse != nil && lastUse[i] < 0 {
+			continue
+		}
 		switch n.Op {
 		case OpF64Const, OpConstI64:
 			a.loadImm64(a64TmpA, n.Imm)
@@ -267,10 +503,12 @@ func (a *a64Asm) emitF64NEONUpdateMinMax(vMin, vMax, vVal, vMask, vScr uint32, f
 }
 
 // EmitARM64F64NEON compiles an eligible NOT-NULL float64 program to a 4-row
-// unrolled (2 x 2-wide) ARM64 NEON loop (V0..V7, V16..V31; zero spills) with
-// a scalar tail for trailing 0..3 rows (and exact IEEE-754 NaN / -0.0 handling).
+// unrolled (2 x 2-wide) ARM64 NEON loop (all 32 vector regs V0..V31, liveness
+// register allocation, FMLA.2D/FMLS.2D under FloatFast, FP-domain strict
+// sequential sum, zero spills) with a scalar tail for trailing 0..3 rows.
 func (vp *VerifiedProgram) EmitARM64F64NEON() ([]uint32, []byte, error) {
-	if reason := vp.checkARM64F64NEON(); reason != "" {
+	nodeSlot, lastUse, fmaSkip, fmaMulOf, fmaKind, poolSize, reason := vp.planARM64F64NEON()
+	if reason != "" {
 		return nil, nil, fmt.Errorf("%w: %s", ErrUnsupported, reason)
 	}
 	p := &vp.Program
@@ -306,27 +544,86 @@ func (vp *VerifiedProgram) EmitARM64F64NEON() ([]uint32, []byte, error) {
 		vScr = 30
 	}
 
+	var usedSlots uint32
+	for i, s := range nodeSlot {
+		if lastUse[i] >= 0 && s >= 0 {
+			usedSlots |= 1 << uint(s)
+		}
+	}
+	takeSpare := func() (uint32, bool) {
+		for s := poolSize - 1; s >= 0; s-- {
+			if (usedSlots & (1 << uint(s))) == 0 {
+				usedSlots |= 1 << uint(s)
+				return a64VecPool[s], true
+			}
+		}
+		return 0, false
+	}
+
 	dualMM := false
 	var vMin2, vMax2 uint32
 	if isMM {
-		maxNodes := 16
-		if p.FilterNode >= 0 {
-			maxNodes = 15
+		var freeCnt int
+		for s := range poolSize {
+			if (usedSlots & (1 << uint(s))) == 0 {
+				freeCnt++
+			}
 		}
-		if len(nodes)+2 <= maxNodes {
+		if freeCnt >= 2 {
 			dualMM = true
-			vMin2 = a64VecPool[maxNodes-2]
-			vMax2 = a64VecPool[maxNodes-1]
+			vMin2, _ = takeSpare()
+			vMax2, _ = takeSpare()
 		}
 	}
-
-	vreg := func(idx int) uint32 {
-		return a64VecPool[idx]
-	}
-
 	// Preserve strict left-to-right IEEE-754 summation order unless FloatFast
 	// explicitly permits SIMD lane reassociation.
 	strictSeqSum := isSum && p.FloatMode != FloatFast
+
+	// Reserve dual accumulators for non-strict SinkSumF64 to break loop-carried FADD.2D latency.
+	dualSum := false
+	var vSum2, vCnt2 uint32
+	hasVCnt2 := false
+	if p.Sink == SinkSumF64 && !strictSeqSum {
+		if r, ok := takeSpare(); ok {
+			vSum2 = r
+			dualSum = true
+		}
+		if p.FilterNode >= 0 {
+			if r, ok := takeSpare(); ok {
+				vCnt2 = r
+				hasVCnt2 = true
+			}
+		}
+	}
+	// Reserve one spare register to pair SinkProjectF64 stores into STP Q (32B/inst).
+	var vProj0 uint32
+	useStpProj := false
+	if isProj {
+		if r, ok := takeSpare(); ok {
+			vProj0 = r
+			useStpProj = true
+		}
+	}
+
+	// Wave 4: Predicate-first late materialization plan for SinkSumF64.
+	predNodes, payloadNodes, hasSharedNonConst, useLateMat := splitSIMDPredicatePhases(p)
+	var vPred0 uint32
+	useLateMat4 := false
+	if useLateMat && p.Sink == SinkSumF64 && !hasSharedNonConst {
+		if r, ok := takeSpare(); ok {
+			vPred0 = r
+			useLateMat4 = true
+		}
+	}
+
+	// Wave 4: Branchless SinkFilterIndices compress-store plan (TBL.16B + compressLUT16 + STR Q).
+	useCompressFI := false
+	var fiOutIdxGPR, fiLutPtrGPR, fiPopLUTGPR, fiMaskFGPR uint32
+	var vFIM4, vFIBitMask, vFIRowIdx, vFIFour uint32
+
+	vreg := func(idx int) uint32 {
+		return a64VecPool[nodeSlot[idx]]
+	}
 
 	a.ldrOff(a64Count, a64Args, offRowCount)
 	earlyRet := a.pos()
@@ -342,9 +639,15 @@ func (vp *VerifiedProgram) EmitARM64F64NEON() ([]uint32, []byte, error) {
 	usesVecCnt := p.Sink == SinkCount || isSum || isFilterBitmask
 	if usesVecCnt {
 		a.neonEor16B(vCnt, vCnt, vCnt)
+		if hasVCnt2 {
+			a.neonEor16B(vCnt2, vCnt2, vCnt2)
+		}
 	}
 	if isSum {
 		a.neonEor16B(vSum, vSum, vSum) // +0.0, +0.0
+		if dualSum {
+			a.neonEor16B(vSum2, vSum2, vSum2)
+		}
 	}
 	if isMM {
 		a.loadImm64(a64TmpA, int64(math.Float64bits(math.Inf(1))))
@@ -366,31 +669,140 @@ func (vp *VerifiedProgram) EmitARM64F64NEON() ([]uint32, []byte, error) {
 	a.bCond(a64CondLT, 0)
 
 	colReg := a.emitF64NEONColHoist(vp)
-	a.emitF64NEONConstHoist(nodes, vreg)
+	a.emitF64NEONConstHoistLive(nodes, lastUse, vreg)
 
-	emitF64PairEval := func(rowOff uint32) {
-		for i, n := range nodes {
-			vd := vreg(i)
-			if n.Op == OpF64ColRef || n.Op == OpColRef {
-				if r := colReg[n.Col]; r >= 0 {
-					a.addLSL(a64TmpA, uint32(r), a64Row, 3)
-				} else {
-					off := uint32(offCols)
-					if n.Op == OpF64ColRef {
-						off = uint32(offF64Cols)
+	if isFilterIdx && p.FilterNode >= 0 {
+		var usedGPR uint16
+		for c := range p.NumCols {
+			if colReg[c] >= 0 {
+				for s, gr := range a64ColGPRPool {
+					if gr == uint32(colReg[c]) {
+						usedGPR |= 1 << uint(s)
+						break
 					}
-					a.ldrOff(a64TmpA, a64Args, off+uint32(n.Col)*8)
-					a.addLSL(a64TmpA, a64TmpA, a64Row, 3)
 				}
-				a.ldrQOff(vd, a64TmpA, rowOff*8)
-				continue
 			}
-			a.emitF64NEONNode(i, n, nodes, &colReg, vreg, vScr)
+		}
+		var freeGPRs [4]uint32
+		nFreeGPR := 0
+		for s, gr := range a64ColGPRPool {
+			if usedGPR&(1<<uint(s)) == 0 {
+				freeGPRs[nFreeGPR] = gr
+				nFreeGPR++
+				if nFreeGPR == 4 {
+					break
+				}
+			}
+		}
+		var freeV [4]uint32
+		nFreeV := 0
+		for s := poolSize - 1; s >= 0; s-- {
+			if (usedSlots & (1 << uint(s))) == 0 {
+				freeV[nFreeV] = a64VecPool[s]
+				nFreeV++
+				if nFreeV == 4 {
+					break
+				}
+			}
+		}
+		if nFreeGPR == 4 && nFreeV == 4 {
+			useCompressFI = true
+			fiOutIdxGPR, fiLutPtrGPR, fiPopLUTGPR, fiMaskFGPR = freeGPRs[0], freeGPRs[1], freeGPRs[2], freeGPRs[3]
+			vFIM4, vFIBitMask, vFIRowIdx, vFIFour = freeV[0], freeV[1], freeV[2], freeV[3]
+			a.ldrOff(fiOutIdxGPR, a64Args, offOutIndices)
+			a.ldrOff(fiLutPtrGPR, a64Args, offCompressLUTPtr)
+			a.loadImm64(fiPopLUTGPR, 0x4332322132212110)
+			a.movZ(fiMaskFGPR, 0xF, 0)
+			a.ldrOff(a64TmpC, a64Args, offSpill)
+			a.loadImm64(a64TmpA, int64((uint64(2)<<32)|1))
+			a.strOff(a64TmpA, a64TmpC, 0)
+			a.loadImm64(a64TmpA, int64((uint64(8)<<32)|4))
+			a.strOff(a64TmpA, a64TmpC, 8)
+			a.ldrQOff(vFIBitMask, a64TmpC, 0)
+			a.loadImm64(a64TmpA, int64((uint64(4)<<32)|4))
+			a.strOff(a64TmpA, a64TmpC, 0)
+			a.strOff(a64TmpA, a64TmpC, 8)
+			a.ldrQOff(vFIFour, a64TmpC, 0)
+			a.ldrOff(a64TmpA, a64Args, offRowBase)
+			a.lslImm(a64TmpB, a64TmpA, 32)
+			a.lsrImm(a64TmpB, a64TmpB, 32)
+			a.addImm(a64TmpA, a64TmpA, 1)
+			a.lslImm(a64TmpA, a64TmpA, 32)
+			a.orr(a64TmpB, a64TmpB, a64TmpA)
+			a.strOff(a64TmpB, a64TmpC, 0)
+			a.ldrOff(a64TmpA, a64Args, offRowBase)
+			a.addImm(a64TmpA, a64TmpA, 2)
+			a.lslImm(a64TmpB, a64TmpA, 32)
+			a.lsrImm(a64TmpB, a64TmpB, 32)
+			a.addImm(a64TmpA, a64TmpA, 1)
+			a.lslImm(a64TmpA, a64TmpA, 32)
+			a.orr(a64TmpB, a64TmpB, a64TmpA)
+			a.strOff(a64TmpB, a64TmpC, 8)
+			a.ldrQOff(vFIRowIdx, a64TmpC, 0)
 		}
 	}
 
-	emitSeqSumPair := func(vv, vf uint32, filtered bool) {
+	// Keep strict sequential SUM accumulator resident in FP register D(vSum) across the entire loop!
+	if isSum && strictSeqSum {
 		a.fmovXtoD(vSum, regSum)
+	}
+
+	emitF64NodeAt := func(i int, rowOff uint32) {
+		n := nodes[i]
+		if lastUse[i] < 0 || (fmaSkip != nil && fmaSkip[i]) {
+			return
+		}
+		vd := vreg(i)
+		if fmaMulOf != nil && fmaMulOf[i] >= 0 {
+			mn := nodes[fmaMulOf[i]]
+			va, vb := vreg(int(mn.A)), vreg(int(mn.B))
+			cIdx := int(n.B)
+			if int(n.B) == fmaMulOf[i] {
+				cIdx = int(n.A)
+			}
+			vc := vreg(cIdx)
+			dst := vd
+			if vd != vc && (vd == va || vd == vb) {
+				dst = vScr
+			}
+			if dst != vc {
+				a.neonOrr16B(dst, vc, vc)
+			}
+			if fmaKind[i] == a64FMASub {
+				a.neonFmls2D(dst, va, vb)
+			} else {
+				a.neonFmla2D(dst, va, vb)
+			}
+			if dst != vd {
+				a.neonOrr16B(vd, dst, dst)
+			}
+			return
+		}
+		if n.Op == OpF64ColRef || n.Op == OpColRef {
+			if r := colReg[n.Col]; r >= 0 {
+				a.addLSL(a64TmpA, uint32(r), a64Row, 3)
+			} else {
+				off := uint32(offCols)
+				if n.Op == OpF64ColRef {
+					off = uint32(offF64Cols)
+				}
+				a.ldrOff(a64TmpA, a64Args, off+uint32(n.Col)*8)
+				a.addLSL(a64TmpA, a64TmpA, a64Row, 3)
+			}
+			a.ldrQOff(vd, a64TmpA, rowOff*8)
+			return
+		}
+		a.emitF64NEONNode(i, n, nodes, &colReg, vreg, vScr)
+	}
+
+	emitF64PairEval := func(rowOff uint32) {
+		for i := range nodes {
+			emitF64NodeAt(i, rowOff)
+		}
+	}
+
+	// Pure FP-domain strict sequential summation (zero GPR<->FP domain crossings).
+	emitSeqSumPair := func(vv, vf uint32, filtered bool) {
 		for lane := range uint32(2) {
 			skipL := -1
 			if filtered {
@@ -398,14 +810,16 @@ func (vp *VerifiedProgram) EmitARM64F64NEON() ([]uint32, []byte, error) {
 				skipL = a.pos()
 				a.cbz(a64TmpA, 0)
 			}
-			a.umovD(a64TmpB, vv, lane)
-			a.fmovXtoD(vScr, a64TmpB)
-			a.faddD(vSum, vSum, vScr)
+			if lane == 0 {
+				a.faddD(vSum, vSum, vv)
+			} else {
+				a.dupD(vScr, vv, 1)
+				a.faddD(vSum, vSum, vScr)
+			}
 			if skipL >= 0 {
 				a.patchCBZ(skipL, a64TmpA, a.pos())
 			}
 		}
-		a.fmovDtoX(regSum, vSum)
 	}
 
 	vec4Head := a.pos()
@@ -475,8 +889,17 @@ func (vp *VerifiedProgram) EmitARM64F64NEON() ([]uint32, []byte, error) {
 			emitF64PairEval(rowOff)
 			switch p.Sink {
 			case SinkProjectF64:
-				a.addLSL(a64TmpA, regOutPtr, a64Row, 3)
-				a.strQOff(vreg(p.ValueNode), a64TmpA, rowOff*8)
+				if useStpProj {
+					if rowOff == 0 {
+						a.neonOrr16B(vProj0, vreg(p.ValueNode), vreg(p.ValueNode))
+					} else {
+						a.addLSL(a64TmpA, regOutPtr, a64Row, 3)
+						a.stpQOff(vProj0, vreg(p.ValueNode), a64TmpA, 0)
+					}
+				} else {
+					a.addLSL(a64TmpA, regOutPtr, a64Row, 3)
+					a.strQOff(vreg(p.ValueNode), a64TmpA, rowOff*8)
+				}
 			case SinkFilterBitmask, SinkFilterIndices:
 				if p.FilterNode >= 0 {
 					vf := vreg(p.FilterNode)
@@ -501,15 +924,25 @@ func (vp *VerifiedProgram) EmitARM64F64NEON() ([]uint32, []byte, error) {
 					}
 				}
 			default: // SinkCount, SinkSumF64
+				curSum := vSum
+				curCnt := vCnt
+				if rowOff == 2 {
+					if dualSum {
+						curSum = vSum2
+					}
+					if hasVCnt2 {
+						curCnt = vCnt2
+					}
+				}
 				if p.FilterNode >= 0 {
 					vf := vreg(p.FilterNode)
-					a.neonSub2D(vCnt, vCnt, vf)
+					a.neonSub2D(curCnt, curCnt, vf)
 					if p.Sink == SinkSumF64 {
 						if strictSeqSum {
 							emitSeqSumPair(vreg(p.ValueNode), vf, true)
 						} else {
 							a.neonAnd16B(vScr, vf, vreg(p.ValueNode))
-							a.neonFadd2D(vSum, vSum, vScr)
+							a.neonFadd2D(curSum, curSum, vScr)
 						}
 					}
 				} else {
@@ -518,14 +951,79 @@ func (vp *VerifiedProgram) EmitARM64F64NEON() ([]uint32, []byte, error) {
 						if strictSeqSum {
 							emitSeqSumPair(vreg(p.ValueNode), 0, false)
 						} else {
-							a.neonFadd2D(vSum, vSum, vreg(p.ValueNode))
+							a.neonFadd2D(curSum, curSum, vreg(p.ValueNode))
 						}
 					}
 				}
 			}
 		}
-		emitPair(0)
-		emitPair(2)
+		if useCompressFI {
+			emitF64PairEval(0)
+			a.neonOrr16B(vFIM4, vreg(p.FilterNode), vreg(p.FilterNode))
+			emitF64PairEval(2)
+			vf1 := vreg(p.FilterNode)
+			a.neonUzp14S(vFIM4, vFIM4, vf1)
+			a.neonAnd16B(vFIM4, vFIM4, vFIBitMask)
+			a.neonAddv4S(vFIM4, vFIM4)
+			a.umovW(regNibble, vFIM4, 0)
+			skipStore := a.pos()
+			a.cbz(regNibble, 0)
+			a.ldrQIdx16(vFIM4, fiLutPtrGPR, regNibble)
+			a.neonTbl16B(vFIM4, vFIRowIdx, vFIM4)
+			a.addLSL(a64TmpA, fiOutIdxGPR, regCnt, 2)
+			a.strQOff(vFIM4, a64TmpA, 0)
+			a.lslImm(a64TmpA, regNibble, 2)
+			a.lsrv(a64TmpA, fiPopLUTGPR, a64TmpA)
+			a.and(a64TmpA, a64TmpA, fiMaskFGPR)
+			a.add(regCnt, regCnt, a64TmpA)
+			a.patchCBZ(skipStore, regNibble, a.pos())
+			a.neonAdd4S(vFIRowIdx, vFIRowIdx, vFIFour)
+		} else if useLateMat4 {
+			for _, i := range predNodes {
+				emitF64NodeAt(i, 0)
+			}
+			vf := vreg(p.FilterNode)
+			a.neonOrr16B(vPred0, vf, vf)
+			for _, i := range predNodes {
+				emitF64NodeAt(i, 2)
+			}
+			a.neonOrr16B(vScr, vPred0, vf)
+			a.neonUmaxv4S(vScr, vScr)
+			a.umovW(a64TmpA, vScr, 0)
+			skipPayload := a.pos()
+			a.cbz(a64TmpA, 0)
+			for _, i := range payloadNodes {
+				emitF64NodeAt(i, 0)
+			}
+			a.neonSub2D(vCnt, vCnt, vPred0)
+			if strictSeqSum {
+				emitSeqSumPair(vreg(p.ValueNode), vPred0, true)
+			} else {
+				a.neonAnd16B(vScr, vPred0, vreg(p.ValueNode))
+				a.neonFadd2D(vSum, vSum, vScr)
+			}
+			for _, i := range payloadNodes {
+				emitF64NodeAt(i, 2)
+			}
+			curSum, curCnt := vSum, vCnt
+			if dualSum {
+				curSum = vSum2
+			}
+			if hasVCnt2 {
+				curCnt = vCnt2
+			}
+			a.neonSub2D(curCnt, curCnt, vf)
+			if strictSeqSum {
+				emitSeqSumPair(vreg(p.ValueNode), vf, true)
+			} else {
+				a.neonAnd16B(vScr, vf, vreg(p.ValueNode))
+				a.neonFadd2D(curSum, curSum, vScr)
+			}
+			a.patchCBZ(skipPayload, a64TmpA, a.pos())
+		} else {
+			emitPair(0)
+			emitPair(2)
+		}
 
 		if isFilterBitmask {
 			skipZero := -1
@@ -543,7 +1041,7 @@ func (vp *VerifiedProgram) EmitARM64F64NEON() ([]uint32, []byte, error) {
 			if skipZero >= 0 {
 				a.patchCBZ(skipZero, regNibble, a.pos())
 			}
-		} else if isFilterIdx {
+		} else if isFilterIdx && !useCompressFI {
 			skipEmit := -1
 			if p.FilterNode >= 0 {
 				skipEmit = a.pos()
@@ -584,18 +1082,25 @@ func (vp *VerifiedProgram) EmitARM64F64NEON() ([]uint32, []byte, error) {
 		a.patchCBNZ(bail2, a64TmpA, flushVec)
 	}
 
+	if isSum && strictSeqSum {
+		a.fmovDtoX(regSum, vSum)
+	}
 	if usesVecCnt {
+		if hasVCnt2 {
+			a.neonAdd2D(vCnt, vCnt, vCnt2)
+		}
 		a.umovD(a64TmpA, vCnt, 0)
 		a.umovD(a64TmpB, vCnt, 1)
 		a.add(a64TmpA, a64TmpA, a64TmpB)
 		a.add(regCnt, regCnt, a64TmpA)
 		if isSum && !strictSeqSum {
+			if dualSum {
+				a.neonFadd2D(vSum, vSum, vSum2)
+			}
+			// Pure FP-domain horizontal sum (zero GPR<->FP crossings).
 			a.fmovXtoD(vScr, regSum)
-			a.umovD(a64TmpB, vSum, 0)
-			a.fmovXtoD(vCnt, a64TmpB)
-			a.faddD(vScr, vScr, vCnt)
-			a.umovD(a64TmpB, vSum, 1)
-			a.fmovXtoD(vCnt, a64TmpB)
+			a.faddD(vScr, vScr, vSum)
+			a.dupD(vCnt, vSum, 1)
 			a.faddD(vScr, vScr, vCnt)
 			a.fmovDtoX(regSum, vScr)
 		}
@@ -843,11 +1348,11 @@ func (vp *VerifiedProgram) EmitARM64F64MultiAggNEON() ([]uint32, []byte, error) 
 		vNegZ uint32 = 29 // [21] (only if hasF64MinMax)
 		vBad  uint32 = 28 // [20] (only if hasF64MinMax)
 	)
-	baseAvail := 22
+	baseAvail := 30
 	if hasF64MinMax {
-		baseAvail = 20
+		baseAvail = 28
 	} else if strictSeqSum {
-		baseAvail = 21
+		baseAvail = 29
 	}
 	unroll4 := true
 	dual := false
@@ -859,11 +1364,11 @@ func (vp *VerifiedProgram) EmitARM64F64MultiAggNEON() ([]uint32, []byte, error) 
 			unroll4 = false
 			dual = false
 		} else {
-			return nil, nil, fmt.Errorf("%w: float64 multi-agg exceeds 24 NEON registers", ErrUnsupported)
+			return nil, nil, fmt.Errorf("%w: float64 multi-agg exceeds 32 NEON registers", ErrUnsupported)
 		}
 	} else {
 		if len(nodes)+activeAggs > baseAvail {
-			return nil, nil, fmt.Errorf("%w: float64 multi-agg exceeds 24 NEON registers", ErrUnsupported)
+			return nil, nil, fmt.Errorf("%w: float64 multi-agg exceeds 32 NEON registers", ErrUnsupported)
 		}
 		unroll4 = true
 		dual = len(nodes)+2*activeAggs <= baseAvail

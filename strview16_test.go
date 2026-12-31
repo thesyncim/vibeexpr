@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math"
 	"math/rand"
+	"reflect"
 	"testing"
 )
 
@@ -699,9 +700,9 @@ func TestStrView16ArenaAndDescriptor(t *testing.T) {
 			t.Fatalf("ViewBytes mismatch for len=%d: ok=%v got=%q", len(s), ok, got)
 		}
 		if len(s) <= 12 {
-			v2 := MakeStringView16Inline([]byte(s))
+			v2 := MakeInlineStringView16([]byte(s))
 			if v2 != v {
-				t.Fatalf("MakeStringView16Inline mismatch for %q", s)
+				t.Fatalf("MakeInlineStringView16 mismatch for %q", s)
 			}
 		}
 	}
@@ -803,7 +804,7 @@ func TestStrView16ZeroArenaDereference(t *testing.T) {
 	inlineStrings := []string{"", "a", "a\x00", "abcd", "abcde", "abcdefghijkl"}
 	inlineCol := make([]StringView16, len(inlineStrings))
 	for i, s := range inlineStrings {
-		inlineCol[i] = MakeStringView16Inline([]byte(s))
+		inlineCol[i] = MakeInlineStringView16([]byte(s))
 	}
 	for _, op := range ops {
 		for _, tgt := range [][]byte{[]byte(""), []byte("abcd"), []byte("abcdefghijkl"), []byte("abcdefghijklm")} {
@@ -1087,11 +1088,11 @@ func TestStrView16AMD64VerifierRejectsAdversarial(t *testing.T) {
 	mustReject("call_rel32", []byte{0xE8, 0, 0, 0, 0, 0xC3})
 	mustReject("vex_prefix", []byte{0xC5, 0xF8, 0x77, 0xC3})
 
-	// Write forbidden registers (RBX, RBP, R14, RDI).
+	// Write forbidden registers (RBP, R14, RDI).
 	var a x64Asm
-	a.movImm64(3, 0) // RBX
+	a.movImm64(5, 0) // RBP
 	a.emit(0xC3)
-	mustReject("write_rbx", a.b)
+	mustReject("write_rbp", a.b)
 
 	a = x64Asm{}
 	a.movImm64(14, 0) // R14 (g)
@@ -1179,4 +1180,54 @@ func TestStrView16AMD64VerifierRejectsAdversarial(t *testing.T) {
 	a.patchRel32(j, len(a.b))
 	a.emit(0xC3)
 	mustReject("unreachable_mem", a.b)
+}
+
+func TestBuildStrProbeTableIntoParityAndZeroAlloc(t *testing.T) {
+	strs := []string{
+		"", "a", "paid", "123456789012", // inline <= 12 B
+		"1234567890123",                        // 13 B arena
+		"550e8400-e29b-41d4-a716-446655440000", // 36 B UUID
+		"paid",                                 // duplicate inline
+		"550e8400-e29b-41d4-a716-446655440000", // duplicate arena
+		"shipped_express_international_priority",
+	}
+	bs := make([][]byte, len(strs))
+	for i, s := range strs {
+		bs[i] = []byte(s)
+	}
+	want := BuildStrProbeTable(bs)
+
+	var gotB, gotS StrProbeTable
+	BuildStrProbeTableInto(&gotB, bs)
+	BuildStrProbeTableStringsInto(&gotS, strs)
+	if !reflect.DeepEqual(gotB, want) {
+		t.Fatalf("BuildStrProbeTableInto mismatch:\ngot:  %+v\nwant: %+v", gotB, want)
+	}
+	if !reflect.DeepEqual(gotS, want) {
+		t.Fatalf("BuildStrProbeTableStringsInto mismatch:\ngot:  %+v\nwant: %+v", gotS, want)
+	}
+
+	// Empty input resets lengths without nil-ing capacity.
+	BuildStrProbeTableInto(&gotB, nil)
+	BuildStrProbeTableStringsInto(&gotS, nil)
+	if len(gotB.Keys) != 0 || len(gotB.Arena) != 0 || len(gotB.Occupied) != 0 {
+		t.Fatalf("BuildStrProbeTableInto(nil) not empty: %+v", gotB)
+	}
+	if len(gotS.Keys) != 0 || len(gotS.Arena) != 0 || len(gotS.Occupied) != 0 {
+		t.Fatalf("BuildStrProbeTableStringsInto(nil) not empty: %+v", gotS)
+	}
+
+	// Warm rebuild must allocate 0 B/op.
+	BuildStrProbeTableInto(&gotB, bs)
+	BuildStrProbeTableStringsInto(&gotS, strs)
+	if allocs := testing.AllocsPerRun(100, func() {
+		BuildStrProbeTableInto(&gotB, bs)
+	}); allocs != 0 {
+		t.Fatalf("BuildStrProbeTableInto warm allocs = %.2f, want 0", allocs)
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		BuildStrProbeTableStringsInto(&gotS, strs)
+	}); allocs != 0 {
+		t.Fatalf("BuildStrProbeTableStringsInto warm allocs = %.2f, want 0", allocs)
+	}
 }

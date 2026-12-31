@@ -48,7 +48,7 @@ func TestAMD64SOTAVerifierNegative(t *testing.T) {
 			t.Fatalf("valid VPANDN rejected: %v", err)
 		}
 	}
-	// VPANDN with YMM8 in dst, vvvv, rm
+	// VPANDN with YMM8..YMM15 is now permitted (callee-saved regs preserved by callJITCode).
 	for _, tc := range []struct {
 		name      string
 		d, vn, rm uint8
@@ -63,7 +63,9 @@ func TestAMD64SOTAVerifierNegative(t *testing.T) {
 		a.emit(0xDF, modrm(3, tc.d, tc.rm))
 		a.vzeroupper()
 		a.emit(0xC3)
-		mustReject(tc.name, VerifyAMD64Code, a.b)
+		if err := VerifyAMD64Code(a.b); err != nil {
+			t.Fatalf("%s unexpectedly rejected: %v", tc.name, err)
+		}
 	}
 
 	// Valid VPSLLQ ymm2, ymm3, 17
@@ -76,14 +78,12 @@ func TestAMD64SOTAVerifierNegative(t *testing.T) {
 			t.Fatalf("valid VPSLLQ rejected: %v", err)
 		}
 	}
-	// VPSLLQ invalid encodings
+	// VPSLLQ invalid encodings (YMM8..15 are now allowed)
 	for _, tc := range []struct {
 		name         string
 		dst, rm, ext uint8
 		imm          uint8
 	}{
-		{"vpsllq_dst_ymm8", 8, 1, 6, 3},
-		{"vpsllq_rm_ymm8", 1, 8, 6, 3},
 		{"vpsllq_ext_0", 1, 2, 0, 3},
 		{"vpsllq_ext_3", 1, 2, 3, 3},
 		{"vpsllq_ext_7", 1, 2, 7, 3},
@@ -161,7 +161,7 @@ func TestAMD64SOTAVerifierNegative(t *testing.T) {
 	{
 		var a x64Asm
 		a.loadDisp32(x64R9, x64RDI, offHashKeysPtr)
-		a.emit(rex(0, 0, 12, x64R9), 0x0F, 0x18, modrm(0, 1, 4), (3<<6)|((12&7)<<3)|(x64R9&7))
+		a.emit(rex(0, 0, 14, x64R9), 0x0F, 0x18, modrm(0, 1, 4), (3<<6)|((14&7)<<3)|(x64R9&7))
 		a.emit(0xC3)
 		mustReject("prefetcht0_forbidden_idx", VerifyAMD64HashCode, a.b)
 	}
@@ -541,10 +541,20 @@ func TestAMD64AVX2NullableParityAnd3VL(t *testing.T) {
 		}
 	}
 	{
-		vp := mustBuildVP(t, 5, func(b *Builder) (SinkKind, int32, int32) {
-			c0, c1, c2, c3, c4 := b.Col(0), b.Col(1), b.Col(2), b.Col(3), b.Col(4)
-			sum := b.Binary(OpAdd, b.Binary(OpAdd, c0, c1), b.Binary(OpAdd, c2, b.Binary(OpAdd, c3, c4)))
-			return SinkSumI64, -1, sum
+		vp := mustBuildVP(t, 12, func(b *Builder) (SinkKind, int32, int32) {
+			var cols [12]int32
+			for i := range cols {
+				cols[i] = b.Col(uint8(i))
+			}
+			// Keep all 12 nullable columns (24 live value+null YMMs) simultaneously live before combining.
+			var p [6]int32
+			for i := range 6 {
+				p[i] = b.Binary(OpAdd, cols[2*i], cols[2*i+1])
+			}
+			s0 := b.Binary(OpAdd, p[0], p[1])
+			s1 := b.Binary(OpAdd, p[2], p[3])
+			s2 := b.Binary(OpAdd, p[4], p[5])
+			return SinkSumI64, -1, b.Binary(OpAdd, b.Binary(OpAdd, s0, s1), s2)
 		})
 		if _, err := vp.EmitAMD64AVX2Nullable(); !errors.Is(err, ErrUnsupported) || err.Error() == ErrUnsupported.Error() {
 			t.Fatalf("expected descriptive ErrUnsupported for register exhaustion, got %v", err)

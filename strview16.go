@@ -63,20 +63,6 @@ func encodeStringView16PrefixTailString(s string) (prefix uint32, tail uint64) {
 	return prefix, tail
 }
 
-// MakeStringView16Inline constructs an inline StringView16 for b.
-// Panics if len(b) > StringView16MaxInline (12).
-func MakeStringView16Inline(b []byte) StringView16 {
-	if len(b) > StringView16MaxInline {
-		panic(fmt.Sprintf("exprjit: inline StringView16 length %d exceeds %d", len(b), StringView16MaxInline))
-	}
-	prefix, tail := encodeStringView16PrefixTail(b)
-	return StringView16{
-		Len:    uint32(len(b)),
-		Prefix: prefix,
-		Tail:   tail,
-	}
-}
-
 // StringArena is a zero-GC flat byte arena backing out-of-line StringView16
 // descriptors (strings longer than 12 bytes).
 type StringArena struct {
@@ -87,7 +73,7 @@ type StringArena struct {
 // len(b) > 12.
 func (a *StringArena) Append(b []byte) StringView16 {
 	if len(b) <= StringView16MaxInline {
-		return MakeStringView16Inline(b)
+		return MakeInlineStringView16(b)
 	}
 	off := uint64(len(a.buf))
 	a.buf = append(a.buf, b...)

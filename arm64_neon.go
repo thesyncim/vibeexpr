@@ -13,12 +13,21 @@ import (
 // ADD.2D, SUB.2D, CMEQ.2D, CMGT.2D, CMGE.2D, CMHS.2D, AND.16B, ORR.16B,
 // EOR.16B, BSL.16B, and finishes any trailing 0..3 rows with a scalar tail.
 
-// a64VecPool lists the 24 caller-saved ARM64 NEON registers in allocation order.
+// a64VecPool lists all 32 ARM64 NEON registers in allocation order.
+// Callee-saved V8..V15 are preserved by callJITCode (call_arm64*.s).
 // Fixed sink accumulators reserve from the top of the pool (V28..V31).
-var a64VecPool = [24]uint32{
+var a64VecPool = [32]uint32{
 	0, 1, 2, 3, 4, 5, 6, 7,
+	8, 9, 10, 11, 12, 13, 14, 15,
 	16, 17, 18, 19, 20, 21, 22, 23,
 	24, 25, 26, 27, 28, 29, 30, 31,
+}
+
+// a64ColGPRPool lists the 16 GPRs available for hoisted column base pointers
+// and scalar-hoisted constants (X19..X26 are saved by call_arm64*.s).
+var a64ColGPRPool = [16]uint32{
+	8, 9, 10, 11, 12, 13, 14, 15,
+	19, 20, 21, 22, 23, 24, 25, 26,
 }
 
 func (a *a64Asm) ldrQOff(vd, rn, byteOff uint32) {
@@ -28,6 +37,111 @@ func (a *a64Asm) ldrQOff(vd, rn, byteOff uint32) {
 func (a *a64Asm) strQOff(vd, rn, byteOff uint32) {
 	imm := a.checkScaledOff("strQOff", byteOff, 4)
 	a.emit(0x3D800000 | (imm << 10) | ((rn & 31) << 5) | (vd & 31))
+}
+func (a *a64Asm) ldpQOff(vt1, vt2, rn uint32, byteOff int32) {
+	if byteOff%16 != 0 || byteOff < -1024 || byteOff > 1008 {
+		a.setErr(fmt.Errorf("%w: ldpQOff offset %d out of range", ErrVerifyRejected, byteOff))
+		return
+	}
+	imm7 := uint32((byteOff / 16) & 0x7F)
+	a.emit(0xAD400000 | (imm7 << 15) | ((vt2 & 31) << 10) | ((rn & 31) << 5) | (vt1 & 31))
+}
+func (a *a64Asm) stpQOff(vt1, vt2, rn uint32, byteOff int32) {
+	if byteOff%16 != 0 || byteOff < -1024 || byteOff > 1008 {
+		a.setErr(fmt.Errorf("%w: stpQOff offset %d out of range", ErrVerifyRejected, byteOff))
+		return
+	}
+	imm7 := uint32((byteOff / 16) & 0x7F)
+	a.emit(0xAD000000 | (imm7 << 15) | ((vt2 & 31) << 10) | ((rn & 31) << 5) | (vt1 & 31))
+}
+func (a *a64Asm) dupD(vd, vn, lane uint32) {
+	op := uint32(0x5E080400)
+	if lane == 1 {
+		op = 0x5E180400
+	}
+	a.emit(op | ((vn & 31) << 5) | (vd & 31))
+}
+func (a *a64Asm) neonFmla2D(vd, vn, vm uint32) {
+	a.emit(0x4E60CC00 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31))
+}
+func (a *a64Asm) neonFmls2D(vd, vn, vm uint32) {
+	a.emit(0x4EE0CC00 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31))
+}
+func (a *a64Asm) neonUmaxv4S(vd, vn uint32) {
+	a.emit(0x6EB0A800 | ((vn & 31) << 5) | (vd & 31))
+}
+func (a *a64Asm) neonAddv4S(vd, vn uint32) {
+	a.emit(0x4EB1B800 | ((vn & 31) << 5) | (vd & 31))
+}
+func (a *a64Asm) neonTbl16B(vd, vn, vm uint32) {
+	a.emit(0x4E000000 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31))
+}
+func (a *a64Asm) neonAdd4S(vd, vn, vm uint32) {
+	a.emit(0x4EA08400 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31))
+}
+func (a *a64Asm) umovW(rd, vn, lane uint32) {
+	imm5 := ((lane & 3) << 3) | 0x4
+	a.emit(0x0E003C00 | (imm5 << 16) | ((vn & 31) << 5) | (rd & 31))
+}
+func (a *a64Asm) ldrQIdx16(vd, rn, rm uint32) {
+	a.emit(0x3CE07800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (vd & 31))
+}
+func (a *a64Asm) ldrQIdx(vd, rn, rm uint32) {
+	a.emit(0x3CE06800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (vd & 31))
+}
+func (a *a64Asm) strQIdx(vd, rn, rm uint32) {
+	a.emit(0x3CA06800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (vd & 31))
+}
+func (a *a64Asm) ldrDIdx(vd, rn, rm uint32) {
+	a.emit(0xFC606800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (vd & 31))
+}
+func (a *a64Asm) neonXtn2S(vd, vn uint32) {
+	a.emit(0x0EA12800 | ((vn & 31) << 5) | (vd & 31))
+}
+func (a *a64Asm) neonSmull2D(vd, vn, vm uint32) {
+	a.emit(0x0EA0C000 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31))
+}
+func (a *a64Asm) neonSadalp2D(vd, vn uint32) {
+	a.emit(0x4EA06800 | ((vn & 31) << 5) | (vd & 31))
+}
+func (a *a64Asm) neonUadalp2D(vd, vn uint32) {
+	a.emit(0x6EA06800 | ((vn & 31) << 5) | (vd & 31))
+}
+func (a *a64Asm) neonUshll8H(vd, vn uint32) {
+	a.emit(0x2F08A400 | ((vn & 31) << 5) | (vd & 31))
+}
+func (a *a64Asm) neonUshll4S(vd, vn uint32) {
+	a.emit(0x2F10A400 | ((vn & 31) << 5) | (vd & 31))
+}
+func (a *a64Asm) neonUshll24S(vd, vn uint32) {
+	a.emit(0x6F10A400 | ((vn & 31) << 5) | (vd & 31))
+}
+func (a *a64Asm) neonSshll4S(vd, vn uint32) {
+	a.emit(0x0F10A400 | ((vn & 31) << 5) | (vd & 31))
+}
+func (a *a64Asm) neonSmin4S(vd, vn, vm uint32) {
+	a.emit(0x4EA06C00 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31))
+}
+func (a *a64Asm) neonSmax4S(vd, vn, vm uint32) {
+	a.emit(0x4EA06400 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31))
+}
+func (a *a64Asm) neonSub4S(vd, vn, vm uint32) {
+	a.emit(0x6EA08400 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31))
+}
+func (a *a64Asm) neonMul4S(vd, vn, vm uint32) {
+	a.emit(0x4EA09C00 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31))
+}
+func (a *a64Asm) neonCmeq4S(vd, vn, vm uint32) {
+	a.emit(0x6EA08C00 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31))
+}
+func (a *a64Asm) neonCmgt4S(vd, vn, vm uint32) {
+	a.emit(0x4EA03400 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31))
+}
+func (a *a64Asm) neonCmge4S(vd, vn, vm uint32) {
+	a.emit(0x4EA03C00 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31))
+}
+func (a *a64Asm) neonDup4SW(vd, rn uint32) {
+	a.emit(0x4E040C00 | ((rn & 31) << 5) | (vd & 31))
 }
 func (a *a64Asm) dup2D(vd, rn uint32) {
 	a.emit(0x4E080C00 | ((rn & 31) << 5) | (vd & 31))
@@ -399,18 +513,18 @@ func (vp *VerifiedProgram) planARM64NEON() (*neonPlan, string) {
 	poolSize := 0
 	switch p.Sink {
 	case SinkCount, SinkFilterBitmask:
-		poolSize = 23 // a64VecPool[0..22]; [23]=V31 (vCnt)
+		poolSize = 31 // a64VecPool[0..30]; [31]=V31 (vCnt)
 	case SinkSumI64:
-		poolSize = 22 // a64VecPool[0..21]; [22]=V30 (vSum), [23]=V31 (vCnt)
+		poolSize = 30 // a64VecPool[0..29]; [30]=V30 (vSum), [31]=V31 (vCnt)
 	case SinkMinMaxSumCount:
-		poolSize = 20 // a64VecPool[0..19]; [20]=V28 (vMax), [21]=V29 (vMin), [22]=V30 (vSum), [23]=V31 (vCnt)
+		poolSize = 28 // a64VecPool[0..27]; [28]=V28 (vMax), [29]=V29 (vMin), [30]=V30 (vSum), [31]=V31 (vCnt)
 	case SinkFilterIndices:
-		poolSize = 24 // a64VecPool[0..23]; no vector accumulators needed
+		poolSize = 32 // a64VecPool[0..31]; no vector accumulators needed
 	case SinkProjectI64:
 		if p.FilterNode >= 0 {
 			return nil, "ProjectI64 with FilterNode is not SIMD-eligible"
 		}
-		poolSize = 24 // a64VecPool[0..23]; no vector accumulators needed
+		poolSize = 32 // a64VecPool[0..31]; no vector accumulators needed
 	default:
 		sm, ok := LookupSinkMeta(p.Sink)
 		if ok {
@@ -736,13 +850,13 @@ func (vp *VerifiedProgram) planARM64NEON() (*neonPlan, string) {
 	}
 	var nextColGPR uint8
 	for c := range p.NumCols {
-		if usedCols[c] && nextColGPR < 8 {
-			colReg[c] = int8(8 + nextColGPR)
+		if usedCols[c] && int(nextColGPR) < len(a64ColGPRPool) {
+			colReg[c] = int8(a64ColGPRPool[nextColGPR])
 			nextColGPR++
 		}
 	}
 	var freeScalarRegs []int8
-	for r := nextColGPR; r < 8; r++ {
+	for r := int(nextColGPR); r < len(a64ColGPRPool); r++ {
 		freeScalarRegs = append(freeScalarRegs, int8(r))
 	}
 
@@ -864,11 +978,11 @@ func (vp *VerifiedProgram) planARM64NEON() (*neonPlan, string) {
 			constScrA[i] = -1
 			constScrB[i] = -1
 		}
-		var owner [24]int
+		var owner [32]int
 		for r := range owner {
 			owner[r] = -1
 		}
-		freeMask := uint32((1 << uint(workPoolSize)) - 1)
+		freeMask := uint32((uint64(1) << uint(workPoolSize)) - 1)
 		takeFree := func() int {
 			for r := range workPoolSize {
 				if freeMask&(1<<uint(r)) != 0 {
@@ -1193,8 +1307,8 @@ func (vp *VerifiedProgram) planARM64NEON() (*neonPlan, string) {
 }
 
 // EligibleForARM64NEON reports whether vp can be compiled to the pure-register
-// 2-wide ARM64 NEON fast loop (caller-saved V0..V7, V16..V31; zero spills).
-func EligibleForARM64NEON(vp *VerifiedProgram) bool {
+// 2-wide ARM64 NEON fast loop.
+func (vp *VerifiedProgram) EligibleForARM64NEON() bool {
 	_, reason := vp.planARM64NEON()
 	return reason == ""
 }
@@ -1209,6 +1323,7 @@ func (vp *VerifiedProgram) EmitARM64NEON() ([]uint32, []byte, error) {
 	}
 	p := &vp.Program
 	nodes := p.Nodes
+	ivs, hasIv := computeNodeIntervals(p)
 	var a a64Asm
 
 	// Register plan:
@@ -1278,11 +1393,19 @@ func (vp *VerifiedProgram) EmitARM64NEON() ([]uint32, []byte, error) {
 	skipVec4 := a.pos()
 	a.bCond(a64CondLT, 0)
 
-	// Track which X8..X15 regs are used by columns or scalar-hoisted constants.
-	var usedGPR uint8
+	// Track which a64ColGPRPool regs are used by columns or scalar-hoisted constants.
+	var usedGPR uint16
+	markGPRUsed := func(reg uint32) {
+		for s, gr := range a64ColGPRPool {
+			if gr == reg {
+				usedGPR |= 1 << uint(s)
+				return
+			}
+		}
+	}
 	for c := range p.NumCols {
 		if pl.colReg[c] >= 0 {
-			usedGPR |= 1 << uint(pl.colReg[c]-8)
+			markGPRUsed(uint32(pl.colReg[c]))
 			a.ldrOff(uint32(pl.colReg[c]), a64Args, offCols+uint32(c)*8)
 		}
 	}
@@ -1304,20 +1427,21 @@ func (vp *VerifiedProgram) EmitARM64NEON() ([]uint32, []byte, error) {
 				a.neonUzp24S(vreg(pl.mulConstHi[i]), vreg(pl.loc[i]), vreg(pl.loc[i]))
 			}
 		} else if pl.constScalarReg[i] >= 0 {
+			sr := a64ColGPRPool[pl.constScalarReg[i]]
 			usedGPR |= 1 << uint(pl.constScalarReg[i])
 			if n.Op == OpParamI64 {
-				a.ldrOff(uint32(8+pl.constScalarReg[i]), a64Args, uint32(offParams+n.Imm*8))
+				a.ldrOff(sr, a64Args, uint32(offParams+n.Imm*8))
 			} else {
-				a.loadImm64(uint32(8+pl.constScalarReg[i]), pl.constInit[i])
+				a.loadImm64(sr, pl.constInit[i])
 			}
 			if pl.mulConstLo[i] >= 0 {
 				vLo := vreg(pl.mulConstLo[i])
-				a.dup2D(vLo, uint32(8+pl.constScalarReg[i]))
+				a.dup2D(vLo, sr)
 				a.neonUzp14S(vLo, vLo, vLo)
 			}
 			if pl.mulConstHi[i] >= 0 {
 				vHi := vreg(pl.mulConstHi[i])
-				a.dup2D(vHi, uint32(8+pl.constScalarReg[i]))
+				a.dup2D(vHi, sr)
 				a.neonUzp24S(vHi, vHi, vHi)
 			}
 		}
@@ -1360,13 +1484,13 @@ func (vp *VerifiedProgram) EmitARM64NEON() ([]uint32, []byte, error) {
 		}
 	}
 
-	// Optional 64-bit word accumulator in a free X8..X15 reg for SinkFilterBitmask.
+	// Optional 64-bit word accumulator in a free a64ColGPRPool reg for SinkFilterBitmask.
 	regBitAcc := int8(-1)
 	if p.Sink == SinkFilterBitmask {
-		for r := range 8 {
+		for r, gr := range a64ColGPRPool {
 			if usedGPR&(1<<uint(r)) == 0 {
-				regBitAcc = int8(8 + r)
-				a.movZ(uint32(regBitAcc), 0, 0)
+				regBitAcc = int8(gr)
+				a.movZ(gr, 0, 0)
 				break
 			}
 		}
@@ -1377,7 +1501,7 @@ func (vp *VerifiedProgram) EmitARM64NEON() ([]uint32, []byte, error) {
 			return vreg(pl.loc[opIdx])
 		}
 		v := vreg(scr)
-		a.dup2D(v, uint32(8+pl.constScalarReg[opIdx]))
+		a.dup2D(v, a64ColGPRPool[pl.constScalarReg[opIdx]])
 		return v
 	}
 
@@ -1388,6 +1512,49 @@ func (vp *VerifiedProgram) EmitARM64NEON() ([]uint32, []byte, error) {
 			bScr = scrB
 		}
 		return va, matVec(n.B, bScr)
+	}
+
+	// Wave 4: Predicate-first late materialization plan (check slot safety vs payloadNodes).
+	predNodes, payloadNodes, hasSharedNonConst, useLateMat := splitSIMDPredicatePhases(p)
+	if useLateMat {
+		var predLiveSlot uint32
+		predSet := make(map[int]bool, len(predNodes))
+		for _, pi := range predNodes {
+			predSet[pi] = true
+		}
+		markNeed := func(idx int) {
+			if idx >= 0 && pl.live[idx] && pl.loc[idx] >= 0 && pl.loc[idx] < 32 {
+				predLiveSlot |= 1 << uint(pl.loc[idx])
+			}
+		}
+		markNeed(p.FilterNode)
+		for _, qi := range payloadNodes {
+			nd := nodes[qi]
+			for _, u := range [3]int32{nd.A, nd.B, nd.C} {
+				if u >= 0 && predSet[int(u)] {
+					markNeed(int(u))
+				}
+			}
+		}
+		for _, qi := range payloadNodes {
+			if pl.live[qi] && pl.loc[qi] >= 0 && (predLiveSlot&(1<<uint(pl.loc[qi]))) != 0 {
+				useLateMat = false
+				break
+			}
+		}
+		for _, qi := range payloadNodes {
+			nd := nodes[qi]
+			for _, u := range [3]int32{nd.A, nd.B, nd.C} {
+				if u >= 0 && predSet[int(u)] && pl.live[u] && pl.loc[u] >= 0 {
+					for _, pi := range predNodes {
+						if pi > int(u) && pl.live[pi] && pl.loc[pi] == pl.loc[u] {
+							useLateMat = false
+							break
+						}
+					}
+				}
+			}
+		}
 	}
 
 	var colRowPtr [MaxCols]int8
@@ -1405,30 +1572,182 @@ func (vp *VerifiedProgram) EmitARM64NEON() ([]uint32, []byte, error) {
 	if p.Sink == SinkProjectI64 {
 		totalPtrs++
 	}
+	hasDiv32U := false
+	for _, nd := range nodes {
+		if nd.Op == OpDivConst && nd.A >= 0 && hasIv[nd.A] && fitsUnsigned32(ivs[nd.A]) && nd.Imm > 1 && nd.Imm <= math.MaxUint32 {
+			hasDiv32U = true
+			break
+		}
+	}
 	nextPtrReg := uint32(a64TmpA)
-	if totalPtrs > 3 || p.Sink == SinkFilterBitmask || p.Sink == SinkFilterIndices {
-		// Reserve a64TmpA (X3) as scratch for uncached columns and nibble packing.
+	if totalPtrs > 3 || p.Sink == SinkFilterBitmask || p.Sink == SinkFilterIndices || hasDiv32U {
+		// Reserve a64TmpA (X3) as scratch for uncached columns, nibble packing, and magic32u loads.
 		nextPtrReg = a64TmpB
 	}
-	for c := range p.NumCols {
-		if pl.colReg[c] >= 0 && nextPtrReg <= a64TmpC {
-			colRowPtr[c] = int8(nextPtrReg)
-			nextPtrReg++
+	if !useLateMat {
+		for c := range p.NumCols {
+			if pl.colReg[c] >= 0 && nextPtrReg <= a64TmpC {
+				colRowPtr[c] = int8(nextPtrReg)
+				nextPtrReg++
+			}
 		}
 	}
 	if p.Sink == SinkProjectI64 && nextPtrReg <= a64TmpC {
 		outRowPtr = int8(nextPtrReg)
 	}
 
-	emitNEONPair := func(rowOff uint32) {
-		for i, n := range nodes {
-			if !pl.live[i] || isNEONBroadcastNode(n.Op) {
-				continue
+	// Track all used pool slots so Wave 3/4 helpers (STP Q, late-mat, compress-store) never alias.
+	var usedPoolSlots uint32
+	markPoolSlot := func(slot int8) {
+		if slot >= 0 && int(slot) < 32 {
+			usedPoolSlots |= 1 << uint(slot)
+		}
+	}
+	for i, slot := range pl.loc {
+		if pl.live[i] {
+			markPoolSlot(slot)
+		}
+	}
+	for _, slot := range pl.betweenScr {
+		markPoolSlot(slot)
+	}
+	for _, slot := range pl.constScrA {
+		markPoolSlot(slot)
+	}
+	for _, slot := range pl.constScrB {
+		markPoolSlot(slot)
+	}
+	for _, slot := range pl.opScr {
+		markPoolSlot(slot)
+	}
+	for _, slot := range pl.mulConstLo {
+		markPoolSlot(slot)
+	}
+	for _, slot := range pl.mulConstHi {
+		markPoolSlot(slot)
+	}
+	markPoolSlot(pl.bsOne)
+	markPoolSlot(pl.bs64)
+	for _, slot := range pl.bsBase {
+		markPoolSlot(slot)
+	}
+	for _, slot := range pl.bsMask {
+		markPoolSlot(slot)
+	}
+	for _, ds := range pl.divSlots {
+		markPoolSlot(ds.bVec)
+		markPoolSlot(ds.bLo)
+		markPoolSlot(ds.bHi)
+		markPoolSlot(ds.dLo)
+		markPoolSlot(ds.dHi)
+	}
+	markPoolSlot(pl.vCnt2)
+	markPoolSlot(pl.vSum2)
+	markPoolSlot(pl.vMin2)
+	markPoolSlot(pl.vMax2)
+	takeSparePoolV := func() (uint32, bool) {
+		for s := pl.poolSize - 1; s >= 0; s-- {
+			if (usedPoolSlots & (1 << uint(s))) == 0 {
+				usedPoolSlots |= 1 << uint(s)
+				return a64VecPool[s], true
 			}
-			vd := vreg(pl.loc[i])
-			scrA := pl.constScrA[i]
-			scrB := pl.constScrB[i]
-			switch n.Op {
+		}
+		return 0, false
+	}
+
+	// Reserve one spare pool register to pair SinkProjectI64 stores into STP Q (32B/inst).
+	var vProj0 uint32
+	useStpProj := false
+	if p.Sink == SinkProjectI64 {
+		if r, ok := takeSparePoolV(); ok {
+			vProj0 = r
+			useStpProj = true
+		}
+	}
+
+	// Wave 4: Predicate-first late materialization register reservation.
+	var vPred0 uint32
+	useLateMat4 := false
+	if useLateMat && !hasSharedNonConst && pl.sinkScrReg >= 0 && pl.sinkScrReg != pl.loc[p.FilterNode] {
+		if r, ok := takeSparePoolV(); ok {
+			vPred0 = r
+			useLateMat4 = true
+		}
+	}
+
+	// Wave 4: Branchless SinkFilterIndices compress-store plan (TBL.16B + compressLUT16 + STR Q).
+	useCompressFI := false
+	var fiOutIdxGPR, fiLutPtrGPR, fiPopLUTGPR, fiMaskFGPR uint32
+	var vFIM4, vFIBitMask, vFIRowIdx, vFIFour uint32
+	if p.Sink == SinkFilterIndices && p.FilterNode >= 0 {
+		var freeGPRs [4]uint32
+		nFreeGPR := 0
+		for r, gr := range a64ColGPRPool {
+			if usedGPR&(1<<uint(r)) == 0 {
+				freeGPRs[nFreeGPR] = gr
+				nFreeGPR++
+				if nFreeGPR == 4 {
+					break
+				}
+			}
+		}
+		var freeV [4]uint32
+		nFreeV := 0
+		for s := pl.poolSize - 1; s >= 0; s-- {
+			if (usedPoolSlots & (1 << uint(s))) == 0 {
+				freeV[nFreeV] = a64VecPool[s]
+				nFreeV++
+				if nFreeV == 4 {
+					break
+				}
+			}
+		}
+		if nFreeGPR == 4 && nFreeV == 4 {
+			useCompressFI = true
+			fiOutIdxGPR, fiLutPtrGPR, fiPopLUTGPR, fiMaskFGPR = freeGPRs[0], freeGPRs[1], freeGPRs[2], freeGPRs[3]
+			vFIM4, vFIBitMask, vFIRowIdx, vFIFour = freeV[0], freeV[1], freeV[2], freeV[3]
+			a.ldrOff(fiOutIdxGPR, a64Args, offOutIndices)
+			a.ldrOff(fiLutPtrGPR, a64Args, offCompressLUTPtr)
+			a.loadImm64(fiPopLUTGPR, 0x4332322132212110)
+			a.movZ(fiMaskFGPR, 0xF, 0)
+			a.ldrOff(a64TmpC, a64Args, offSpill)
+			a.loadImm64(a64TmpA, int64((uint64(2)<<32)|1))
+			a.strOff(a64TmpA, a64TmpC, 0)
+			a.loadImm64(a64TmpA, int64((uint64(8)<<32)|4))
+			a.strOff(a64TmpA, a64TmpC, 8)
+			a.ldrQOff(vFIBitMask, a64TmpC, 0)
+			a.loadImm64(a64TmpA, int64((uint64(4)<<32)|4))
+			a.strOff(a64TmpA, a64TmpC, 0)
+			a.strOff(a64TmpA, a64TmpC, 8)
+			a.ldrQOff(vFIFour, a64TmpC, 0)
+			a.ldrOff(a64TmpA, a64Args, offRowBase)
+			a.lslImm(a64TmpB, a64TmpA, 32)
+			a.lsrImm(a64TmpB, a64TmpB, 32)
+			a.addImm(a64TmpA, a64TmpA, 1)
+			a.lslImm(a64TmpA, a64TmpA, 32)
+			a.orr(a64TmpB, a64TmpB, a64TmpA)
+			a.strOff(a64TmpB, a64TmpC, 0)
+			a.ldrOff(a64TmpA, a64Args, offRowBase)
+			a.addImm(a64TmpA, a64TmpA, 2)
+			a.lslImm(a64TmpB, a64TmpA, 32)
+			a.lsrImm(a64TmpB, a64TmpB, 32)
+			a.addImm(a64TmpA, a64TmpA, 1)
+			a.lslImm(a64TmpA, a64TmpA, 32)
+			a.orr(a64TmpB, a64TmpB, a64TmpA)
+			a.strOff(a64TmpB, a64TmpC, 8)
+			a.ldrQOff(vFIRowIdx, a64TmpC, 0)
+		}
+	}
+
+	emitNEONNode := func(i int, rowOff uint32) {
+		n := nodes[i]
+		if !pl.live[i] || isNEONBroadcastNode(n.Op) {
+			return
+		}
+		vd := vreg(pl.loc[i])
+		scrA := pl.constScrA[i]
+		scrB := pl.constScrB[i]
+		switch n.Op {
 			case OpColRef:
 				if colRowPtr[n.Col] >= 0 {
 					a.ldrQOff(vd, uint32(colRowPtr[n.Col]), rowOff*8)
@@ -1472,6 +1791,7 @@ func (vp *VerifiedProgram) EmitARM64NEON() ([]uint32, []byte, error) {
 				va, vb := binOps(n, scrA, scrB)
 				a.neonSub2D(vd, va, vb)
 			case OpMul:
+				mk := classifyMulInterval(&ivs, &hasIv, n.A, n.B)
 				aB := isNEONBroadcastNode(nodes[n.A].Op)
 				bB := isNEONBroadcastNode(nodes[n.B].Op)
 				if aB != bB {
@@ -1479,14 +1799,35 @@ func (vp *VerifiedProgram) EmitARM64NEON() ([]uint32, []byte, error) {
 					if aB {
 						cIdx, vIdx = n.A, n.B
 					}
-					var bHi uint32
-					if pl.mulConstHi[cIdx] >= 0 {
-						bHi = vreg(pl.mulConstHi[cIdx])
+					t0 := vreg(pl.opScr[0])
+					if mk == mulUnsigned32 {
+						a.neonXtn2S(t0, vreg(pl.loc[vIdx]))
+						a.neonUmull2D(vd, t0, vreg(pl.mulConstLo[cIdx]))
+					} else if mk == mulSigned32 {
+						a.neonXtn2S(t0, vreg(pl.loc[vIdx]))
+						a.neonSmull2D(vd, t0, vreg(pl.mulConstLo[cIdx]))
+					} else {
+						var bHi uint32
+						if pl.mulConstHi[cIdx] >= 0 {
+							bHi = vreg(pl.mulConstHi[cIdx])
+						}
+						a.emitNEONMulByParts2D(vd, vreg(pl.loc[vIdx]), vreg(pl.mulConstLo[cIdx]), bHi, pl.mulConstHiZero[cIdx], t0, vreg(pl.opScr[1]))
 					}
-					a.emitNEONMulByParts2D(vd, vreg(pl.loc[vIdx]), vreg(pl.mulConstLo[cIdx]), bHi, pl.mulConstHiZero[cIdx], vreg(pl.opScr[0]), vreg(pl.opScr[1]))
 				} else {
 					va, vb := binOps(n, scrA, scrB)
-					a.emitNEONMul2D(vd, va, vb, vreg(pl.opScr[0]), vreg(pl.opScr[1]), vreg(pl.opScr[2]))
+					if mk == mulUnsigned32 {
+						t0, t1 := vreg(pl.opScr[0]), vreg(pl.opScr[1])
+						a.neonXtn2S(t0, va)
+						a.neonXtn2S(t1, vb)
+						a.neonUmull2D(vd, t0, t1)
+					} else if mk == mulSigned32 {
+						t0, t1 := vreg(pl.opScr[0]), vreg(pl.opScr[1])
+						a.neonXtn2S(t0, va)
+						a.neonXtn2S(t1, vb)
+						a.neonSmull2D(vd, t0, t1)
+					} else {
+						a.emitNEONMul2D(vd, va, vb, vreg(pl.opScr[0]), vreg(pl.opScr[1]), vreg(pl.opScr[2]))
+					}
 				}
 			case OpInBitset64:
 				if n.Mask == 0 {
@@ -1499,6 +1840,33 @@ func (vp *VerifiedProgram) EmitARM64NEON() ([]uint32, []byte, error) {
 					a.emitNEONInBitset642D(vd, vreg(pl.loc[n.A]), vBase, vreg(pl.bsMask[i]), vreg(pl.bs64), vreg(pl.bsOne), vreg(pl.opScr[0]), vreg(pl.opScr[1]), n.Imm, n.Mask)
 				}
 			case OpDivConst, OpModConst:
+				if n.Op == OpDivConst && n.A >= 0 && hasIv[n.A] && fitsUnsigned32(ivs[n.A]) && n.Imm > 1 && n.Imm <= math.MaxUint32 &&
+					pl.opScr[0] >= 0 && pl.opScr[1] >= 0 && pl.opScr[2] >= 0 {
+					if md, ok := computeMagicDiv32U(uint32(n.Imm)); ok {
+						va := vreg(pl.loc[n.A])
+						t0, t1, t2 := vreg(pl.opScr[0]), vreg(pl.opScr[1]), vreg(pl.opScr[2])
+						if md.pow2 {
+							a.neonUshr2DImm(vd, va, md.shift)
+							break
+						}
+						a.loadImm64(a64TmpA, int64(md.mult))
+						a.dup2D(t0, a64TmpA)
+						a.neonXtn2S(t0, t0)
+						a.neonXtn2S(t1, va)
+						if !md.add {
+							a.neonUmull2D(vd, t1, t0)
+							a.neonUshr2DImm(vd, vd, 32+md.shift)
+						} else {
+							a.neonUmull2D(t2, t1, t0)
+							a.neonUshr2DImm(t2, t2, 32)
+							a.neonSub2D(t1, va, t2)
+							a.neonUshr2DImm(t1, t1, 1)
+							a.neonAdd2D(t2, t2, t1)
+							a.neonUshr2DImm(vd, t2, md.shift-1)
+						}
+						break
+					}
+				}
 				slot := pl.divSlots[pl.divSlotIdx[i]]
 				var bVec, bLo, bHi, dLo, dHi, t0, t1, t2 uint32
 				if slot.bVec >= 0 {
@@ -1597,12 +1965,22 @@ func (vp *VerifiedProgram) EmitARM64NEON() ([]uint32, []byte, error) {
 				vc := matVec(n.C, scrB)
 				a.neonOrr16B(vd, va, va)
 				a.neonBsl16B(vd, vb, vc)
-			}
 		}
+	}
 
+	emitNEONSink := func(rowOff uint32, vfOverride uint32, hasOverride bool) {
 		switch p.Sink {
 		case SinkProjectI64:
-			if outRowPtr >= 0 {
+			if useStpProj {
+				if rowOff == 0 {
+					a.neonOrr16B(vProj0, vreg(pl.loc[p.ValueNode]), vreg(pl.loc[p.ValueNode]))
+				} else if outRowPtr >= 0 {
+					a.stpQOff(vProj0, vreg(pl.loc[p.ValueNode]), uint32(outRowPtr), 0)
+				} else {
+					a.addLSL(a64TmpA, regOutPtr, a64Row, 3)
+					a.stpQOff(vProj0, vreg(pl.loc[p.ValueNode]), a64TmpA, 0)
+				}
+			} else if outRowPtr >= 0 {
 				a.strQOff(vreg(pl.loc[p.ValueNode]), uint32(outRowPtr), rowOff*8)
 			} else {
 				a.addLSL(a64TmpA, regOutPtr, a64Row, 3)
@@ -1652,6 +2030,9 @@ func (vp *VerifiedProgram) EmitARM64NEON() ([]uint32, []byte, error) {
 			}
 			if p.FilterNode >= 0 {
 				vf := vreg(pl.loc[p.FilterNode])
+				if hasOverride {
+					vf = vfOverride
+				}
 				a.neonSub2D(curCnt, curCnt, vf)
 				if p.Sink == SinkSumI64 || p.Sink == SinkMinMaxSumCount {
 					vv := vreg(pl.loc[p.ValueNode])
@@ -1692,27 +2073,15 @@ func (vp *VerifiedProgram) EmitARM64NEON() ([]uint32, []byte, error) {
 		}
 	}
 
-	// 4-row unrolled NEON loop (2 x 2-wide pairs).
+	emitNEONPair := func(rowOff uint32) {
+		for i := range nodes {
+			emitNEONNode(i, rowOff)
+		}
+		emitNEONSink(rowOff, 0, false)
+	}
+
+	// 4-row unrolled NEON loop (2 x 2-wide pairs; HW stream prefetcher handles sequential reads).
 	vec4Head := a.pos()
-	hasHoistedCol := false
-	for c := range p.NumCols {
-		if pl.colReg[c] >= 0 {
-			hasHoistedCol = true
-			break
-		}
-	}
-	if hasHoistedCol {
-		a.addImm(a64TmpA, a64Row, neonPrefetchRows)
-		a.cmp(a64TmpA, a64Count)
-		skipPF := a.pos()
-		a.bCond(a64CondGE, 0)
-		for c := range p.NumCols {
-			if pl.colReg[c] >= 0 {
-				a.prfmL1KeepIdx(uint32(pl.colReg[c]), a64TmpA)
-			}
-		}
-		a.patchBCond(skipPF, a64CondGE, a.pos())
-	}
 	for c := range p.NumCols {
 		if colRowPtr[c] >= 0 {
 			a.addLSL(uint32(colRowPtr[c]), uint32(pl.colReg[c]), a64Row, 3)
@@ -1721,8 +2090,80 @@ func (vp *VerifiedProgram) EmitARM64NEON() ([]uint32, []byte, error) {
 	if outRowPtr >= 0 {
 		a.addLSL(uint32(outRowPtr), regOutPtr, a64Row, 3)
 	}
-	emitNEONPair(0)
-	emitNEONPair(2)
+	switch {
+	case useCompressFI:
+		for i := range nodes {
+			emitNEONNode(i, 0)
+		}
+		a.neonOrr16B(vFIM4, vreg(pl.loc[p.FilterNode]), vreg(pl.loc[p.FilterNode]))
+		for i := range nodes {
+			emitNEONNode(i, 2)
+		}
+		vf1 := vreg(pl.loc[p.FilterNode])
+		a.neonUzp14S(vFIM4, vFIM4, vf1)
+		a.neonAnd16B(vFIM4, vFIM4, vFIBitMask)
+		a.neonAddv4S(vFIM4, vFIM4)
+		a.umovW(regNibble, vFIM4, 0)
+		skipStore := a.pos()
+		a.cbz(regNibble, 0)
+		a.ldrQIdx16(vFIM4, fiLutPtrGPR, regNibble)
+		a.neonTbl16B(vFIM4, vFIRowIdx, vFIM4)
+		a.addLSL(a64TmpA, fiOutIdxGPR, regCnt, 2)
+		a.strQOff(vFIM4, a64TmpA, 0)
+		a.lslImm(a64TmpA, regNibble, 2)
+		a.lsrv(a64TmpA, fiPopLUTGPR, a64TmpA)
+		a.and(a64TmpA, a64TmpA, fiMaskFGPR)
+		a.add(regCnt, regCnt, a64TmpA)
+		a.patchCBZ(skipStore, regNibble, a.pos())
+		a.neonAdd4S(vFIRowIdx, vFIRowIdx, vFIFour)
+
+	case useLateMat4:
+		for _, i := range predNodes {
+			emitNEONNode(i, 0)
+		}
+		vf := vreg(pl.loc[p.FilterNode])
+		a.neonOrr16B(vPred0, vf, vf)
+		for _, i := range predNodes {
+			emitNEONNode(i, 2)
+		}
+		vTmp := vreg(pl.sinkScrReg)
+		a.neonOrr16B(vTmp, vPred0, vf)
+		a.neonUmaxv4S(vTmp, vTmp)
+		a.umovW(a64TmpA, vTmp, 0)
+		skipPayload := a.pos()
+		a.cbz(a64TmpA, 0)
+		for _, i := range payloadNodes {
+			emitNEONNode(i, 0)
+		}
+		emitNEONSink(0, vPred0, true)
+		for _, i := range payloadNodes {
+			emitNEONNode(i, 2)
+		}
+		emitNEONSink(2, 0, false)
+		a.patchCBZ(skipPayload, a64TmpA, a.pos())
+
+	case useLateMat:
+		for _, rowOff := range [2]uint32{0, 2} {
+			for _, i := range predNodes {
+				emitNEONNode(i, rowOff)
+			}
+			vf := vreg(pl.loc[p.FilterNode])
+			a.umovD(a64TmpA, vf, 0)
+			a.umovD(a64TmpB, vf, 1)
+			a.orr(a64TmpA, a64TmpA, a64TmpB)
+			skipPair := a.pos()
+			a.cbz(a64TmpA, 0)
+			for _, i := range payloadNodes {
+				emitNEONNode(i, rowOff)
+			}
+			emitNEONSink(rowOff, 0, false)
+			a.patchCBZ(skipPair, a64TmpA, a.pos())
+		}
+
+	default:
+		emitNEONPair(0)
+		emitNEONPair(2)
+	}
 
 	if p.Sink == SinkFilterBitmask {
 		if regBitAcc >= 0 {
@@ -1749,7 +2190,7 @@ func (vp *VerifiedProgram) EmitARM64NEON() ([]uint32, []byte, error) {
 			a.strIdx8(a64TmpA, a64TmpC, a64TmpB)
 			a.patchCBZ(skipZero, regNibble, a.pos())
 		}
-	} else if p.Sink == SinkFilterIndices {
+	} else if p.Sink == SinkFilterIndices && !useCompressFI {
 		// Fast zero-mask skip: predicted-taken for low-selectivity filters.
 		skipEmit := -1
 		if p.FilterNode >= 0 {

@@ -345,18 +345,12 @@ func TestAdversarialMachineCodeAttackMatrix(t *testing.T) {
 		{"call_rel32", []byte{0xE8, 0, 0, 0, 0, 0xC3}},
 		{"indirect_jmp_rax", []byte{0xFF, 0xE0, 0xC3}},
 		{"write_r14_g", []byte{0x49, 0xBE, 0, 0, 0, 0, 0, 0, 0, 0, 0xC3}},
-		{"write_rbx", []byte{0x48, 0xBB, 0, 0, 0, 0, 0, 0, 0, 0, 0xC3}},
 		{"write_rbp", []byte{0x48, 0xBD, 0, 0, 0, 0, 0, 0, 0, 0, 0xC3}},
 		{"write_rsp", []byte{0x48, 0xBC, 0, 0, 0, 0, 0, 0, 0, 0, 0xC3}},
-		{"write_r12", []byte{0x49, 0xBC, 0, 0, 0, 0, 0, 0, 0, 0, 0xC3}},
-		{"write_r13", []byte{0x49, 0xBD, 0, 0, 0, 0, 0, 0, 0, 0, 0xC3}},
-		{"write_r15", []byte{0x49, 0xBF, 0, 0, 0, 0, 0, 0, 0, 0, 0xC3}},
 		{"write_rdi_immutable", []byte{0x48, 0xBF, 0, 0, 0, 0, 0, 0, 0, 0, 0xC3}},
 		{"vex2_forbidden", []byte{0xC5, 0xFC, 0x77, 0xC3}},
 		{"avx2_missing_vzeroupper", []byte{0xC4, 0xE1, 0x7D, 0xD4, 0xC0, 0xC3}},                                 // VPADDQ YMM0,YMM0,YMM0; RET
-		{"avx2_ymm8_dst", []byte{0xC4, 0x61, 0x7D, 0xD4, 0xC0, 0xC5, 0xF8, 0x77, 0xC3}},                         // VPADDQ YMM8,YMM0,YMM0; VZEROUPPER; RET
-		{"avx2_ymm15_src", []byte{0xC4, 0xC1, 0x7D, 0xD4, 0xC7, 0xC5, 0xF8, 0x77, 0xC3}},                        // VPADDQ YMM0,YMM0,YMM15; VZEROUPPER; RET
-		{"avx2_bad_vpblendvb_mask", []byte{0xC4, 0xE3, 0x7D, 0x4C, 0xC0, 0x80, 0xC5, 0xF8, 0x77, 0xC3}},         // mask=YMM8
+		{"avx2_bad_vpblendvb_imm", []byte{0xC4, 0xE3, 0x7D, 0x4C, 0xC0, 0x01, 0xC5, 0xF8, 0x77, 0xC3}},          // imm low nibble != 0
 		{"forged_ptr_deref_r9", []byte{0x49, 0xB9, 0, 0, 0, 0, 0, 0, 0, 0, 0x49, 0x8B, 0x81, 0, 0, 0, 0, 0xC3}}, // MOV R9,0; MOV RAX,[R9+0]; RET
 		{"mid_inst_jmp_target", []byte{0xE9, 0x02, 0x00, 0x00, 0x00, 0x48, 0x31, 0xC0, 0xC3}},                   // JMP into XOR body
 		{"unguarded_back_jcc", []byte{0x0F, 0x8C, 0xFA, 0xFF, 0xFF, 0xFF, 0xC3}},                                // JL self
@@ -383,8 +377,9 @@ func TestAdversarialMachineCodeAttackMatrix(t *testing.T) {
 		{"br_x16", []uint32{0xD61F0200, a64RET}},
 		{"blr_x3", []uint32{0xD63F0060, a64RET}},
 		{"write_x28_g", []uint32{0xD280003C, a64RET}},
+		{"write_x18_platform", []uint32{0xD2800032, a64RET}},
+		{"write_x27_regtmp", []uint32{0xD280003B, a64RET}},
 		{"write_x0_args", []uint32{0xD2800020, a64RET}},
-		{"neon_v8_dst", []uint32{0x4EE08408, a64RET}},                  // ADD.2D V8, V0, V0
 		{"neon_dup_sp", []uint32{0x4E080FE0, a64RET}},                  // DUP V0.2D, SP
 		{"forged_ptr_deref", []uint32{0xD2800063, 0xF9400064, a64RET}}, // MOVZ X3,#3; LDR X4,[X3,#0]
 		{"unguarded_back_bcond", []uint32{0x5400000B, a64RET}},         // B.LT self

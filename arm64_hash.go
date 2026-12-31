@@ -635,6 +635,12 @@ func VerifyARM64HashCode(words []uint32) error {
 				return fmt.Errorf("%w: pc=%d invalid CBZ/CBNZ target=%d", ErrVerifyRejected, pc, target)
 			}
 			e.isCond, e.target = true, target
+		// REV Xd, Xn (0xDAC00C00) / REV Wd, Wn (0x5AC00800)
+		case (w&0xFFFFFC00) == 0xDAC00C00 || (w&0xFFFFFC00) == 0x5AC00800:
+			if !isAllowedARM64GPR(rd) || rd == a64Args || rd == a64Row || (!isAllowedARM64GPR(rn) && rn != a64XZR) {
+				return fmt.Errorf("%w: pc=%d forbidden REV regs X%d, X%d", ErrVerifyRejected, pc, rd, rn)
+			}
+			e.clobMask = 1 << rd
 		default:
 			return fmt.Errorf("%w: pc=%d unknown ARM64 hash word %#08x", ErrVerifyRejected, pc, w)
 		}

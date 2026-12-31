@@ -240,6 +240,70 @@ func liftIR4Rows(c *smtCtx, p *Program, inp *simdTVInputs) (wantCount, wantSum s
 	return wantCount, wantSum, nil
 }
 
+type simdTVInputs8 struct {
+	cols         [MaxCols][8]string
+	ptrArgsAddr  string
+	ptrColAddr   [MaxCols]string
+	rowCount     string
+	initOutCount string
+	initOutSum   string
+}
+
+func newSIMDTVInputs8(c *smtCtx, p *Program) *simdTVInputs8 {
+	nonNullPtr := func(name string) string {
+		s := c.declBV64(name)
+		c.assertExpr(fmt.Sprintf("(distinct %s %s)", s, bvZero))
+		return s
+	}
+	inp := &simdTVInputs8{
+		ptrArgsAddr:  nonNullPtr("ptr_args8"),
+		rowCount:     c.declBV64("row_count8"),
+		initOutCount: c.declBV64("init_out_count8"),
+		initOutSum:   c.declBV64("init_out_sum8"),
+	}
+	c.assertExpr(fmt.Sprintf("(bvuge %s %s)", inp.rowCount, bvLit(8)))
+	for col := range p.NumCols {
+		inp.ptrColAddr[col] = nonNullPtr(fmt.Sprintf("ptr8_col%d", col))
+		for lane := range 8 {
+			inp.cols[col][lane] = c.declBV64(fmt.Sprintf("c%d_r8_%d", col, lane))
+		}
+	}
+	return inp
+}
+
+func liftIR8Rows(c *smtCtx, p *Program, inp *simdTVInputs8) (wantCount, wantSum string, err error) {
+	wantCount = inp.initOutCount
+	wantSum = inp.initOutSum
+	for lane := range 8 {
+		rowInp := &tvInputs{}
+		for col := range p.NumCols {
+			rowInp.cols[col] = inp.cols[col][lane]
+			rowInp.colNullBits[col] = "false"
+		}
+		var pass string
+		if p.FilterNode >= 0 {
+			fp := *p
+			fp.ValueNode = p.FilterNode
+			fv, _, ferr := liftIR(c, &fp, rowInp)
+			if ferr != nil {
+				return "", "", ferr
+			}
+			pass = c.bvNZ(fv)
+		} else {
+			pass = "true"
+		}
+		wantCount = c.bvAdd(wantCount, c.iteBV(pass, bvOne, bvZero))
+		if p.Sink == SinkSumI64 {
+			vv, _, verr := liftIR(c, p, rowInp)
+			if verr != nil {
+				return "", "", verr
+			}
+			wantSum = c.bvAdd(wantSum, c.iteBV(pass, vv, bvZero))
+		}
+	}
+	return wantCount, wantSum, nil
+}
+
 type neonState struct {
 	pcCond   string
 	regs     [16]tvVal
@@ -1124,19 +1188,25 @@ func decodeAVX2Stream(code []byte) ([]avx2Inst, map[int]int, error) {
 	return insts, offToIdx, nil
 }
 
+type avx2Val struct {
+	tvVal
+	hasConstOff bool
+	constOff    int
+}
+
 type avx2State struct {
 	pcCond   string
-	regs     [16]tvVal
+	regs     [16]avx2Val
 	ymm      [16][4]string
 	flags    tvFlags
 	outCount string
 	outSum   string
 }
 
-func liftAMD64AVX24Row(c *smtCtx, code []byte, inp *simdTVInputs) (outCount, outSum string, err error) {
+func liftAMD64AVX2Stream(c *smtCtx, code []byte, cols [MaxCols][]string, ptrArgsAddr string, ptrColAddr [MaxCols]string, rowCount, initOutCount, initOutSum string, want8 bool) (outCount, outSum string, used8 bool, err error) {
 	insts, offToIdx, err := decodeAVX2Stream(code)
 	if err != nil {
-		return "", "", err
+		return "", "", false, err
 	}
 	// Find prologue skipVec target (MOV R9, 4; CMP R8, R9; JL skipVec).
 	skipVecIdx := -1
@@ -1153,10 +1223,12 @@ func liftAMD64AVX24Row(c *smtCtx, code []byte, inp *simdTVInputs) (outCount, out
 		}
 	}
 	if skipVecIdx < 0 {
-		return "", "", fmt.Errorf("AMD64 AVX2 skipVec guard not found")
+		return "", "", false, fmt.Errorf("AMD64 AVX2 skipVec guard not found")
 	}
-	// Find 4-row vector loop back branch: ADD RSI, 4; MOV R9, RSI; ADD R9, 3; CMP R9, R8; JL vecHead.
-	vecHeadIdx, backIdx := -1, -1
+
+	// Detect either 2x-unrolled 8-row loop (ADD RSI, 8; ... CMP R9, R8; JL) or 4-row loop.
+	vec4HeadIdx, back4Idx := -1, -1
+	vec8HeadIdx, back8Idx, skipVec8Idx, skipVec8TgtIdx, skipCleanup4Idx, skipCleanup4TgtIdx := -1, -1, -1, -1, -1, -1
 	for i := 4; i < len(insts); i++ {
 		ins := insts[i]
 		if ins.op == "jcc" && ins.cond == 0xC && ins.target < ins.pc &&
@@ -1166,49 +1238,108 @@ func liftAMD64AVX24Row(c *smtCtx, code []byte, inp *simdTVInputs) (outCount, out
 			insts[i-1].op == "cmp" && insts[i-1].rd == 9 && insts[i-1].rm == 8 {
 			ti, ok := offToIdx[ins.target]
 			if !ok {
-				return "", "", fmt.Errorf("vecHead target %d not on instruction boundary", ins.target)
+				return "", "", false, fmt.Errorf("vecHead target %d not on instruction boundary", ins.target)
 			}
-			vecHeadIdx, backIdx = ti, i
+			vec4HeadIdx, back4Idx = ti, i
+			break
+		}
+		if ins.op == "jcc" && ins.cond == 0xC && ins.target < ins.pc &&
+			insts[i-4].op == "add_imm8" && insts[i-4].rd == 6 && insts[i-4].imm == 8 &&
+			insts[i-3].op == "mov_rr" && insts[i-3].rd == 9 && insts[i-3].rm == 6 &&
+			insts[i-2].op == "add_imm8" && insts[i-2].rd == 9 && insts[i-2].imm == 7 &&
+			insts[i-1].op == "cmp" && insts[i-1].rd == 9 && insts[i-1].rm == 8 {
+			ti, ok := offToIdx[ins.target]
+			if !ok {
+				return "", "", false, fmt.Errorf("vec8Head target %d not on instruction boundary", ins.target)
+			}
+			vec8HeadIdx, back8Idx = ti, i
 			break
 		}
 	}
-	if vecHeadIdx < 0 {
-		return "", "", fmt.Errorf("AMD64 AVX2 4-row loop not found")
+	if vec8HeadIdx >= 0 {
+		used8 = true
+		for i := 2; i < vec8HeadIdx; i++ {
+			if insts[i].op == "jcc" && insts[i].cond == 0xC &&
+				insts[i-1].op == "cmp" && insts[i-1].rd == 8 && insts[i-1].rm == 9 &&
+				insts[i-2].op == "mov_imm" && insts[i-2].rd == 9 && insts[i-2].imm == 8 {
+				ti, ok := offToIdx[insts[i].target]
+				if !ok {
+					return "", "", true, fmt.Errorf("skipVec8 target %d not on instruction boundary", insts[i].target)
+				}
+				skipVec8Idx, skipVec8TgtIdx = i, ti
+				break
+			}
+		}
+		for i := back8Idx + 1; i < skipVecIdx; i++ {
+			if insts[i].op == "jcc" && insts[i].cond == 0xD &&
+				insts[i-1].op == "cmp" && insts[i-1].rd == 9 && insts[i-1].rm == 8 &&
+				insts[i-2].op == "add_imm8" && insts[i-2].rd == 9 && insts[i-2].imm == 3 &&
+				insts[i-3].op == "mov_rr" && insts[i-3].rd == 9 && insts[i-3].rm == 6 {
+				ti, ok := offToIdx[insts[i].target]
+				if !ok {
+					return "", "", true, fmt.Errorf("skipCleanup4 target %d not on instruction boundary", insts[i].target)
+				}
+				skipCleanup4Idx, skipCleanup4TgtIdx = i, ti
+				break
+			}
+		}
+		if skipVec8Idx < 0 || skipCleanup4Idx < 0 {
+			return "", "", true, fmt.Errorf("AMD64 AVX2 8-row loop guards not found")
+		}
+	} else if vec4HeadIdx < 0 {
+		return "", "", false, fmt.Errorf("AMD64 AVX2 4-row or 8-row loop not found")
+	}
+	if want8 && !used8 {
+		return "", "", false, nil
 	}
 
 	st := &avx2State{
 		pcCond:   "true",
 		flags:    tvFlags{z: "false", n: "false", cf: "false", v: "false"},
-		outCount: inp.initOutCount,
-		outSum:   inp.initOutSum,
+		outCount: initOutCount,
+		outSum:   initOutSum,
 	}
 	for r := range 16 {
-		st.regs[r] = bvVal(bvZero)
+		st.regs[r] = avx2Val{tvVal: bvVal(bvZero)}
 	}
 	for y := range 16 {
 		st.ymm[y] = [4]string{bvZero, bvZero, bvZero, bvZero}
 	}
-	st.regs[7] = tvVal{kind: ptrArgs, bv: inp.ptrArgsAddr}
+	st.regs[7] = avx2Val{tvVal: tvVal{kind: ptrArgs, bv: ptrArgsAddr}}
 
 	execOne := func(ins avx2Inst) error {
 		switch ins.op {
 		case "vzeroupper":
 		case "mov_imm":
-			st.regs[ins.rd] = bvVal(bvLit(ins.imm))
+			st.regs[ins.rd] = avx2Val{tvVal: bvVal(bvLit(ins.imm)), hasConstOff: true, constOff: int(int64(ins.imm))}
 		case "mov_rr":
 			st.regs[ins.rd] = st.regs[ins.rm]
 		case "add":
 			a, b := st.regs[ins.rd].bv, st.regs[ins.rm].bv
 			st.flags = c.addFlagsX64(a, b)
-			st.regs[ins.rd] = bvVal(c.bvAdd(a, b))
+			hasOff := st.regs[ins.rd].hasConstOff && st.regs[ins.rm].hasConstOff
+			off := 0
+			if hasOff {
+				off = st.regs[ins.rd].constOff + st.regs[ins.rm].constOff
+			}
+			st.regs[ins.rd] = avx2Val{tvVal: bvVal(c.bvAdd(a, b)), hasConstOff: hasOff, constOff: off}
 		case "add_imm8":
 			a := st.regs[ins.rd]
 			st.flags = c.addFlagsX64(a.bv, bvLit(ins.imm))
-			st.regs[ins.rd] = tvVal{kind: a.kind, ptrIdx: a.ptrIdx, bv: c.bvAdd(a.bv, bvLit(ins.imm))}
+			off := 0
+			if a.hasConstOff {
+				off = a.constOff + int(int8(ins.imm))
+			}
+			st.regs[ins.rd] = avx2Val{
+				tvVal:       tvVal{kind: a.kind, ptrIdx: a.ptrIdx, bv: c.bvAdd(a.bv, bvLit(ins.imm))},
+				hasConstOff: a.hasConstOff,
+				constOff:    off,
+			}
 		case "xor":
 			r := c.bvXor(st.regs[ins.rd].bv, st.regs[ins.rm].bv)
 			st.flags = c.logicFlagsX64(r)
-			st.regs[ins.rd] = bvVal(r)
+			hasOff := ins.rd == ins.rm
+			st.regs[ins.rd] = avx2Val{tvVal: bvVal(r), hasConstOff: hasOff, constOff: 0}
 		case "cmp":
 			st.flags = c.subFlagsX64(st.regs[ins.rd].bv, st.regs[ins.rm].bv)
 		case "test":
@@ -1219,14 +1350,14 @@ func liftAMD64AVX24Row(c *smtCtx, code []byte, inp *simdTVInputs) (outCount, out
 			}
 			switch {
 			case ins.disp == offRowCount:
-				st.regs[ins.rd] = bvVal(inp.rowCount)
+				st.regs[ins.rd] = avx2Val{tvVal: bvVal(rowCount)}
 			case ins.disp == offOutCount:
-				st.regs[ins.rd] = bvVal(st.outCount)
+				st.regs[ins.rd] = avx2Val{tvVal: bvVal(st.outCount)}
 			case ins.disp == offOutSum:
-				st.regs[ins.rd] = bvVal(st.outSum)
+				st.regs[ins.rd] = avx2Val{tvVal: bvVal(st.outSum)}
 			case ins.disp >= offCols && ins.disp < offColNulls && (ins.disp-offCols)%8 == 0:
 				idx := int((ins.disp - offCols) / 8)
-				st.regs[ins.rd] = tvVal{kind: ptrCol, ptrIdx: idx, bv: inp.ptrColAddr[idx]}
+				st.regs[ins.rd] = avx2Val{tvVal: tvVal{kind: ptrCol, ptrIdx: idx, bv: ptrColAddr[idx]}}
 			default:
 				return fmt.Errorf("pc=%d unsupported AVX2 args load disp %d", ins.pc, ins.disp)
 			}
@@ -1235,13 +1366,17 @@ func liftAMD64AVX24Row(c *smtCtx, code []byte, inp *simdTVInputs) (outCount, out
 			if base.kind != ptrCol {
 				return fmt.Errorf("pc=%d VMOVDQU load from non-col kind %d", ins.pc, base.kind)
 			}
+			idxReg := st.regs[ins.idx]
+			if !idxReg.hasConstOff || idxReg.constOff < 0 || idxReg.constOff+4 > len(cols[base.ptrIdx]) {
+				return fmt.Errorf("pc=%d VMOVDQU load invalid offset hasConst=%v off=%d len=%d", ins.pc, idxReg.hasConstOff, idxReg.constOff, len(cols[base.ptrIdx]))
+			}
 			for l := range 4 {
-				st.ymm[ins.rd][l] = inp.cols[base.ptrIdx][l]
+				st.ymm[ins.rd][l] = cols[base.ptrIdx][idxReg.constOff+l]
 			}
 		case "vmovq_from_gpr":
 			st.ymm[ins.rd] = [4]string{st.regs[ins.rm].bv, bvZero, bvZero, bvZero}
 		case "vmovq_to_gpr":
-			st.regs[ins.rd] = bvVal(st.ymm[ins.rn][0])
+			st.regs[ins.rd] = avx2Val{tvVal: bvVal(st.ymm[ins.rn][0])}
 		case "vpbroadcastq":
 			v := st.ymm[ins.rm][0]
 			st.ymm[ins.rd] = [4]string{v, v, v, v}
@@ -1291,25 +1426,75 @@ func liftAMD64AVX24Row(c *smtCtx, code []byte, inp *simdTVInputs) (outCount, out
 				st.ymm[ins.rd][l] = c.iteBV(cond, st.ymm[ins.rm][l], st.ymm[ins.rn][l])
 			}
 		case "jcc":
-			// Only earlyRet and skipVec guards exist in prologue (skipped since rowCount >= 4).
+			// Prologue/loop guards are steered explicitly below.
 		default:
 			return fmt.Errorf("pc=%d unsupported AVX2 op %s", ins.pc, ins.op)
 		}
 		return nil
 	}
 
-	// Execute prologue -> loop body -> horizontal reduction straight through to skipVecIdx.
-	for i := 0; i < backIdx; i++ {
-		if err := execOne(insts[i]); err != nil {
-			return "", "", err
+	if used8 {
+		if want8 {
+			// Execute prologue -> 1 iteration of 8-row loop (RSI=0, R11=4) -> fold dual accs -> skipCleanup4 -> reduce.
+			for i := 0; i < back8Idx; i++ {
+				if err := execOne(insts[i]); err != nil {
+					return "", "", true, err
+				}
+			}
+			for i := back8Idx + 1; i < skipCleanup4Idx; i++ {
+				if err := execOne(insts[i]); err != nil {
+					return "", "", true, err
+				}
+			}
+			for i := skipCleanup4TgtIdx; i < skipVecIdx; i++ {
+				if err := execOne(insts[i]); err != nil {
+					return "", "", true, err
+				}
+			}
+		} else {
+			// Execute prologue -> skipVec8 -> fold dual accs -> 4-row cleanup (RSI=0..3) -> reduce.
+			for i := 0; i < skipVec8Idx; i++ {
+				if err := execOne(insts[i]); err != nil {
+					return "", "", true, err
+				}
+			}
+			for i := skipVec8TgtIdx; i < skipVecIdx; i++ {
+				if err := execOne(insts[i]); err != nil {
+					return "", "", true, err
+				}
+			}
+		}
+	} else {
+		// Legacy 4-row loop path.
+		for i := 0; i < back4Idx; i++ {
+			if err := execOne(insts[i]); err != nil {
+				return "", "", false, err
+			}
+		}
+		for i := back4Idx + 1; i < skipVecIdx; i++ {
+			if err := execOne(insts[i]); err != nil {
+				return "", "", false, err
+			}
 		}
 	}
-	for i := backIdx + 1; i < skipVecIdx; i++ {
-		if err := execOne(insts[i]); err != nil {
-			return "", "", err
-		}
+	return st.regs[0].bv, st.regs[10].bv, used8, nil // RAX=rCnt, R10=rSum
+}
+
+func liftAMD64AVX24Row(c *smtCtx, code []byte, inp *simdTVInputs) (outCount, outSum string, err error) {
+	var cols [MaxCols][]string
+	for col := range MaxCols {
+		cols[col] = inp.cols[col][:]
 	}
-	return st.regs[0].bv, st.regs[10].bv, nil // RAX=rCnt, R10=rSum
+	cnt, sum, _, err := liftAMD64AVX2Stream(c, code, cols, inp.ptrArgsAddr, inp.ptrColAddr, inp.rowCount, inp.initOutCount, inp.initOutSum, false)
+	return cnt, sum, err
+}
+
+func liftAMD64AVX28Row(c *smtCtx, code []byte, inp *simdTVInputs8) (outCount, outSum string, used8 bool, err error) {
+	var cols [MaxCols][]string
+	for col := range MaxCols {
+		cols[col] = inp.cols[col][:]
+	}
+	return liftAMD64AVX2Stream(c, code, cols, inp.ptrArgsAddr, inp.ptrColAddr, inp.rowCount, inp.initOutCount, inp.initOutSum, true)
 }
 
 func TestTVSIMDAMD64AVX2(t *testing.T) {
@@ -1343,6 +1528,25 @@ func TestTVSIMDAMD64AVX2(t *testing.T) {
 			goal = fmt.Sprintf("(not (and (= %s %s) (= %s %s)))", gotCnt, wantCnt, gotSum, wantSum)
 		}
 		assertUNSAT(t, z3Path, "avx2/"+tc.name, c, goal)
+
+		// Also verify the 2x-unrolled 8-row main loop when emitted.
+		c8 := newSMTCtx()
+		inp8 := newSIMDTVInputs8(c8, tc.prog)
+		wantCnt8, wantSum8, err := liftIR8Rows(c8, tc.prog, inp8)
+		if err != nil {
+			t.Fatalf("[%s] liftIR8Rows: %v", tc.name, err)
+		}
+		gotCnt8, gotSum8, used8, err := liftAMD64AVX28Row(c8, code, inp8)
+		if err != nil {
+			t.Fatalf("[%s] liftAMD64AVX28Row: %v", tc.name, err)
+		}
+		if used8 {
+			goal8 := fmt.Sprintf("(not (= %s %s))", gotCnt8, wantCnt8)
+			if tc.prog.Sink == SinkSumI64 {
+				goal8 = fmt.Sprintf("(not (and (= %s %s) (= %s %s)))", gotCnt8, wantCnt8, gotSum8, wantSum8)
+			}
+			assertUNSAT(t, z3Path, "avx2_8row/"+tc.name, c8, goal8)
+		}
 		validated++
 	}
 	t.Logf("AMD64 AVX2 SMT translation validation: %d/%d kernels proved UNSAT across all 2^64 inputs per lane", validated, len(cases))

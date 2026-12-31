@@ -18,6 +18,7 @@ func (vp *VerifiedProgram) EmitARM64NEONNullable() ([]uint32, []byte, error) {
 	}
 	p := &vp.Program
 	nodes := p.Nodes
+	ivs, hasIv := computeNodeIntervals(p)
 	var a a64Asm
 
 	const (
@@ -225,6 +226,7 @@ func (vp *VerifiedProgram) EmitARM64NEONNullable() ([]uint32, []byte, error) {
 				a.neonOrr16B(nd, vreg(pl.nloc[n.A]), vreg(pl.nloc[n.A]))
 			}
 		case OpMul:
+			mk := classifyMulInterval(&ivs, &hasIv, n.A, n.B)
 			aB := nodes[n.A].Op == OpConstI64 || nodes[n.A].Op == OpParamI64
 			bB := nodes[n.B].Op == OpConstI64 || nodes[n.B].Op == OpParamI64
 			if aB != bB {
@@ -232,11 +234,27 @@ func (vp *VerifiedProgram) EmitARM64NEONNullable() ([]uint32, []byte, error) {
 				if aB {
 					cIdx, vIdx = n.A, n.B
 				}
-				var bHi uint32
-				if pl.mulConstHi[cIdx] >= 0 {
-					bHi = vreg(pl.mulConstHi[cIdx])
+				if mk == mulUnsigned32 {
+					a.neonXtn2S(vScr, vreg(pl.loc[vIdx]))
+					a.neonUmull2D(vd, vScr, vreg(pl.mulConstLo[cIdx]))
+				} else if mk == mulSigned32 {
+					a.neonXtn2S(vScr, vreg(pl.loc[vIdx]))
+					a.neonSmull2D(vd, vScr, vreg(pl.mulConstLo[cIdx]))
+				} else {
+					var bHi uint32
+					if pl.mulConstHi[cIdx] >= 0 {
+						bHi = vreg(pl.mulConstHi[cIdx])
+					}
+					a.emitNEONMulByParts2D(vd, vreg(pl.loc[vIdx]), vreg(pl.mulConstLo[cIdx]), bHi, pl.mulConstHiZero[cIdx], vScr, vScr2)
 				}
-				a.emitNEONMulByParts2D(vd, vreg(pl.loc[vIdx]), vreg(pl.mulConstLo[cIdx]), bHi, pl.mulConstHiZero[cIdx], vScr, vScr2)
+			} else if mk == mulUnsigned32 {
+				a.neonXtn2S(vScr, vreg(pl.loc[n.A]))
+				a.neonXtn2S(vScr2, vreg(pl.loc[n.B]))
+				a.neonUmull2D(vd, vScr, vScr2)
+			} else if mk == mulSigned32 {
+				a.neonXtn2S(vScr, vreg(pl.loc[n.A]))
+				a.neonXtn2S(vScr2, vreg(pl.loc[n.B]))
+				a.neonSmull2D(vd, vScr, vScr2)
 			} else {
 				a.emitNEONMul2D(vd, vreg(pl.loc[n.A]), vreg(pl.loc[n.B]), vScr, vScr2, vOpScr2)
 			}
@@ -1401,13 +1419,13 @@ func (vp *VerifiedProgram) planARM64NEONNullableMode(shareDivRegs bool) (*neonNu
 
 	var nextColGPR uint8
 	for c := range p.NumCols {
-		if usedCols[c] && nextColGPR < 8 {
-			pl.colReg[c] = int8(8 + nextColGPR)
+		if usedCols[c] && int(nextColGPR) < len(a64ColGPRPool) {
+			pl.colReg[c] = int8(a64ColGPRPool[nextColGPR])
 			nextColGPR++
 		}
 	}
 
-	top := 24
+	top := len(a64VecPool)
 	takeTop := func() (int8, bool) {
 		if top <= 0 {
 			return -1, false
@@ -1686,11 +1704,11 @@ func (vp *VerifiedProgram) planARM64NEONNullableMode(shareDivRegs bool) (*neonNu
 
 	// Linear scan over poolSize regs; free strictly dead regs (lastUse[o] < i)
 	// so destination value/null regs never alias inputs during multi-step 3VL ops.
-	var owner [24]int
+	var owner [32]int
 	for r := range owner {
 		owner[r] = -1
 	}
-	freeMask := uint32((1 << uint(poolSize)) - 1)
+	freeMask := uint32((uint64(1) << uint(poolSize)) - 1)
 	allocReg := func(nodeIdx int) (int8, bool) {
 		for r := range poolSize {
 			if freeMask&(1<<uint(r)) != 0 {

@@ -1087,6 +1087,19 @@ func liftARM64Loop(c *smtCtx, words []uint32, inp *tvInputs) (*tvState, error) {
 			if err := writeReg(st, rd, bvVal(c.bvMul(readReg(st, rn).bv, readReg(st, rm).bv))); err != nil {
 				return 0, nil, -1, nil, err
 			}
+		// MADD / MSUB Xd, Xn, Xm, Xa (o0 = bit 15)
+		case (w & 0xFFE00000) == 0x9B000000:
+			ra := (w >> 10) & 31
+			prod := c.bvMul(readReg(st, rn).bv, readReg(st, rm).bv)
+			var res string
+			if ((w >> 15) & 1) == 0 {
+				res = c.bvAdd(readReg(st, ra).bv, prod)
+			} else {
+				res = c.bvSub(readReg(st, ra).bv, prod)
+			}
+			if err := writeReg(st, rd, bvVal(res)); err != nil {
+				return 0, nil, -1, nil, err
+			}
 		// SMULH Xd, Xn, Xm
 		case (w & 0xFFE0FC00) == 0x9B407C00:
 			if err := writeReg(st, rd, bvVal(c.bvMulHiSigned(readReg(st, rn).bv, readReg(st, rm).bv))); err != nil {

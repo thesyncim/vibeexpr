@@ -3,8 +3,6 @@ package exprjit
 import (
 	"math"
 	"sync/atomic"
-
-	"github.com/thesyncim/vibemem/memlife"
 )
 
 const (
@@ -28,7 +26,8 @@ const (
 		stencilNullKindCount*stencilConjSinkCount +
 		stencilBitsetKindCount*stencilConjSinkCount +
 		stencilArithKindCount*stencilArithSinkCount +
-		stencilF64CmpOpCount*stencilF64SinkCount
+		stencilF64CmpOpCount*stencilF64SinkCount +
+		stencilF64CmpOpCount // FloatFast F64Cmp + SumF64
 )
 
 var (
@@ -45,59 +44,6 @@ var (
 	stencilF64CmpOps = [stencilF64CmpOpCount]Op{OpF64Gt, OpF64Ge, OpF64Lt, OpF64Le, OpF64Eq}
 	stencilF64Sinks  = [stencilF64SinkCount]SinkKind{SinkCount, SinkSumF64}
 )
-
-// CompilerScratch holds reusable fixed-size SSA buffers for cold compilation misses.
-type CompilerScratch struct {
-	Nodes [MaxOps]Node
-	Types [MaxOps]ValueType
-}
-
-// Reset clears both scratch buffers so the next borrower starts from zero state.
-func (s *CompilerScratch) Reset() {
-	if s == nil {
-		return
-	}
-	clear(s.Nodes[:])
-	clear(s.Types[:])
-}
-
-// CompilerScratchPool pools CompilerScratch buffers via vibemem/memlife.Pool
-// (zero raw sync.Pool) for cold IR verification and optimization passes.
-type CompilerScratchPool struct {
-	pool memlife.Pool[CompilerScratch]
-}
-
-// NewCompilerScratchPool returns a concurrent pool of reusable CompilerScratch buffers.
-func NewCompilerScratchPool() *CompilerScratchPool {
-	p := &CompilerScratchPool{}
-	p.pool = memlife.NewPool(
-		func() *CompilerScratch { return &CompilerScratch{} },
-		func(s *CompilerScratch) bool {
-			if s == nil {
-				return false
-			}
-			s.Reset()
-			return true
-		},
-	)
-	return p
-}
-
-// Get acquires a clean CompilerScratch buffer from the pool.
-func (p *CompilerScratchPool) Get() *CompilerScratch {
-	if p == nil {
-		return &CompilerScratch{}
-	}
-	return p.pool.Get()
-}
-
-// Put resets and returns s to the pool. Safe on nil receiver or nil s.
-func (p *CompilerScratchPool) Put(s *CompilerScratch) {
-	if p == nil || s == nil {
-		return
-	}
-	p.pool.Put(s)
-}
 
 // StencilBank holds pre-verified, oracle-checked parameterized SQL stencils
 // packed into a single sealed W^X RX slab via CodeCache.CompileBatch.
@@ -118,6 +64,7 @@ type StencilBank struct {
 	i64BitsetConj [stencilBitsetKindCount][stencilConjSinkCount]*CompiledProgram
 	i64ArithCmp   [stencilArithKindCount][stencilArithSinkCount]*CompiledProgram
 	f64Cmp        [stencilF64CmpOpCount][stencilF64SinkCount]*CompiledProgram
+	f64CmpFast    [stencilF64CmpOpCount]*CompiledProgram
 
 	all         [TotalStencilBankCount]*CompiledProgram
 	count       int
@@ -208,6 +155,10 @@ func NewStencilBank(cache *CodeCache) (*StencilBank, error) {
 			idx++
 		}
 	}
+	for oi := range stencilF64CmpOpCount {
+		b.f64CmpFast[oi] = handles[idx]
+		idx++
+	}
 	for _, h := range handles {
 		if h != nil && h.IsNative() {
 			b.nativeCount++
@@ -256,6 +207,11 @@ func buildStencilPrograms() []*Program {
 		for _, sink := range stencilF64Sinks {
 			progs = append(progs, makeF64CmpStencil(op, sink))
 		}
+	}
+	for _, op := range stencilF64CmpOps {
+		pf := makeF64CmpStencil(op, SinkSumF64)
+		pf.FloatMode = FloatFast
+		progs = append(progs, pf)
 	}
 	return progs
 }
@@ -631,7 +587,7 @@ func (b *StencilBank) matchInternal(p *Program) (cp *CompiledProgram, paramsI64 
 		if si < 0 || !matchValueNode(p, needVal, OpF64ColRef, 1) {
 			return nil, paramsI64, paramsF64, false, false
 		}
-		if needVal && (p.NumCols < 2 || p.FloatMode != FloatStrict) {
+		if needVal && p.NumCols < 2 {
 			return nil, paramsI64, paramsF64, false, false
 		}
 		oi, val, lit, matched := matchF64CmpCol0(nodes, p.FilterNode, flt)
@@ -640,6 +596,12 @@ func (b *StencilBank) matchInternal(p *Program) (cp *CompiledProgram, paramsI64 
 		}
 		if lit {
 			paramsF64[0] = val
+		}
+		if needVal && p.FloatMode == FloatFast {
+			return b.f64CmpFast[oi], paramsI64, paramsF64, lit, true
+		}
+		if needVal && p.FloatMode != FloatStrict {
+			return nil, paramsI64, paramsF64, false, false
 		}
 		return b.f64Cmp[oi][si], paramsI64, paramsF64, lit, true
 

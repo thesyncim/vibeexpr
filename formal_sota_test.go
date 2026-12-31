@@ -554,37 +554,11 @@ func TestFormalOptimizerAndZoneMapSoundness(t *testing.T) {
 // invalid shifts, untrusted prefetches, non-pointer batchArgs dereferences, and
 // missing VZEROUPPER on every new ARM64 and AMD64 instruction.
 func TestFormalVerifierSoundnessExhaustive(t *testing.T) {
-	// ARM64 callee-saved V8..V15 rejected across all new vector ops.
-	for r := uint32(8); r <= 15; r++ {
-		badCases := []struct {
-			name string
-			word uint32
-		}{
-			{"cmtst_dst", 0x4EE08C00 | r},
-			{"cmtst_rn", 0x4EE08C00 | (r << 5)},
-			{"cmtst_rm", 0x4EE08C00 | (r << 16)},
-			{"bic_dst", 0x4E601C00 | r},
-			{"bic_rn", 0x4E601C00 | (r << 5)},
-			{"bic_rm", 0x4E601C00 | (r << 16)},
-			{"shl_dst", 0x4F405400 | (1 << 16) | r},
-			{"shl_rn", 0x4F405400 | (1 << 16) | (r << 5)},
-			{"sshr_dst", 0x4F000400 | (127 << 16) | r},
-			{"sshr_rn", 0x4F000400 | (127 << 16) | (r << 5)},
-			{"add_dst", 0x4EE08400 | r},
-			{"ldrq_dst", 0x3DC00000 | (3 << 5) | r},
-			{"dup_dst", 0x4E080C00 | (3 << 5) | r},
-			{"umov_src", 0x4E083C00 | (r << 5) | 3},
-		}
-		for _, bc := range badCases {
-			if err := VerifyARM64Code([]uint32{bc.word, a64RET}); err == nil {
-				t.Errorf("ARM64 verifier accepted forbidden V%d in %s (%#08x)", r, bc.name, bc.word)
-			}
-		}
-	}
-	// ARM64 forbidden GPRs X16..X30, SP(31), X0(argsPtr).
-	for r := uint32(16); r <= 31; r++ {
+	// ARM64 callee-saved V8..V15 are now permitted (saved/restored by callJITCode).
+	// ARM64 forbidden GPRs: X16..X18, X27..X30, SP(31).
+	for _, r := range []uint32{16, 17, 18, 27, 28, 29, 30, 31} {
 		if err := VerifyARM64Code([]uint32{0xD2800000 | r, a64RET}); err == nil {
-			t.Errorf("ARM64 verifier accepted write to X%d", r)
+			t.Errorf("ARM64 verifier accepted write to forbidden X%d", r)
 		}
 	}
 	// ARM64 shift==0 rejected.
@@ -602,28 +576,28 @@ func TestFormalVerifierSoundnessExhaustive(t *testing.T) {
 		}
 	}
 
-	// AMD64 forbidden YMM8..YMM15 across VPANDN, VPSLLQ, VMOVMSKPD.
+	// AMD64 YMM8..YMM15 are now permitted across VPANDN, VPSLLQ, VMOVMSKPD.
 	for y := uint8(8); y <= 15; y++ {
 		var a x64Asm
 		a.vpandn(y, 0, 1)
 		a.vzeroupper()
 		a.emit(0xC3)
-		if err := VerifyAMD64Code(a.b); err == nil {
-			t.Errorf("AMD64 verifier accepted VPANDN dst YMM%d", y)
+		if err := VerifyAMD64Code(a.b); err != nil {
+			t.Errorf("AMD64 verifier rejected VPANDN dst YMM%d: %v", y, err)
 		}
 		var b x64Asm
 		b.vpsllqImm(y, 0, 4)
 		b.vzeroupper()
 		b.emit(0xC3)
-		if err := VerifyAMD64Code(b.b); err == nil {
-			t.Errorf("AMD64 verifier accepted VPSLLQ dst YMM%d", y)
+		if err := VerifyAMD64Code(b.b); err != nil {
+			t.Errorf("AMD64 verifier rejected VPSLLQ dst YMM%d: %v", y, err)
 		}
 		var c x64Asm
 		c.vmovmskpd(x64RAX, y)
 		c.vzeroupper()
 		c.emit(0xC3)
-		if err := VerifyAMD64Code(c.b); err == nil {
-			t.Errorf("AMD64 verifier accepted VMOVMSKPD src YMM%d", y)
+		if err := VerifyAMD64Code(c.b); err != nil {
+			t.Errorf("AMD64 verifier rejected VMOVMSKPD src YMM%d: %v", y, err)
 		}
 	}
 	// AMD64 forged deref from non-pointer offsets (offParams..offParams+120, HashGroups, HashTouchedLen/Cap).
