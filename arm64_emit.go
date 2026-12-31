@@ -175,6 +175,25 @@ func (a *a64Asm) cmp(rn, rm uint32) {
 func (a *a64Asm) smulh(rd, rn, rm uint32) {
 	a.emit(0x9B407C00 | ((rm & 31) << 16) | ((rn & 31) << 5) | (rd & 31))
 }
+func (a *a64Asm) madd(rd, rn, rm, ra uint32) {
+	a.emit(0x9B000000 | ((rm & 31) << 16) | ((ra & 31) << 10) | ((rn & 31) << 5) | (rd & 31))
+}
+func (a *a64Asm) msub(rd, rn, rm, ra uint32) {
+	a.emit(0x9B008000 | ((rm & 31) << 16) | ((ra & 31) << 10) | ((rn & 31) << 5) | (rd & 31))
+}
+func (a *a64Asm) tstRR(rn, rm uint32) {
+	a.emit(0xEA000000 | ((rm & 31) << 16) | ((rn & 31) << 5) | a64XZR)
+}
+func (a *a64Asm) tbz(rt, bit uint32, relWords int) {
+	b5 := (bit >> 5) & 1
+	b40 := bit & 31
+	a.emit(0x36000000 | (b5 << 31) | (b40 << 19) | (uint32(relWords&0x3FFF) << 5) | (rt & 31))
+}
+func (a *a64Asm) tbnz(rt, bit uint32, relWords int) {
+	b5 := (bit >> 5) & 1
+	b40 := bit & 31
+	a.emit(0x37000000 | (b5 << 31) | (b40 << 19) | (uint32(relWords&0x3FFF) << 5) | (rt & 31))
+}
 func (a *a64Asm) asrImm(rd, rn, s uint32) {
 	s &= 63
 	a.emit(0x9340FC00 | (s << 16) | ((rn & 31) << 5) | (rd & 31))
@@ -229,8 +248,7 @@ func (a *a64Asm) emitMagicDivMod(dst, ra uint32, d int64, isMod bool) {
 	}
 	if isMod {
 		a.loadImm64(a64TmpB, d)
-		a.mul(a64TmpA, a64TmpA, a64TmpB)
-		a.sub(dst, src, a64TmpA)
+		a.msub(dst, a64TmpA, a64TmpB, src)
 	} else if dst != a64TmpA {
 		a.orr(dst, a64XZR, a64TmpA)
 	}

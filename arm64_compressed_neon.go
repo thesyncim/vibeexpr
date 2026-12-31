@@ -1025,7 +1025,7 @@ func tryPlanARM64CompressedNEON(p *Program, pinWidths, noNull bool) (*compNEONPl
 	}
 
 	dynCount := len(a64VecPool) - int(nextVec)
-	var owner [24]int
+	var owner [32]int
 	for r := range dynCount {
 		owner[r] = -1
 	}

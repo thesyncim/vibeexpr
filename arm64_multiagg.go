@@ -78,7 +78,7 @@ func (vp *VerifiedProgram) isNEONMultiAggEligible() bool {
 		}
 	}
 	extraRegs := vp.multiAggNEONExtraRegs()
-	return len(p.Nodes)+activeAggs+extraRegs <= 22
+	return len(p.Nodes)+activeAggs+extraRegs <= 30
 }
 
 // multiAggNEONExtraRegs counts extra vector registers (beyond node regs, agg
@@ -150,7 +150,7 @@ func (vp *VerifiedProgram) emitARM64MultiAggNEON() ([]uint32, []byte, error) {
 		}
 	}
 	extraRegs := vp.multiAggNEONExtraRegs()
-	dual := len(nodes)+2*activeAggs+extraRegs <= 22
+	dual := len(nodes)+2*activeAggs+extraRegs <= 30
 	var vAgg1 [MaxAggs]uint32
 	var vAgg2 [MaxAggs]uint32
 	nextPool := len(nodes)
@@ -219,7 +219,7 @@ func (vp *VerifiedProgram) emitARM64MultiAggNEON() ([]uint32, []byte, error) {
 		nextPool++
 	}
 	vCnt2 := int8(-1)
-	if dual && p.FilterNode >= 0 && nextPool < 22 {
+	if dual && p.FilterNode >= 0 && nextPool < 30 {
 		vCnt2 = int8(a64VecPool[nextPool])
 		nextPool++
 	}
@@ -235,10 +235,10 @@ func (vp *VerifiedProgram) emitARM64MultiAggNEON() ([]uint32, []byte, error) {
 	for c := range colReg {
 		colReg[c] = -1
 	}
-	nextColGPR := uint32(8)
+	nextColGPR := 0
 	for c := range p.NumCols {
-		if usedCols[c] && nextColGPR < 16 {
-			colReg[c] = int8(nextColGPR)
+		if usedCols[c] && nextColGPR < len(a64ColGPRPool) {
+			colReg[c] = int8(a64ColGPRPool[nextColGPR])
 			nextColGPR++
 		}
 	}

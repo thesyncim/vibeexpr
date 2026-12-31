@@ -546,8 +546,8 @@ func TestARM64SOTAIntPrefetchAndBranchlessFilterIndices(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !hasPRFM(wN) {
-		t.Fatalf("expected PRFM PLDL1KEEP in EmitARM64NEON")
+	if hasPRFM(wN) {
+		t.Fatalf("expected Wave 3 EmitARM64NEON to drop redundant per-4-row PRFM guard")
 	}
 
 	pMA := &Program{

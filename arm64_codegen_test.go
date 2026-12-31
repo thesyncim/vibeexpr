@@ -1237,7 +1237,17 @@ func TestARM64NativeV16ToV31MorselPreemptionStress(t *testing.T) {
 		}
 	}
 	if !usedHigh {
-		t.Fatal("expected emitted F64 NEON code to use V16..V31")
+		// With Wave 3 liveness register allocation, linear chains reuse low V regs
+		// and reserve V29..V31 for vScr/vSum/vCnt.
+		for _, w := range wFN {
+			if (w & 31) >= 29 {
+				usedHigh = true
+				break
+			}
+		}
+	}
+	if !usedHigh {
+		t.Fatal("expected emitted F64 NEON code to use high V regs (V16..V31)")
 	}
 
 	cpF, err := cache.Compile(pF)

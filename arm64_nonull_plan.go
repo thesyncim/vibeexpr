@@ -289,8 +289,8 @@ func (p *Program) buildNoNullPlan() (noNullPlan, int) {
 	var schedule noNullSchedule
 	pl.schedule(&schedule)
 
-	// Hoist as many used column base pointers as possible while avoiding spills
-	// (eliminating spills + unlocking 4x unroll beats hoisting an extra pointer).
+	// First hoist up to 8 active column base pointers into callee-saved X19..X26,
+	// leaving all of X6..X15 free for sink state and SSA node values.
 	var columns [MaxCols]int
 	usedList := columns[:0]
 	for c := range p.NumCols {
@@ -298,9 +298,17 @@ func (p *Program) buildNoNullPlan() (noNullPlan, int) {
 			usedList = append(usedList, c)
 		}
 	}
-	// The scan needs only the number of hoisted pointers. Assign their
-	// registers once, after choosing the highest hoist count with fewest spills.
-	maxHoist := min(len(usedList), 16-int(sinkEnd)-3)
+	savedUsed := 0
+	for _, c := range usedList {
+		if savedUsed >= 8 {
+			break
+		}
+		pl.colReg[c] = int8(19 + savedUsed)
+		savedUsed++
+	}
+	remCols := usedList[savedUsed:]
+	// Any remaining columns beyond 8 may spill into X6..X15 when doing so causes zero extra spills.
+	maxHoist := min(len(remCols), max(0, 16-int(sinkEnd)-3))
 	bestSpills, bestHoist := len(nodes)+1, 0
 	for hoist := maxHoist; hoist >= 0; hoist-- {
 		spills := pl.tryAlloc(&schedule, sinkEnd+uint32(hoist))
@@ -315,41 +323,69 @@ func (p *Program) buildNoNullPlan() (noNullPlan, int) {
 	if bestBase := sinkEnd + uint32(bestHoist); pl.valBase != bestBase {
 		pl.tryAlloc(&schedule, bestBase)
 	}
-	for i, c := range usedList[:bestHoist] {
+	for i, c := range remCols[:bestHoist] {
 		pl.colReg[c] = int8(sinkEnd) + int8(i)
 	}
 	if bestSpills == 0 {
-		pl.hoistBitsetRegs(schedule.order[:schedule.count])
+		pl.hoistBitsetRegs(schedule.order[:schedule.count], uint32(19+savedUsed))
 	}
 	return pl, bestSpills
 }
 
-// hoistBitsetRegs uses the caller-saved registers left after sink, column
-// and value allocation for bitset pointers and loop constants.
-func (pl *noNullPlan) hoistBitsetRegs(order []int) {
+// hoistBitsetRegs uses the callee-saved registers left in [savedNext..26] first,
+// then any caller-saved registers left after sink, column, and value allocation.
+func (pl *noNullPlan) hoistBitsetRegs(order []int, savedNext uint32) {
 	nextFree := pl.valBase
 	for _, i := range order {
 		nextFree = max(nextFree, pl.valBase+uint32(pl.loc[i])+1)
 	}
+	take1 := func() (int8, bool) {
+		if savedNext <= 26 {
+			r := int8(savedNext)
+			savedNext++
+			return r, true
+		}
+		if nextFree < 16 {
+			r := int8(nextFree)
+			nextFree++
+			return r, true
+		}
+		return -1, false
+	}
+	take2 := func() (int8, int8, bool) {
+		if savedNext+1 <= 26 {
+			r0, r1 := int8(savedNext), int8(savedNext+1)
+			savedNext += 2
+			return r0, r1, true
+		}
+		if nextFree+2 <= 16 {
+			r0, r1 := int8(nextFree), int8(nextFree+1)
+			nextFree += 2
+			return r0, r1, true
+		}
+		return -1, -1, false
+	}
 	if pl.cp != nil {
 		for _, ct := range pl.cp.conjuncts {
-			if !ct.bitset || nextFree+2 > 16 {
+			if !ct.bitset {
 				continue
 			}
 			n := pl.p.Nodes[ct.node]
 			if n.Op == OpBitsetLookup {
 				if pl.singlePtrReg < 0 {
-					pl.singlePtrReg = int8(nextFree)
-					pl.singleBitsReg = int8(nextFree + 1)
-					nextFree += 2
+					if r0, r1, ok := take2(); ok {
+						pl.singlePtrReg = r0
+						pl.singleBitsReg = r1
+					}
 				}
 				continue
 			}
 			slot := int(n.Imm) & (MaxBitsets - 1)
 			if pl.slotPtrReg[slot] < 0 {
-				pl.slotPtrReg[slot] = int8(nextFree)
-				pl.slotBitsReg[slot] = int8(nextFree + 1)
-				nextFree += 2
+				if r0, r1, ok := take2(); ok {
+					pl.slotPtrReg[slot] = r0
+					pl.slotBitsReg[slot] = r1
+				}
 			}
 		}
 	}
@@ -359,50 +395,53 @@ func (pl *noNullPlan) hoistBitsetRegs(order []int) {
 		if !pl.live[i] {
 			continue
 		}
-		if n.Op == OpHashMix64 && pl.mixC1Reg < 0 && nextFree+2 <= 16 {
-			pl.mixC1Reg = int8(nextFree)
-			pl.mixC2Reg = int8(nextFree + 1)
-			nextFree += 2
+		if n.Op == OpHashMix64 && pl.mixC1Reg < 0 {
+			if r0, r1, ok := take2(); ok {
+				pl.mixC1Reg = r0
+				pl.mixC2Reg = r1
+			}
 		}
-		if (n.Op == OpDivConst || n.Op == OpModConst) && pl.divMagicReg < 0 && nextFree+1 <= 16 {
+		if (n.Op == OpDivConst || n.Op == OpModConst) && pl.divMagicReg < 0 {
 			d := n.Imm
 			if d != 1 && d != -1 && d != math.MinInt64 {
-				md := ComputeMagicDiv64(d)
-				pl.divMagicReg = int8(nextFree)
-				pl.divMagicVal = md.Magic
-
-				nextFree++
+				if r, ok := take1(); ok {
+					md := ComputeMagicDiv64(d)
+					pl.divMagicReg = r
+					pl.divMagicVal = md.Magic
+				}
 			}
 		}
 	}
-	if pl.p.Sink == SinkGroupMinMaxSumCount && nextFree+2 <= 16 {
-		pl.groupMinsReg = int8(nextFree)
-		pl.groupMaxsReg = int8(nextFree + 1)
-		nextFree += 2
+	if pl.p.Sink == SinkGroupMinMaxSumCount {
+		if r0, r1, ok := take2(); ok {
+			pl.groupMinsReg = r0
+			pl.groupMaxsReg = r1
+		}
 	}
-	if pl.p.Sink == SinkFilterBitmask && pl.cp == nil && nextFree < 16 {
-		pl.regBitAcc = nextFree
-		nextFree++
+	if pl.p.Sink == SinkFilterBitmask && pl.cp == nil {
+		if r, ok := take1(); ok {
+			pl.regBitAcc = uint32(r)
+		}
 	}
-	// Hoist OpParamI64 runtime parameter values into unused caller-saved regs.
+	// Hoist OpParamI64 runtime parameter values into unused regs.
 	for i, n := range pl.p.Nodes {
 		if !pl.live[i] {
 			continue
 		}
-		if n.Op == OpParamI64 && pl.paramReg[n.Imm] < 0 && nextFree < 16 {
-			pl.paramReg[n.Imm] = int8(nextFree)
-			nextFree++
+		if n.Op == OpParamI64 && pl.paramReg[n.Imm] < 0 {
+			if r, ok := take1(); ok {
+				pl.paramReg[n.Imm] = r
+			}
 		}
 	}
-	// Reserve any remaining caller-saved registers for per-unroll-iteration
-	// row pointers (colBase + row*8), eliminating ADD X5, X1, #k on rows 1..3.
+	// Reserve any remaining registers for per-unroll-iteration row pointers (colBase + row*8).
 	for c := range pl.p.NumCols {
-		if nextFree >= 16 {
-			break
-		}
 		if pl.colReg[c] >= 0 {
-			pl.rowPtrReg[c] = int8(nextFree)
-			nextFree++
+			if r, ok := take1(); ok {
+				pl.rowPtrReg[c] = r
+			} else {
+				break
+			}
 		}
 	}
 }

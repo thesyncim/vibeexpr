@@ -1401,13 +1401,13 @@ func (vp *VerifiedProgram) planARM64NEONNullableMode(shareDivRegs bool) (*neonNu
 
 	var nextColGPR uint8
 	for c := range p.NumCols {
-		if usedCols[c] && nextColGPR < 8 {
-			pl.colReg[c] = int8(8 + nextColGPR)
+		if usedCols[c] && int(nextColGPR) < len(a64ColGPRPool) {
+			pl.colReg[c] = int8(a64ColGPRPool[nextColGPR])
 			nextColGPR++
 		}
 	}
 
-	top := 24
+	top := len(a64VecPool)
 	takeTop := func() (int8, bool) {
 		if top <= 0 {
 			return -1, false
@@ -1686,11 +1686,11 @@ func (vp *VerifiedProgram) planARM64NEONNullableMode(shareDivRegs bool) (*neonNu
 
 	// Linear scan over poolSize regs; free strictly dead regs (lastUse[o] < i)
 	// so destination value/null regs never alias inputs during multi-step 3VL ops.
-	var owner [24]int
+	var owner [32]int
 	for r := range owner {
 		owner[r] = -1
 	}
-	freeMask := uint32((1 << uint(poolSize)) - 1)
+	freeMask := uint32((uint64(1) << uint(poolSize)) - 1)
 	allocReg := func(nodeIdx int) (int8, bool) {
 		for r := range poolSize {
 			if freeMask&(1<<uint(r)) != 0 {

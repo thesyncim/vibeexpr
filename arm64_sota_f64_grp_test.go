@@ -412,18 +412,34 @@ func TestARM64SOTAF64GrpMinMaxSumCountF64(t *testing.T) {
 	vals := []float64{1, 2, 3, 4, 5, 6, 7, 8, 9, 10, -1, 0, 20}
 	checkF64NEONBoth(t, "MM_single_acc_15nodes", &p15, &EvalInput{RowCount: len(vals), F64Cols: [MaxCols][]float64{0: vals}}, EvalResult{}, false)
 
-	nodes17 := make([]Node, 0, 17)
-	nodes17 = append(nodes17, F64ColRef(0))
-	for i := range 16 {
-		nodes17 = append(nodes17, f64Node(OpF64Add, int32(i), 0, -1))
+	// Keep 24 live F64 columns simultaneously to exceed the 23-register SinkMinMaxSumCountF64 pool.
+	nodesOver := make([]Node, 0, 48)
+	for c := range 24 {
+		nodesOver = append(nodesOver, F64ColRef(uint8(c)))
 	}
-	p17 := Program{NumCols: 1, Nodes: nodes17, FilterNode: -1, ValueNode: 16, Sink: SinkMinMaxSumCountF64}
-	vp17, err := VerifyIR(&p17)
+	var cur []int32
+	for c := range 24 {
+		cur = append(cur, int32(c))
+	}
+	for len(cur) > 1 {
+		var next []int32
+		for i := 0; i < len(cur); i += 2 {
+			if i+1 < len(cur) {
+				nodesOver = append(nodesOver, f64Node(OpF64Add, cur[i], cur[i+1], -1))
+				next = append(next, int32(len(nodesOver)-1))
+			} else {
+				next = append(next, cur[i])
+			}
+		}
+		cur = next
+	}
+	pOver := Program{NumCols: 24, Nodes: nodesOver, FilterNode: -1, ValueNode: int(cur[0]), Sink: SinkMinMaxSumCountF64}
+	vpOver, err := VerifyIR(&pOver)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := vp17.EmitARM64F64NEON(); !errors.Is(err, ErrUnsupported) {
-		t.Fatalf("expected ErrUnsupported for 17-node SinkMinMaxSumCountF64, got %v", err)
+	if _, _, err := vpOver.EmitARM64F64NEON(); !errors.Is(err, ErrUnsupported) {
+		t.Fatalf("expected ErrUnsupported for 24-live-col SinkMinMaxSumCountF64, got %v", err)
 	}
 
 	// Mixed OpI64ToF64 (strictSeqSum bit-exact).
