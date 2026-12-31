@@ -55,10 +55,10 @@ func (a *a64Asm) emitHashProbeSlotWith(i int, n Node, dst uint32, earlyExit *[]i
 	// Load probe key into a64TmpA (preserves X4 = ProbeSlotCap[slot]).
 	ra := loadKey()
 
-	// Save X6 (nullLo) and X7 (nullHi) in reserved tail spill slots.
+	// Save X6 (nullLo) and X7 (nullHi) in dedicated scratch spill slots.
 	const (
-		saveNullLoOff = uint32((MaxOps - 2) * 8)
-		saveNullHiOff = uint32((MaxOps - 1) * 8)
+		saveNullLoOff = uint32((MaxOps + 0) * 8)
+		saveNullHiOff = uint32((MaxOps + 1) * 8)
 	)
 	a.ldrOff(a64TmpC, a64Args, offSpill)
 	a.strOff(a64NullLo, a64TmpC, saveNullLoOff)
@@ -209,10 +209,10 @@ func (a *a64Asm) emitBloomProbeWith(i int, n Node, dst uint32, earlyExit *[]int,
 	// Load probe key into a64TmpA (preserves X4, X6, X7).
 	ra := loadKey()
 
-	// Save X6 (nullLo) and X7 (nullHi) in reserved tail spill slots.
+	// Save X6 (nullLo) and X7 (nullHi) in dedicated scratch spill slots.
 	const (
-		saveNullLoOff = uint32((MaxOps - 2) * 8)
-		saveNullHiOff = uint32((MaxOps - 1) * 8)
+		saveNullLoOff = uint32((MaxOps + 0) * 8)
+		saveNullHiOff = uint32((MaxOps + 1) * 8)
 	)
 	a.ldrOff(a64TmpC, a64Args, offSpill)
 	a.strOff(a64NullLo, a64TmpC, saveNullLoOff)

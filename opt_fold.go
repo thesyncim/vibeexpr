@@ -124,10 +124,6 @@ func compressedColRange(n Node) ivRange {
 		half := int64(1) << (w - 1)
 		return ivRange{lo: -half, hi: half - 1}
 	case OpColRefFOR:
-		maxU := (uint64(1) << w) - 1
-		if n.Imm <= math.MaxInt64-int64(maxU) {
-			return ivRange{lo: n.Imm, hi: n.Imm + int64(maxU)}
-		}
 		return fullRange()
 	default:
 		return fullRange()

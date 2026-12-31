@@ -11,6 +11,9 @@ import (
 const (
 	// MaxOps bounds the number of SSA nodes in one expression DAG.
 	MaxOps = 128
+	// spillScratchSlots reserves dedicated scratch slots beyond SSA node indices
+	// MaxOps..MaxOps+spillScratchSlots-1 so emitters never alias live node spills.
+	spillScratchSlots = 16
 	// MaxCols bounds the number of input int64/float64 columns referenced by a program.
 	MaxCols = 32
 	// MaxBitsets bounds the number of multi-bitmap slots probed by OpBitsetSlot.

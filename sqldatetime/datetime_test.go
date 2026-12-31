@@ -92,3 +92,97 @@ func TestDateTimeZeroAlloc(t *testing.T) {
 		t.Fatalf("sqldatetime hot paths allocated %.2f/run", allocs)
 	}
 }
+
+func TestDateTimeParsingEdgeCases(t *testing.T) {
+	validCases := []struct {
+		in   string
+		want string
+	}{
+		// Lowercase 'z'
+		{"2026-05-10T12:34:56z", "2026-05-10T12:34:56.000000Z"},
+		{"2026-05-10 12:34:56.123456z", "2026-05-10T12:34:56.123456Z"},
+		// Compact 4-digit TZ offsets (±HHMM)
+		{"2026-05-10T12:30:00+0530", "2026-05-10T07:00:00.000000Z"},
+		{"2026-05-10T12:30:00-0800", "2026-05-10T20:30:00.000000Z"},
+		{"2026-05-10 12:30:00.25+0000", "2026-05-10T12:30:00.250000Z"},
+		// 24:00:00 end-of-day
+		{"2026-05-10T24:00:00Z", "2026-05-11T00:00:00.000000Z"},
+		{"2026-05-10 24:00:00.000000Z", "2026-05-11T00:00:00.000000Z"},
+		{"2026-05-10T24:00:00.000000000000z", "2026-05-11T00:00:00.000000Z"},
+		{"2024-02-28T24:00:00Z", "2024-02-29T00:00:00.000000Z"},
+		{"2025-02-28T24:00:00Z", "2025-03-01T00:00:00.000000Z"},
+		{"2026-12-31T24:00:00Z", "2027-01-01T00:00:00.000000Z"},
+		// Sub-microsecond half-up rounding & >9 fractional digits
+		{"2026-05-10T12:00:00.1234564Z", "2026-05-10T12:00:00.123456Z"},
+		{"2026-05-10T12:00:00.1234565Z", "2026-05-10T12:00:00.123457Z"},
+		{"2026-05-10T12:00:00.1234564999999Z", "2026-05-10T12:00:00.123456Z"},
+		{"2026-05-10T12:00:00.1234565000001Z", "2026-05-10T12:00:00.123457Z"},
+		{"2026-05-10T12:00:00.9999995Z", "2026-05-10T12:00:01.000000Z"},
+		{"2026-05-10T23:59:59.9999999Z", "2026-05-11T00:00:00.000000Z"},
+		{"2026-12-31T23:59:59.999999999999Z", "2027-01-01T00:00:00.000000Z"},
+	}
+	for _, tc := range validCases {
+		ts, ok := ParseTimestamp(tc.in)
+		if !ok {
+			t.Fatalf("ParseTimestamp(%q) failed, want %s", tc.in, tc.want)
+		}
+		if got := FormatCanonicalTimestamptzUTC(ts); got != tc.want {
+			t.Fatalf("ParseTimestamp(%q) = %q, want %q", tc.in, got, tc.want)
+		}
+	}
+
+	invalidCases := []string{
+		"0000-01-01",
+		"0000-01-01T00:00:00Z",
+		"0000-12-31 23:59:59+00:00",
+		"2026-05-10T24:00:01Z",
+		"2026-05-10T24:01:00Z",
+		"2026-05-10T24:00:00.1Z",
+		"2026-05-10T24:00:00.0000000001Z",
+		"9999-12-31T24:00:00Z",
+		"9999-12-31T23:59:59.9999999Z",
+	}
+	for _, s := range invalidCases {
+		if ts, ok := ParseTimestamp(s); ok {
+			t.Fatalf("ParseTimestamp(%q) succeeded with %v, want rejection", s, ts)
+		}
+		if len(s) >= 19 {
+			if ts, ok := ParseTimestampWithTime(s); ok {
+				t.Fatalf("ParseTimestampWithTime(%q) succeeded with %v, want rejection", s, ts)
+			}
+		}
+		if _, _, ok := ParseTimestampForArith(s); ok {
+			t.Fatalf("ParseTimestampForArith(%q) succeeded, want rejection", s)
+		}
+	}
+	if IsCanonicalTimestamptzString("0000-01-01T00:00:00.000000Z") {
+		t.Fatal("expected year 0000 canonical string rejected")
+	}
+	if IsCanonicalTimestamptzASCII([]byte("0000-01-01T00:00:00.000000Z")) {
+		t.Fatal("expected year 0000 canonical ASCII rejected")
+	}
+
+	// AppendTimestampIntervalArith year overflow/underflow bounds [0001..9999].
+	arithOutOfRange := []struct {
+		ts       string
+		years    int
+		days     int
+		dur      time.Duration
+		subtract bool
+	}{
+		{"9999-12-31", 0, 1, 0, false},
+		{"9999-12-31", 1, 0, 0, false},
+		{"9999-12-31T23:59:59Z", 0, 0, time.Second, false},
+		{"9999-12-31T20:00:00-05:00", 0, 0, 0, false},
+		{"0001-01-01", 0, 1, 0, true},
+		{"0001-01-01", 2, 0, 0, true},
+		{"0001-01-01T00:00:00Z", 0, 0, time.Second, true},
+		{"0001-01-01T00:00:00+05:00", 0, 0, 0, false},
+	}
+	for _, tc := range arithOutOfRange {
+		if out, ok := AppendTimestampIntervalArith(nil, tc.ts, tc.years, 0, tc.days, tc.dur, tc.subtract); ok {
+			t.Fatalf("AppendTimestampIntervalArith(%q, y=%d, d=%d, dur=%v, sub=%v) = %q, want ok=false",
+				tc.ts, tc.years, tc.days, tc.dur, tc.subtract, out)
+		}
+	}
+}
