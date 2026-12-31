@@ -416,12 +416,12 @@ func compileWireBinaryNative(specs []WireColSpec) (func(in *WireBinaryInput) (in
 	switch runtime.GOARCH {
 	case "arm64":
 		_, code, err = EmitARM64WireBinary(specs)
-		if err == nil {
+		if err == nil && validateNativeWireNoNullSpecs(specs) == nil {
 			_, noNullCode, _ = EmitARM64WireBinaryNoNull(specs)
 		}
 	case "amd64":
 		code, err = EmitAMD64WireBinary(specs)
-		if err == nil {
+		if err == nil && validateNativeWireNoNullSpecs(specs) == nil {
 			noNullCode, _ = EmitAMD64WireBinaryNoNull(specs)
 		}
 	default:

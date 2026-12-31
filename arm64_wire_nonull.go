@@ -31,6 +31,8 @@ func fixedWireRowBytes(specs []WireColSpec) uint64 {
 			total += 6
 		case WireColBool:
 			total += 5
+		case WireColUUID16, WireColUUID16Biased:
+			total += 20
 		default:
 			total += 12
 		}
@@ -55,7 +57,7 @@ func prebakeWireHeader64(rowBytes uint64, numCols uint16) uint64 {
 //   - Separate SelCount == 0 (2x unrolled sequential + odd tail) vs SelCount > 0 loops
 //   - Single 64-bit REV64 + STURX per int64/float64 column payload.
 func EmitARM64WireBinaryNoNull(specs []WireColSpec) ([]uint32, []byte, error) {
-	if err := validateNativeWireSpecs(specs); err != nil {
+	if err := validateNativeWireNoNullSpecs(specs); err != nil {
 		return nil, nil, err
 	}
 	rowBytes := fixedWireRowBytes(specs)
@@ -125,7 +127,7 @@ func EmitARM64WireBinaryNoNull(specs []WireColSpec) ([]uint32, []byte, error) {
 	a.ldrOff(rOutPos, w64Args, offWireOutPos)
 	oobBranches = append(oobBranches, a.pos())
 	a.cbz(rOutPtr, 0)
-	for i := range specs {
+	for i, s := range specs {
 		dst := rTmpA
 		if colBase[i] >= 0 {
 			dst = uint32(colBase[i])
@@ -133,6 +135,11 @@ func EmitARM64WireBinaryNoNull(specs []WireColSpec) ([]uint32, []byte, error) {
 		a.ldrOff(dst, w64Args, offWireColPtrs+uint32(i)*8)
 		oobBranches = append(oobBranches, a.pos())
 		a.cbz(dst, 0)
+		if s.Kind == WireColUUID16 || s.Kind == WireColUUID16Biased {
+			a.ldrOff(rTmpA, w64Args, offWireColAuxPtrs+uint32(i)*8)
+			oobBranches = append(oobBranches, a.pos())
+			a.cbz(rTmpA, 0)
+		}
 	}
 
 	// Single upfront overflow-safe bounds check.
@@ -181,6 +188,8 @@ func EmitARM64WireBinaryNoNull(specs []WireColSpec) ([]uint32, []byte, error) {
 				need = 6
 			case WireColBool:
 				need = 5
+			case WireColUUID16, WireColUUID16Biased:
+				need = 20
 			}
 			if off+need > 255 {
 				a.addImm(rCur, rCur, off)
@@ -194,6 +203,25 @@ func EmitARM64WireBinaryNoNull(specs []WireColSpec) ([]uint32, []byte, error) {
 			}
 			a.ldrIdx8(rTmpA, base, rowReg)
 			switch s.Kind {
+			case WireColUUID16, WireColUUID16Biased:
+				a.movZ(rTmpB, 16, 0)
+				a.rev32(rTmpB, rTmpB)
+				a.sturW(rTmpB, rCur, off)
+				a.rev64(rTmpA, rTmpA)
+				if s.Kind == WireColUUID16Biased {
+					a.movZ(rTmpB, 0x80, 0)
+					a.eor(rTmpA, rTmpA, rTmpB)
+				}
+				a.sturX(rTmpA, rCur, off+4)
+				a.ldrOff(rTmpC, w64Args, offWireColAuxPtrs+uint32(i)*8)
+				a.ldrIdx8(rTmpA, rTmpC, rowReg)
+				a.rev64(rTmpA, rTmpA)
+				if s.Kind == WireColUUID16Biased {
+					a.movZ(rTmpB, 0x80, 0)
+					a.eor(rTmpA, rTmpA, rTmpB)
+				}
+				a.sturX(rTmpA, rCur, off+12)
+				off += 20
 			case WireColInt64, WireColFloat64:
 				a.sturW(rBE8, rCur, off)
 				a.rev64(rTmpA, rTmpA)

@@ -17,10 +17,11 @@ import (
 //
 // Forbidden: RBX(3), RSP(4), RBP(5), R12, R13, R14(g), R15(zero).
 
-// EmitAMD64WireBinary compiles fixed-width PGv3 binary DataRow ('D') framing
-// (WireColInt64, WireColFloat64, WireColBool) into verified AMD64 machine code
-// matching the exact wireArgs ABI and overflow-safe bounds checks of
-// EmitARM64WireBinary. Uses bswap32, bswap64, storeBIdx, and storeWIdx4.
+// EmitAMD64WireBinary compiles PGv3 binary DataRow ('D') framing
+// (WireColInt64, WireColInt4, WireColInt2, WireColFloat64, WireColBool,
+// WireColUUID16, WireColUUID16Biased, WireColStrView16) into verified AMD64
+// machine code matching the exact wireArgs ABI and overflow-safe bounds checks
+// of EmitARM64WireBinary.
 func EmitAMD64WireBinary(specs []WireColSpec) ([]byte, error) {
 	if err := validateNativeWireSpecs(specs); err != nil {
 		return nil, err
@@ -42,14 +43,19 @@ func EmitAMD64WireBinary(specs []WireColSpec) ([]byte, error) {
 	// Load OutPos into R10.
 	a.loadDisp32(x64R10, x64RDI, offWireOutPos)
 
-	// Defensive non-nil checks for OutPtr and every projected ColPtr before entering loop.
+	// Defensive non-nil checks for OutPtr, every projected ColPtr, and UUID-lo aux ptrs.
 	a.loadDisp32(x64R9, x64RDI, offWireOutPtr)
 	a.testRR(x64R9, x64R9)
 	oobJumps = append(oobJumps, a.jccRel32(x64CondE))
-	for i := range specs {
+	for i, s := range specs {
 		a.loadDisp32(x64R9, x64RDI, offWireColPtrs+uint32(i)*8)
 		a.testRR(x64R9, x64R9)
 		oobJumps = append(oobJumps, a.jccRel32(x64CondE))
+		if s.Kind == WireColUUID16 || s.Kind == WireColUUID16Biased {
+			a.loadDisp32(x64R9, x64RDI, offWireColAuxPtrs+uint32(i)*8)
+			a.testRR(x64R9, x64R9)
+			oobJumps = append(oobJumps, a.jccRel32(x64CondE))
+		}
 	}
 
 	// Loop init: RSI = 0.
@@ -107,7 +113,49 @@ func EmitAMD64WireBinary(specs []WireColSpec) ([]byte, error) {
 		notNullPos := len(a.b)
 		a.patchRel32(notNullA, notNullPos)
 		a.patchRel32(notNullB, notNullPos)
-		a.addImm8(x64RDX, colBytes)
+		switch s.Kind {
+		case WireColUUID16, WireColUUID16Biased:
+			a.addImm8(x64RDX, 20)
+		case WireColStrView16:
+			a.loadDisp32(x64R9, x64RDI, offWireColPtrs+uint32(i)*8)
+			a.movRR(x64RCX, x64R11)
+			a.addRR(x64RCX, x64R11)
+			a.loadIdx8(x64RAX, x64R9, x64RCX) // word0 = (Prefix<<32)|Len
+			a.movImm64(x64RCX, 0xFFFFFFFF)
+			a.andRR(x64RAX, x64RCX) // sLen (uint32)
+			// Guard sLen <= 0xFFFFFFFB so need = sLen + 4 fits uint32.
+			a.movImm64(x64RCX, 0xFFFFFFFB)
+			a.cmpRR(x64RAX, x64RCX)
+			oobJumps = append(oobJumps, a.jccRel32(x64CondA))
+			a.movRR(x64RCX, x64RAX)
+			a.addImm8(x64RCX, 4) // need = sLen + 4
+			a.movImm64(x64R9, 0xFFFFFFFF)
+			a.subRR(x64R9, x64RDX)
+			a.cmpRR(x64RCX, x64R9)
+			oobJumps = append(oobJumps, a.jccRel32(x64CondA))
+			a.addRR(x64RDX, x64RCX)
+			// Out-of-line arena bounds check when sLen > StringView16MaxInline (12).
+			a.movImm64(x64RCX, StringView16MaxInline)
+			a.cmpRR(x64RAX, x64RCX)
+			inlineSz := a.jccRel32(x64CondBE)
+			a.loadDisp32(x64R9, x64RDI, offWireColPtrs+uint32(i)*8)
+			a.movRR(x64RCX, x64R11)
+			a.addRR(x64RCX, x64R11)
+			a.addImm1(x64RCX)
+			a.loadIdx8(x64RCX, x64R9, x64RCX) // tail
+			a.loadDisp32(x64R9, x64RDI, offWireColAuxPtrs+uint32(i)*8)
+			a.testRR(x64R9, x64R9)
+			oobJumps = append(oobJumps, a.jccRel32(x64CondE))
+			a.loadDisp32(x64R9, x64RDI, offWireColAuxLens+uint32(i)*8) // arenaLen
+			a.cmpRR(x64RCX, x64R9)
+			oobJumps = append(oobJumps, a.jccRel32(x64CondA))
+			a.subRR(x64R9, x64RCX) // arenaLen - tail
+			a.cmpRR(x64RAX, x64R9)
+			oobJumps = append(oobJumps, a.jccRel32(x64CondA))
+			a.patchRel32(inlineSz, len(a.b))
+		default:
+			a.addImm8(x64RDX, colBytes)
+		}
 		a.patchRel32(doneSz, len(a.b))
 	}
 
@@ -175,10 +223,201 @@ func EmitAMD64WireBinary(specs []WireColSpec) ([]byte, error) {
 		a.patchRel32(emitValB, emitValPos)
 
 		a.loadDisp32(x64R9, x64RDI, offWireColPtrs+uint32(i)*8)
+		if s.Kind == WireColStrView16 {
+			a.movRR(x64RCX, x64R11)
+			a.addRR(x64RCX, x64R11)
+			a.loadIdx8(x64RAX, x64R9, x64RCX) // word0 = (Prefix<<32)|Len
+			a.movImm64(x64RDX, 0xFFFFFFFF)
+			a.andRR(x64RDX, x64RAX) // RDX = sLen (uint32)
+			a.movRR(x64R15, x64RDX) // save sLen in R15
+			a.bswap32(x64RDX)
+			a.movRR(x64R9, x64R10)
+			a.xorRR(x64RCX, x64RCX)
+			a.storeWIdx4(x64R9, x64RCX, x64RDX)
+			a.addImm8(x64R10, 4)
+
+			a.testRR(x64R15, x64R15)
+			isEmpty := a.jccRel32(x64CondE)
+
+			a.movImm64(x64RCX, StringView16MaxInline)
+			a.cmpRR(x64R15, x64RCX)
+			isOOL := a.jccRel32(x64CondA)
+
+			// Inline StringView16 (1..12 bytes): exact stores, zero over-stores.
+			a.shrImm(x64RAX, 32) // pfx
+			a.bswap32(x64RAX)
+			a.loadDisp32(x64R9, x64RDI, offWireColPtrs+uint32(i)*8)
+			a.movRR(x64RCX, x64R11)
+			a.addRR(x64RCX, x64R11)
+			a.addImm1(x64RCX)
+			a.loadIdx8(x64RDX, x64R9, x64RCX) // tail
+			a.bswap64(x64RDX)
+
+			a.movImm64(x64RCX, 4)
+			a.cmpRR(x64R15, x64RCX)
+			shortInline := a.jccRel32(x64CondB)
+			// sLen >= 4: emit 4-byte prefix.
+			a.movRR(x64R9, x64R10)
+			a.xorRR(x64RCX, x64RCX)
+			a.storeWIdx4(x64R9, x64RCX, x64RAX)
+			a.addImm8(x64R10, 4)
+			a.movImm64(x64RCX, 4)
+			a.subRR(x64R15, x64RCX) // rem = sLen - 4 (0..8)
+
+			a.movImm64(x64RCX, 8)
+			a.cmpRR(x64R15, x64RCX)
+			notEight := a.jccRel32(x64CondNE)
+			a.storeOutQDisp(x64R10, x64RDX, 0)
+			a.addImm8(x64R10, 8)
+			doneInline8 := a.jmpRel32()
+
+			a.patchRel32(notEight, len(a.b))
+			a.movImm64(x64RCX, 4)
+			a.andRR(x64RCX, x64R15)
+			skipT4 := a.jccRel32(x64CondE)
+			a.movRR(x64R9, x64R10)
+			a.xorRR(x64RCX, x64RCX)
+			a.storeWIdx4(x64R9, x64RCX, x64RDX)
+			a.shrImm(x64RDX, 32)
+			a.addImm8(x64R10, 4)
+			a.patchRel32(skipT4, len(a.b))
+
+			a.movImm64(x64RCX, 2)
+			a.andRR(x64RCX, x64R15)
+			skipT2 := a.jccRel32(x64CondE)
+			a.movRR(x64R9, x64R10)
+			a.xorRR(x64RCX, x64RCX)
+			a.storeBIdx(x64R9, x64RCX, x64RDX)
+			a.shrImm(x64RDX, 8)
+			a.addImm1(x64RCX)
+			a.storeBIdx(x64R9, x64RCX, x64RDX)
+			a.shrImm(x64RDX, 8)
+			a.addImm8(x64R10, 2)
+			a.patchRel32(skipT2, len(a.b))
+
+			a.movImm64(x64RCX, 1)
+			a.andRR(x64RCX, x64R15)
+			skipT1 := a.jccRel32(x64CondE)
+			a.movRR(x64R9, x64R10)
+			a.xorRR(x64RCX, x64RCX)
+			a.storeBIdx(x64R9, x64RCX, x64RDX)
+			a.addImm8(x64R10, 1)
+			a.patchRel32(skipT1, len(a.b))
+			doneInlineGe4 := a.jmpRel32()
+
+			// sLen in 1..3.
+			a.patchRel32(shortInline, len(a.b))
+			a.movImm64(x64RCX, 2)
+			a.andRR(x64RCX, x64R15)
+			skipP2 := a.jccRel32(x64CondE)
+			a.movRR(x64R9, x64R10)
+			a.xorRR(x64RCX, x64RCX)
+			a.storeBIdx(x64R9, x64RCX, x64RAX)
+			a.shrImm(x64RAX, 8)
+			a.addImm1(x64RCX)
+			a.storeBIdx(x64R9, x64RCX, x64RAX)
+			a.shrImm(x64RAX, 8)
+			a.addImm8(x64R10, 2)
+			a.patchRel32(skipP2, len(a.b))
+
+			a.movImm64(x64RCX, 1)
+			a.andRR(x64RCX, x64R15)
+			skipP1 := a.jccRel32(x64CondE)
+			a.movRR(x64R9, x64R10)
+			a.xorRR(x64RCX, x64RCX)
+			a.storeBIdx(x64R9, x64RCX, x64RAX)
+			a.addImm8(x64R10, 1)
+			a.patchRel32(skipP1, len(a.b))
+			doneInlineLt4 := a.jmpRel32()
+
+			// Out-of-line arena copy (sLen > 12): 8-byte word loop + 4/2/1 tail.
+			a.patchRel32(isOOL, len(a.b))
+			a.loadDisp32(x64R9, x64RDI, offWireColPtrs+uint32(i)*8)
+			a.movRR(x64RCX, x64R11)
+			a.addRR(x64RCX, x64R11)
+			a.addImm1(x64RCX)
+			a.loadIdx8(x64RDX, x64R9, x64RCX) // tail offset
+			a.loadDisp32(x64R12, x64RDI, offWireColAuxPtrs+uint32(i)*8)
+			a.addRR(x64R12, x64RDX) // R12 = src
+			a.movRR(x64RDX, x64R15) // RDX = sLen (preserve)
+			a.shrImm(x64R15, 3)     // R15 = qCount (sLen >> 3)
+			a.xorRR(x64R13, x64R13) // R13 = k
+			copyHead := len(a.b)
+			a.loadIdx8(x64RAX, x64R12, x64R13)
+			a.storeIdx8(x64R10, x64R13, x64RAX)
+			a.addImm1(x64R13)
+			a.cmpRR(x64R13, x64R15)
+			copyBack := a.jccRel32(x64CondL)
+			a.patchRel32(copyBack, copyHead)
+
+			a.shlImm(x64R15, 3)
+			a.addRR(x64R12, x64R15)
+			a.addRR(x64R10, x64R15)
+
+			a.movImm64(x64RCX, 4)
+			a.andRR(x64RCX, x64RDX)
+			skipOOL4 := a.jccRel32(x64CondE)
+			a.xorRR(x64RCX, x64RCX)
+			a.loadDWordIdx(x64RAX, x64R12, x64RCX)
+			a.storeWIdx4(x64R10, x64RCX, x64RAX)
+			a.addImm8(x64R12, 4)
+			a.addImm8(x64R10, 4)
+			a.patchRel32(skipOOL4, len(a.b))
+
+			a.movImm64(x64RCX, 2)
+			a.andRR(x64RCX, x64RDX)
+			skipOOL2 := a.jccRel32(x64CondE)
+			a.xorRR(x64RCX, x64RCX)
+			a.loadZXByteIdx(x64RAX, x64R12, x64RCX)
+			a.storeBIdx(x64R10, x64RCX, x64RAX)
+			a.addImm1(x64RCX)
+			a.loadZXByteIdx(x64RAX, x64R12, x64RCX)
+			a.storeBIdx(x64R10, x64RCX, x64RAX)
+			a.addImm8(x64R12, 2)
+			a.addImm8(x64R10, 2)
+			a.patchRel32(skipOOL2, len(a.b))
+
+			a.movImm64(x64RCX, 1)
+			a.andRR(x64RCX, x64RDX)
+			skipOOL1 := a.jccRel32(x64CondE)
+			a.xorRR(x64RCX, x64RCX)
+			a.loadZXByteIdx(x64RAX, x64R12, x64RCX)
+			a.storeBIdx(x64R10, x64RCX, x64RAX)
+			a.addImm8(x64R10, 1)
+			a.patchRel32(skipOOL1, len(a.b))
+
+			endStr := len(a.b)
+			a.patchRel32(isEmpty, endStr)
+			a.patchRel32(doneInline8, endStr)
+			a.patchRel32(doneInlineGe4, endStr)
+			a.patchRel32(doneInlineLt4, endStr)
+			a.patchRel32(nextCol, endStr)
+			continue
+		}
 		a.loadIdx8(x64RAX, x64R9, x64R11)
 		a.movRR(x64R9, x64R10)
 		a.xorRR(x64RCX, x64RCX)
 		switch s.Kind {
+		case WireColUUID16, WireColUUID16Biased:
+			a.movImm64(x64RDX, 16)
+			a.bswap32(x64RDX)
+			a.storeWIdx4(x64R9, x64RCX, x64RDX)
+			a.addImm8(x64R10, 4)
+			a.bswap64(x64RAX)
+			if s.Kind == WireColUUID16Biased {
+				a.movImm64(x64RDX, 0x80)
+				a.xorRR(x64RAX, x64RDX)
+			}
+			a.storeOutQDisp(x64R10, x64RAX, 0)
+			a.loadDisp32(x64R9, x64RDI, offWireColAuxPtrs+uint32(i)*8)
+			a.loadIdx8(x64RAX, x64R9, x64R11)
+			a.bswap64(x64RAX)
+			if s.Kind == WireColUUID16Biased {
+				a.movImm64(x64RDX, 0x80)
+				a.xorRR(x64RAX, x64RDX)
+			}
+			a.storeOutQDisp(x64R10, x64RAX, 8)
+			a.addImm8(x64R10, 16)
 		case WireColInt64, WireColFloat64:
 			a.movImm64(x64RDX, 8)
 			a.bswap32(x64RDX)
@@ -323,7 +562,9 @@ func VerifyAMD64WireCode(code []byte) error {
 	prevLoopInc2 := -1
 	prevLoopCopyR9 := -1
 	prevLoopAdd1R9 := -1
+	prevCopyIncR13 := -1
 	var validLoopCmps []int
+	var validCopyCmps []int
 
 	pos := 0
 	for pos < len(code)-1 {
@@ -502,6 +743,9 @@ func VerifyAMD64WireCode(code []byte) error {
 			if rm == x64R9 && reg == x64R8 && prevLoopAdd1R9 == start-4 && prevLoopCopyR9 == start-7 && prevLoopInc2 == start-11 {
 				validLoopCmps = append(validLoopCmps, start)
 			}
+			if rm == x64R13 && reg == x64R15 && prevCopyIncR13 == start-4 {
+				validCopyCmps = append(validCopyCmps, start)
+			}
 		case 0x85: // TEST rm, reg
 			if mod != 3 || !x64AllowedReg(reg) || !x64AllowedReg(rm) {
 				return fmt.Errorf("%w: pc=%d invalid TEST", ErrVerifyRejected, start)
@@ -531,6 +775,9 @@ func VerifyAMD64WireCode(code []byte) error {
 			}
 			if rm == x64R9 && imm == 1 {
 				prevLoopAdd1R9 = start
+			}
+			if rm == x64R13 && imm == 1 {
+				prevCopyIncR13 = start
 			}
 			inst.kind = xwAddImm
 			inst.dst = rm
@@ -658,9 +905,10 @@ func VerifyAMD64WireCode(code []byte) error {
 		insts = append(insts, inst)
 	}
 
-	// Verify exact CFG targets and bounded guarded backward branch.
+	// Verify exact CFG targets and bounded guarded backward branches.
 	retPC := len(code) - 1
 	backCount := 0
+	copyBackCount := 0
 	for _, ins := range insts {
 		if ins.kind != xwJMP && ins.kind != xwJcc {
 			continue
@@ -669,7 +917,6 @@ func VerifyAMD64WireCode(code []byte) error {
 			return fmt.Errorf("%w: pc=%d branch target %d not on instruction boundary", ErrVerifyRejected, ins.pc, ins.target)
 		}
 		if ins.isBack {
-			backCount++
 			isValidCmp := false
 			for _, cpc := range validLoopCmps {
 				if cpc == ins.pc-3 {
@@ -677,8 +924,35 @@ func VerifyAMD64WireCode(code []byte) error {
 					break
 				}
 			}
-			if backCount > 2 || !ins.isJL || !isValidCmp {
-				return fmt.Errorf("%w: pc=%d unguarded or excessive backward branch", ErrVerifyRejected, ins.pc)
+			isValidCopyCmp := false
+			for _, cpc := range validCopyCmps {
+				if cpc == ins.pc-3 && ins.target < ins.pc-7 {
+					isValidCopyCmp = true
+					ti := offsetToIdx[ins.target]
+					ci := offsetToIdx[ins.pc-7]
+					for k := ti; k < ci; k++ {
+						ki := insts[k]
+						if ki.kind != xwCmpRR && ki.kind != xwTestRDX && ki.kind != xwJMP && ki.kind != xwJcc &&
+							ki.kind != xwStoreArgs && ki.kind != xwStoreOutBDisp && ki.kind != xwStoreOutWDisp &&
+							ki.kind != xwStoreBSIB && ki.kind != xwStoreWSIB && ki.kind != xwStoreQSIB &&
+							(ki.dst == x64R13 || ki.dst == x64R15) {
+							isValidCopyCmp = false
+							break
+						}
+					}
+					break
+				}
+			}
+			if isValidCopyCmp && ins.isJL {
+				copyBackCount++
+				if copyBackCount > MaxCols {
+					return fmt.Errorf("%w: pc=%d too many copy backward branches", ErrVerifyRejected, ins.pc)
+				}
+			} else {
+				backCount++
+				if backCount > 2 || !ins.isJL || !isValidCmp {
+					return fmt.Errorf("%w: pc=%d unguarded or excessive backward branch", ErrVerifyRejected, ins.pc)
+				}
 			}
 		}
 	}
@@ -833,6 +1107,8 @@ func VerifyAMD64WireCode(code []byte) error {
 				switch p {
 				case wProvOutPtr, wProvOutElem:
 					st.regs[ins.dst] = wProvOutElem
+				case wProvAuxPtr, wProvAuxElem:
+					st.regs[ins.dst] = wProvAuxElem
 				case wProvOutPos:
 					st.regs[ins.dst] = wProvNone
 					st.posLeCap = false
@@ -858,6 +1134,10 @@ func VerifyAMD64WireCode(code []byte) error {
 					st.regs[ins.dst] = wProvOutElem
 				case isValD && (ps == wProvOutPtr || ps == wProvOutElem):
 					st.regs[ins.dst] = wProvOutElem
+				case (pd == wProvAuxPtr || pd == wProvAuxElem) && isValS:
+					st.regs[ins.dst] = wProvAuxElem
+				case isValD && (ps == wProvAuxPtr || ps == wProvAuxElem):
+					st.regs[ins.dst] = wProvAuxElem
 				case isValD && isValS:
 					st.regs[ins.dst] = wProvNone
 				default:
@@ -969,15 +1249,15 @@ func VerifyAMD64WireCode(code []byte) error {
 				return fmt.Errorf("%w: pc=%d output disp store missing dominating bounds check", ErrVerifyRejected, ins.pc)
 			}
 		case xwLoadZXByteSIB:
-			if st.regs[ins.src] != wProvNullPtr || isWirePtrProv(st.regs[ins.idx]) || st.regs[ins.idx] == wProvConflict {
+			if (st.regs[ins.src] != wProvNullPtr && st.regs[ins.src] != wProvAuxElem) || isWirePtrProv(st.regs[ins.idx]) || st.regs[ins.idx] == wProvConflict {
 				return fmt.Errorf("%w: pc=%d forbidden MOVZX byte [R%d+R%d] (prov=%d)", ErrVerifyRejected, ins.pc, ins.src, ins.idx, st.regs[ins.src])
 			}
 		case xwLoadDWordSIB:
-			if st.regs[ins.src] != wProvSelPtr || isWirePtrProv(st.regs[ins.idx]) || st.regs[ins.idx] == wProvConflict {
+			if (st.regs[ins.src] != wProvSelPtr && st.regs[ins.src] != wProvAuxElem) || isWirePtrProv(st.regs[ins.idx]) || st.regs[ins.idx] == wProvConflict {
 				return fmt.Errorf("%w: pc=%d forbidden dword load [R%d+R%d*4] (prov=%d)", ErrVerifyRejected, ins.pc, ins.src, ins.idx, st.regs[ins.src])
 			}
 		case xwLoadIdx8SIB:
-			if st.regs[ins.src] != wProvColPtr || isWirePtrProv(st.regs[ins.idx]) || st.regs[ins.idx] == wProvConflict {
+			if (st.regs[ins.src] != wProvColPtr && st.regs[ins.src] != wProvAuxPtr && st.regs[ins.src] != wProvAuxElem) || isWirePtrProv(st.regs[ins.idx]) || st.regs[ins.idx] == wProvConflict {
 				return fmt.Errorf("%w: pc=%d forbidden qword load [R%d+R%d*8] (prov=%d)", ErrVerifyRejected, ins.pc, ins.src, ins.idx, st.regs[ins.src])
 			}
 		case xwStoreBSIB, xwStoreWSIB, xwStoreQSIB:

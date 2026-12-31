@@ -381,3 +381,53 @@ func TestTVSOTA_WireColInt4Int2Endianness(t *testing.T) {
 		t.Fatalf("WireColInt4/Int2 endianness proof expected unsat, got %q", out)
 	}
 }
+
+func TestTVSOTA_WireStrView16AndUUID16(t *testing.T) {
+	z3 := findZ3SIMD(t)
+	// Prove WireColUUID16Biased single-instruction REV64+EOR#0x80 identity
+	// and StringView16 word0 / inline byte order / OOL copy decomposition.
+	q := `(set-logic QF_BV)
+(define-fun rev32 ((v (_ BitVec 32))) (_ BitVec 32)
+  (concat ((_ extract 7 0) v)
+  (concat ((_ extract 15 8) v)
+  (concat ((_ extract 23 16) v)
+          ((_ extract 31 24) v)))))
+(define-fun rev64 ((v (_ BitVec 64))) (_ BitVec 64)
+  (concat ((_ extract 7 0) v)
+  (concat ((_ extract 15 8) v)
+  (concat ((_ extract 23 16) v)
+  (concat ((_ extract 31 24) v)
+  (concat ((_ extract 39 32) v)
+  (concat ((_ extract 47 40) v)
+  (concat ((_ extract 55 48) v)
+          ((_ extract 63 56) v)))))))))
+(declare-const u (_ BitVec 64))
+(declare-const sLen (_ BitVec 64))
+(declare-const pfx (_ BitVec 32))
+(declare-const l32 (_ BitVec 32))
+(declare-const tail (_ BitVec 64))
+(declare-const arenaLen (_ BitVec 64))
+(assert (or
+  ; UUID16Biased REV64(u ^ MSB64) == REV64(u) ^ 0x80
+  (distinct (rev64 (bvxor u #x8000000000000000)) (bvxor (rev64 u) #x0000000000000080))
+  ; UUID16BE length prefix == 0x10000000
+  (distinct (rev32 #x00000010) #x10000000)
+  ; StringView16 word0 packing round-trip
+  (let ((w0 (concat pfx l32)))
+    (or (distinct ((_ extract 31 0) (bvand w0 #x00000000ffffffff)) l32)
+        (distinct ((_ extract 31 0) (bvlshr w0 #x0000000000000020)) pfx)))
+  ; OOL copy decomposition
+  (distinct (bvadd (bvshl (bvlshr sLen #x0000000000000003) #x0000000000000003)
+                   (bvadd (bvand sLen #x0000000000000004)
+                          (bvadd (bvand sLen #x0000000000000002)
+                                 (bvand sLen #x0000000000000001)))) sLen)
+  ; Arena bounds safety (no wrap)
+  (and (bvule tail arenaLen)
+       (bvule sLen (bvsub arenaLen tail))
+       (or (bvult (bvadd tail sLen) tail) (bvugt (bvadd tail sLen) arenaLen)))))
+(check-sat)
+`
+	if out := runZ3(t, z3, q); out != "unsat" {
+		t.Fatalf("WireStrView16/UUID16 Z3 TV expected unsat, got %q", out)
+	}
+}

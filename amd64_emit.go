@@ -154,7 +154,7 @@ func (a *x64Asm) shrCL(rd uint8)     { a.emit(rex(1, 0, 0, rd), 0xD3, modrm(3, 5
 func (a *x64Asm) shlImm(rd, s uint8) { a.emit(rex(1, 0, 0, rd), 0xC1, modrm(3, 4, rd), s&63) }
 func (a *x64Asm) sarImm(rd, s uint8) { a.emit(rex(1, 0, 0, rd), 0xC1, modrm(3, 7, rd), s&63) }
 func (a *x64Asm) shrImm(rd, s uint8) { a.emit(rex(1, 0, 0, rd), 0xC1, modrm(3, 5, rd), s&63) }
-func (a *x64Asm) addImm1(rd uint8) { a.emit(rex(1, 0, 0, rd), 0x83, modrm(3, 0, rd), 1) }
+func (a *x64Asm) addImm1(rd uint8)   { a.emit(rex(1, 0, 0, rd), 0x83, modrm(3, 0, rd), 1) }
 func (a *x64Asm) addImm32(rd uint8, v int64) {
 	if v >= -128 && v <= 127 {
 		a.emit(rex(1, 0, 0, rd), 0x83, modrm(3, 0, rd), byte(int8(v)))

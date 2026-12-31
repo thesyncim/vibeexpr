@@ -54,26 +54,36 @@ func (b *Builder) Emit(n Node) int32 {
 	return idx
 }
 
-func (b *Builder) Col(col uint8) int32                               { return b.Emit(ColRef(col)) }
-func (b *Builder) F64Col(col uint8) int32                            { return b.Emit(F64ColRef(col)) }
-func (b *Builder) ColBitPacked(col uint8, width uint64) int32        { return b.Emit(ColRefBitPacked(col, width)) }
-func (b *Builder) ColZigZagW(col uint8, width uint64) int32          { return b.Emit(ColRefZigZagW(col, width)) }
-func (b *Builder) ColFOR(col uint8, width uint64, base int64) int32  { return b.Emit(ColRefFOR(col, width, base)) }
-func (b *Builder) ConstI64(v int64) int32                            { return b.Emit(ConstI64(v)) }
-func (b *Builder) ConstF64(v float64) int32                          { return b.Emit(F64Const(v)) }
-func (b *Builder) ParamI64(slot int) int32                           { return b.Emit(ParamI64(slot)) }
-func (b *Builder) ParamF64(slot int) int32                           { return b.Emit(ParamF64(slot)) }
-func (b *Builder) Unary(op Op, a int32) int32                        { return b.Emit(Unary(op, a)) }
-func (b *Builder) Binary(op Op, a, c int32) int32                    { return b.Emit(Binary(op, a, c)) }
-func (b *Builder) Ternary(op Op, a, c, d int32) int32                { return b.Emit(Ternary(op, a, c, d)) }
-func (b *Builder) Between(x, lo, hi int32) int32                     { return b.Emit(Ternary(OpBetween, x, lo, hi)) }
-func (b *Builder) Select(cond, t, f int32) int32                     { return b.Emit(Ternary(OpSelect, cond, t, f)) }
-func (b *Builder) Coalesce(a, c int32) int32                         { return b.Emit(Binary(OpCoalesce, a, c)) }
-func (b *Builder) DivConst(a int32, d int64) int32                   { return b.Emit(Node{Op: OpDivConst, A: a, B: -1, C: -1, Imm: d}) }
-func (b *Builder) ModConst(a int32, d int64) int32                   { return b.Emit(Node{Op: OpModConst, A: a, B: -1, C: -1, Imm: d}) }
-func (b *Builder) BitsetLookup(a int32) int32                        { return b.Emit(BitsetLookup(a)) }
-func (b *Builder) BitsetSlot(slot uint8, a int32) int32              { return b.Emit(BitsetSlot(slot, a)) }
-func (b *Builder) InBitset64(a int32, base int64, mask uint64) int32 { return b.Emit(InBitset64(a, base, mask)) }
+func (b *Builder) Col(col uint8) int32    { return b.Emit(ColRef(col)) }
+func (b *Builder) F64Col(col uint8) int32 { return b.Emit(F64ColRef(col)) }
+func (b *Builder) ColBitPacked(col uint8, width uint64) int32 {
+	return b.Emit(ColRefBitPacked(col, width))
+}
+func (b *Builder) ColZigZagW(col uint8, width uint64) int32 { return b.Emit(ColRefZigZagW(col, width)) }
+func (b *Builder) ColFOR(col uint8, width uint64, base int64) int32 {
+	return b.Emit(ColRefFOR(col, width, base))
+}
+func (b *Builder) ConstI64(v int64) int32             { return b.Emit(ConstI64(v)) }
+func (b *Builder) ConstF64(v float64) int32           { return b.Emit(F64Const(v)) }
+func (b *Builder) ParamI64(slot int) int32            { return b.Emit(ParamI64(slot)) }
+func (b *Builder) ParamF64(slot int) int32            { return b.Emit(ParamF64(slot)) }
+func (b *Builder) Unary(op Op, a int32) int32         { return b.Emit(Unary(op, a)) }
+func (b *Builder) Binary(op Op, a, c int32) int32     { return b.Emit(Binary(op, a, c)) }
+func (b *Builder) Ternary(op Op, a, c, d int32) int32 { return b.Emit(Ternary(op, a, c, d)) }
+func (b *Builder) Between(x, lo, hi int32) int32      { return b.Emit(Ternary(OpBetween, x, lo, hi)) }
+func (b *Builder) Select(cond, t, f int32) int32      { return b.Emit(Ternary(OpSelect, cond, t, f)) }
+func (b *Builder) Coalesce(a, c int32) int32          { return b.Emit(Binary(OpCoalesce, a, c)) }
+func (b *Builder) DivConst(a int32, d int64) int32 {
+	return b.Emit(Node{Op: OpDivConst, A: a, B: -1, C: -1, Imm: d})
+}
+func (b *Builder) ModConst(a int32, d int64) int32 {
+	return b.Emit(Node{Op: OpModConst, A: a, B: -1, C: -1, Imm: d})
+}
+func (b *Builder) BitsetLookup(a int32) int32           { return b.Emit(BitsetLookup(a)) }
+func (b *Builder) BitsetSlot(slot uint8, a int32) int32 { return b.Emit(BitsetSlot(slot, a)) }
+func (b *Builder) InBitset64(a int32, base int64, mask uint64) int32 {
+	return b.Emit(InBitset64(a, base, mask))
+}
 
 // SetColRange declares exact bounds for column col to unlock interval-guided 32-bit SIMD.
 func (b *Builder) SetColRange(col int, r ColRange) *Builder {

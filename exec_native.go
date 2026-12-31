@@ -1523,6 +1523,8 @@ func init() {
 		unsafe.Offsetof(wa.ColKinds) != offWireColKinds ||
 		unsafe.Offsetof(wa.ColPtrs) != offWireColPtrs ||
 		unsafe.Offsetof(wa.ColNullsPtrs) != offWireColNullsPtrs ||
+		unsafe.Offsetof(wa.ColAuxPtrs) != offWireColAuxPtrs ||
+		unsafe.Offsetof(wa.ColAuxLens) != offWireColAuxLens ||
 		unsafe.Sizeof(wa) != wireArgsSize {
 		panic("exprjit: wireArgs ABI offset mismatch")
 	}
@@ -1550,11 +1552,30 @@ func prepareWireBinaryArgs(specCopy []WireColSpec, in *WireBinaryInput, wa *wire
 				return ErrBounds
 			}
 			wa.ColPtrs[i] = uintptr(unsafe.Pointer(&in.Cols[c][0]))
+		case WireColUUID16, WireColUUID16Biased:
+			if len(in.Cols[c]) < in.RowCount || len(in.UUIDLoCols[c]) < in.RowCount {
+				return ErrBounds
+			}
+			wa.ColPtrs[i] = uintptr(unsafe.Pointer(&in.Cols[c][0]))
+			wa.ColAuxPtrs[i] = uintptr(unsafe.Pointer(&in.UUIDLoCols[c][0]))
 		case WireColFloat64:
 			if len(in.F64Cols[c]) < in.RowCount {
 				return ErrBounds
 			}
 			wa.ColPtrs[i] = uintptr(unsafe.Pointer(&in.F64Cols[c][0]))
+		case WireColStrView16:
+			if len(in.StrCols[c]) < in.RowCount {
+				return ErrBounds
+			}
+			wa.ColPtrs[i] = uintptr(unsafe.Pointer(&in.StrCols[c][0]))
+			colArena := in.StrArenas[c]
+			if len(colArena) == 0 {
+				colArena = in.Arena
+			}
+			if len(colArena) > 0 {
+				wa.ColAuxPtrs[i] = uintptr(unsafe.Pointer(&colArena[0]))
+				wa.ColAuxLens[i] = uint64(len(colArena))
+			}
 		default:
 			return ErrUnsupported
 		}

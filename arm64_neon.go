@@ -1748,223 +1748,223 @@ func (vp *VerifiedProgram) EmitARM64NEON() ([]uint32, []byte, error) {
 		scrA := pl.constScrA[i]
 		scrB := pl.constScrB[i]
 		switch n.Op {
-			case OpColRef:
-				if colRowPtr[n.Col] >= 0 {
-					a.ldrQOff(vd, uint32(colRowPtr[n.Col]), rowOff*8)
-				} else if pl.colReg[n.Col] >= 0 {
-					a.addLSL(a64TmpA, uint32(pl.colReg[n.Col]), a64Row, 3)
-					a.ldrQOff(vd, a64TmpA, rowOff*8)
-				} else {
-					a.ldrOff(a64TmpA, a64Args, offCols+uint32(n.Col)*8)
-					a.addLSL(a64TmpA, a64TmpA, a64Row, 3)
-					a.ldrQOff(vd, a64TmpA, rowOff*8)
-				}
-			case OpShl, OpShr:
-				va := vreg(pl.loc[n.A])
-				sh := uint32(uint64(nodes[n.B].Imm) & 63)
-				if sh == 0 {
-					if vd != va {
-						a.neonOrr16B(vd, va, va)
-					}
-				} else if n.Op == OpShl {
-					a.neonShl2DImm(vd, va, sh)
-				} else {
-					a.neonSshr2DImm(vd, va, sh)
-				}
-			case OpNeg:
-				a.neonNeg2D(vd, vreg(pl.loc[n.A]))
-			case OpAbs:
-				a.neonAbs2D(vd, vreg(pl.loc[n.A]))
-			case OpCoalesce:
-				va := vreg(pl.loc[n.A])
+		case OpColRef:
+			if colRowPtr[n.Col] >= 0 {
+				a.ldrQOff(vd, uint32(colRowPtr[n.Col]), rowOff*8)
+			} else if pl.colReg[n.Col] >= 0 {
+				a.addLSL(a64TmpA, uint32(pl.colReg[n.Col]), a64Row, 3)
+				a.ldrQOff(vd, a64TmpA, rowOff*8)
+			} else {
+				a.ldrOff(a64TmpA, a64Args, offCols+uint32(n.Col)*8)
+				a.addLSL(a64TmpA, a64TmpA, a64Row, 3)
+				a.ldrQOff(vd, a64TmpA, rowOff*8)
+			}
+		case OpShl, OpShr:
+			va := vreg(pl.loc[n.A])
+			sh := uint32(uint64(nodes[n.B].Imm) & 63)
+			if sh == 0 {
 				if vd != va {
 					a.neonOrr16B(vd, va, va)
 				}
-			case OpIsNull:
+			} else if n.Op == OpShl {
+				a.neonShl2DImm(vd, va, sh)
+			} else {
+				a.neonSshr2DImm(vd, va, sh)
+			}
+		case OpNeg:
+			a.neonNeg2D(vd, vreg(pl.loc[n.A]))
+		case OpAbs:
+			a.neonAbs2D(vd, vreg(pl.loc[n.A]))
+		case OpCoalesce:
+			va := vreg(pl.loc[n.A])
+			if vd != va {
+				a.neonOrr16B(vd, va, va)
+			}
+		case OpIsNull:
+			a.neonEor16B(vd, vd, vd)
+		case OpIsNotNull:
+			a.neonCmeq2D(vd, vd, vd)
+		case OpAdd:
+			va, vb := binOps(n, scrA, scrB)
+			a.neonAdd2D(vd, va, vb)
+		case OpSub:
+			va, vb := binOps(n, scrA, scrB)
+			a.neonSub2D(vd, va, vb)
+		case OpMul:
+			mk := classifyMulInterval(&ivs, &hasIv, n.A, n.B)
+			aB := isNEONBroadcastNode(nodes[n.A].Op)
+			bB := isNEONBroadcastNode(nodes[n.B].Op)
+			if aB != bB {
+				cIdx, vIdx := n.B, n.A
+				if aB {
+					cIdx, vIdx = n.A, n.B
+				}
+				t0 := vreg(pl.opScr[0])
+				if mk == mulUnsigned32 {
+					a.neonXtn2S(t0, vreg(pl.loc[vIdx]))
+					a.neonUmull2D(vd, t0, vreg(pl.mulConstLo[cIdx]))
+				} else if mk == mulSigned32 {
+					a.neonXtn2S(t0, vreg(pl.loc[vIdx]))
+					a.neonSmull2D(vd, t0, vreg(pl.mulConstLo[cIdx]))
+				} else {
+					var bHi uint32
+					if pl.mulConstHi[cIdx] >= 0 {
+						bHi = vreg(pl.mulConstHi[cIdx])
+					}
+					a.emitNEONMulByParts2D(vd, vreg(pl.loc[vIdx]), vreg(pl.mulConstLo[cIdx]), bHi, pl.mulConstHiZero[cIdx], t0, vreg(pl.opScr[1]))
+				}
+			} else {
+				va, vb := binOps(n, scrA, scrB)
+				if mk == mulUnsigned32 {
+					t0, t1 := vreg(pl.opScr[0]), vreg(pl.opScr[1])
+					a.neonXtn2S(t0, va)
+					a.neonXtn2S(t1, vb)
+					a.neonUmull2D(vd, t0, t1)
+				} else if mk == mulSigned32 {
+					t0, t1 := vreg(pl.opScr[0]), vreg(pl.opScr[1])
+					a.neonXtn2S(t0, va)
+					a.neonXtn2S(t1, vb)
+					a.neonSmull2D(vd, t0, t1)
+				} else {
+					a.emitNEONMul2D(vd, va, vb, vreg(pl.opScr[0]), vreg(pl.opScr[1]), vreg(pl.opScr[2]))
+				}
+			}
+		case OpInBitset64:
+			if n.Mask == 0 {
 				a.neonEor16B(vd, vd, vd)
-			case OpIsNotNull:
-				a.neonCmeq2D(vd, vd, vd)
-			case OpAdd:
-				va, vb := binOps(n, scrA, scrB)
-				a.neonAdd2D(vd, va, vb)
-			case OpSub:
-				va, vb := binOps(n, scrA, scrB)
-				a.neonSub2D(vd, va, vb)
-			case OpMul:
-				mk := classifyMulInterval(&ivs, &hasIv, n.A, n.B)
-				aB := isNEONBroadcastNode(nodes[n.A].Op)
-				bB := isNEONBroadcastNode(nodes[n.B].Op)
-				if aB != bB {
-					cIdx, vIdx := n.B, n.A
-					if aB {
-						cIdx, vIdx = n.A, n.B
-					}
-					t0 := vreg(pl.opScr[0])
-					if mk == mulUnsigned32 {
-						a.neonXtn2S(t0, vreg(pl.loc[vIdx]))
-						a.neonUmull2D(vd, t0, vreg(pl.mulConstLo[cIdx]))
-					} else if mk == mulSigned32 {
-						a.neonXtn2S(t0, vreg(pl.loc[vIdx]))
-						a.neonSmull2D(vd, t0, vreg(pl.mulConstLo[cIdx]))
-					} else {
-						var bHi uint32
-						if pl.mulConstHi[cIdx] >= 0 {
-							bHi = vreg(pl.mulConstHi[cIdx])
-						}
-						a.emitNEONMulByParts2D(vd, vreg(pl.loc[vIdx]), vreg(pl.mulConstLo[cIdx]), bHi, pl.mulConstHiZero[cIdx], t0, vreg(pl.opScr[1]))
-					}
-				} else {
-					va, vb := binOps(n, scrA, scrB)
-					if mk == mulUnsigned32 {
-						t0, t1 := vreg(pl.opScr[0]), vreg(pl.opScr[1])
-						a.neonXtn2S(t0, va)
-						a.neonXtn2S(t1, vb)
-						a.neonUmull2D(vd, t0, t1)
-					} else if mk == mulSigned32 {
-						t0, t1 := vreg(pl.opScr[0]), vreg(pl.opScr[1])
-						a.neonXtn2S(t0, va)
-						a.neonXtn2S(t1, vb)
-						a.neonSmull2D(vd, t0, t1)
-					} else {
-						a.emitNEONMul2D(vd, va, vb, vreg(pl.opScr[0]), vreg(pl.opScr[1]), vreg(pl.opScr[2]))
-					}
+			} else {
+				var vBase uint32
+				if pl.bsBase[i] >= 0 {
+					vBase = vreg(pl.bsBase[i])
 				}
-			case OpInBitset64:
-				if n.Mask == 0 {
-					a.neonEor16B(vd, vd, vd)
-				} else {
-					var vBase uint32
-					if pl.bsBase[i] >= 0 {
-						vBase = vreg(pl.bsBase[i])
-					}
-					a.emitNEONInBitset642D(vd, vreg(pl.loc[n.A]), vBase, vreg(pl.bsMask[i]), vreg(pl.bs64), vreg(pl.bsOne), vreg(pl.opScr[0]), vreg(pl.opScr[1]), n.Imm, n.Mask)
-				}
-			case OpDivConst, OpModConst:
-				if n.Op == OpDivConst && n.A >= 0 && hasIv[n.A] && fitsUnsigned32(ivs[n.A]) && n.Imm > 1 && n.Imm <= math.MaxUint32 &&
-					pl.opScr[0] >= 0 && pl.opScr[1] >= 0 && pl.opScr[2] >= 0 {
-					if md, ok := computeMagicDiv32U(uint32(n.Imm)); ok {
-						va := vreg(pl.loc[n.A])
-						t0, t1, t2 := vreg(pl.opScr[0]), vreg(pl.opScr[1]), vreg(pl.opScr[2])
-						if md.pow2 {
-							a.neonUshr2DImm(vd, va, md.shift)
-							break
-						}
-						a.loadImm64(a64TmpA, int64(md.mult))
-						a.dup2D(t0, a64TmpA)
-						a.neonXtn2S(t0, t0)
-						a.neonXtn2S(t1, va)
-						if !md.add {
-							a.neonUmull2D(vd, t1, t0)
-							a.neonUshr2DImm(vd, vd, 32+md.shift)
-						} else {
-							a.neonUmull2D(t2, t1, t0)
-							a.neonUshr2DImm(t2, t2, 32)
-							a.neonSub2D(t1, va, t2)
-							a.neonUshr2DImm(t1, t1, 1)
-							a.neonAdd2D(t2, t2, t1)
-							a.neonUshr2DImm(vd, t2, md.shift-1)
-						}
+				a.emitNEONInBitset642D(vd, vreg(pl.loc[n.A]), vBase, vreg(pl.bsMask[i]), vreg(pl.bs64), vreg(pl.bsOne), vreg(pl.opScr[0]), vreg(pl.opScr[1]), n.Imm, n.Mask)
+			}
+		case OpDivConst, OpModConst:
+			if n.Op == OpDivConst && n.A >= 0 && hasIv[n.A] && fitsUnsigned32(ivs[n.A]) && n.Imm > 1 && n.Imm <= math.MaxUint32 &&
+				pl.opScr[0] >= 0 && pl.opScr[1] >= 0 && pl.opScr[2] >= 0 {
+				if md, ok := computeMagicDiv32U(uint32(n.Imm)); ok {
+					va := vreg(pl.loc[n.A])
+					t0, t1, t2 := vreg(pl.opScr[0]), vreg(pl.opScr[1]), vreg(pl.opScr[2])
+					if md.pow2 {
+						a.neonUshr2DImm(vd, va, md.shift)
 						break
 					}
-				}
-				slot := pl.divSlots[pl.divSlotIdx[i]]
-				var bVec, bLo, bHi, dLo, dHi, t0, t1, t2 uint32
-				if slot.bVec >= 0 {
-					bVec = vreg(slot.bVec)
-				}
-				if slot.bLo >= 0 {
-					bLo = vreg(slot.bLo)
-					bHi = vreg(slot.bHi)
-				}
-				if slot.dLo >= 0 {
-					dLo = vreg(slot.dLo)
-				}
-				if slot.dHi >= 0 {
-					dHi = vreg(slot.dHi)
-				}
-				if pl.opScr[0] >= 0 {
-					t0 = vreg(pl.opScr[0])
-				}
-				if pl.opScr[1] >= 0 {
-					t1 = vreg(pl.opScr[1])
-				}
-				if pl.opScr[2] >= 0 {
-					t2 = vreg(pl.opScr[2])
-				}
-				a.emitNEONMagicDivMod2D(vd, vreg(pl.loc[n.A]), n.Imm, n.Op == OpModConst, bVec, bLo, bHi, dLo, dHi, t0, t1, t2)
-			case OpBitAnd, OpAnd:
-				va, vb := binOps(n, scrA, scrB)
-				a.neonAnd16B(vd, va, vb)
-			case OpBitOr, OpOr:
-				va, vb := binOps(n, scrA, scrB)
-				a.neonOrr16B(vd, va, vb)
-			case OpBitXor:
-				va, vb := binOps(n, scrA, scrB)
-				a.neonEor16B(vd, va, vb)
-			case OpNot:
-				a.neonNot16B(vd, vreg(pl.loc[n.A]))
-			case OpEq, OpPrefixEq:
-				va, vb := binOps(n, scrA, scrB)
-				a.neonCmeq2D(vd, va, vb)
-			case OpNe, OpIsDistinctFrom:
-				va, vb := binOps(n, scrA, scrB)
-				a.neonCmeq2D(vd, va, vb)
-				if !(pl.invertRootCount && i == p.FilterNode) {
-					a.neonNot16B(vd, vd)
-				}
-			case OpGt:
-				va, vb := binOps(n, scrA, scrB)
-				a.neonCmgt2D(vd, va, vb)
-			case OpLt:
-				va, vb := binOps(n, scrA, scrB)
-				a.neonCmgt2D(vd, vb, va)
-			case OpGe:
-				va, vb := binOps(n, scrA, scrB)
-				a.neonCmge2D(vd, va, vb)
-			case OpLe:
-				va, vb := binOps(n, scrA, scrB)
-				a.neonCmge2D(vd, vb, va)
-			case OpPrefixLt:
-				va, vb := binOps(n, scrA, scrB)
-				a.neonCmhs2D(vd, va, vb)
-				a.neonNot16B(vd, vd)
-			case OpBetween:
-				switch pl.betweenMode[i] {
-				case betweenFalse:
-					a.neonEor16B(vd, vd, vd)
-				case betweenEq:
-					va := vreg(pl.loc[n.A])
-					vb := matVec(n.B, scrA)
-					a.neonCmeq2D(vd, va, vb)
-				case betweenSpanZero:
-					va := vreg(pl.loc[n.A])
-					vc := matVec(n.C, scrA)
-					a.neonCmhs2D(vd, vc, va)
-				case betweenSpan:
-					va := vreg(pl.loc[n.A])
-					vb := matVec(n.B, scrA)
-					a.neonSub2D(vd, va, vb)
-					vc := matVec(n.C, scrA)
-					a.neonCmhs2D(vd, vc, vd)
-				default:
-					vScr := vreg(pl.betweenScr[i])
-					va := vreg(pl.loc[n.A])
-					vc := matVec(n.C, pl.betweenScr[i])
-					a.neonCmge2D(vScr, vc, va)
-					bScr := pl.loc[i]
-					if pl.loc[i] == pl.loc[n.A] {
-						bScr = scrA
+					a.loadImm64(a64TmpA, int64(md.mult))
+					a.dup2D(t0, a64TmpA)
+					a.neonXtn2S(t0, t0)
+					a.neonXtn2S(t1, va)
+					if !md.add {
+						a.neonUmull2D(vd, t1, t0)
+						a.neonUshr2DImm(vd, vd, 32+md.shift)
+					} else {
+						a.neonUmull2D(t2, t1, t0)
+						a.neonUshr2DImm(t2, t2, 32)
+						a.neonSub2D(t1, va, t2)
+						a.neonUshr2DImm(t1, t1, 1)
+						a.neonAdd2D(t2, t2, t1)
+						a.neonUshr2DImm(vd, t2, md.shift-1)
 					}
-					vb := matVec(n.B, bScr)
-					a.neonCmge2D(vd, va, vb)
-					a.neonAnd16B(vd, vd, vScr)
+					break
 				}
-			case OpSelect:
+			}
+			slot := pl.divSlots[pl.divSlotIdx[i]]
+			var bVec, bLo, bHi, dLo, dHi, t0, t1, t2 uint32
+			if slot.bVec >= 0 {
+				bVec = vreg(slot.bVec)
+			}
+			if slot.bLo >= 0 {
+				bLo = vreg(slot.bLo)
+				bHi = vreg(slot.bHi)
+			}
+			if slot.dLo >= 0 {
+				dLo = vreg(slot.dLo)
+			}
+			if slot.dHi >= 0 {
+				dHi = vreg(slot.dHi)
+			}
+			if pl.opScr[0] >= 0 {
+				t0 = vreg(pl.opScr[0])
+			}
+			if pl.opScr[1] >= 0 {
+				t1 = vreg(pl.opScr[1])
+			}
+			if pl.opScr[2] >= 0 {
+				t2 = vreg(pl.opScr[2])
+			}
+			a.emitNEONMagicDivMod2D(vd, vreg(pl.loc[n.A]), n.Imm, n.Op == OpModConst, bVec, bLo, bHi, dLo, dHi, t0, t1, t2)
+		case OpBitAnd, OpAnd:
+			va, vb := binOps(n, scrA, scrB)
+			a.neonAnd16B(vd, va, vb)
+		case OpBitOr, OpOr:
+			va, vb := binOps(n, scrA, scrB)
+			a.neonOrr16B(vd, va, vb)
+		case OpBitXor:
+			va, vb := binOps(n, scrA, scrB)
+			a.neonEor16B(vd, va, vb)
+		case OpNot:
+			a.neonNot16B(vd, vreg(pl.loc[n.A]))
+		case OpEq, OpPrefixEq:
+			va, vb := binOps(n, scrA, scrB)
+			a.neonCmeq2D(vd, va, vb)
+		case OpNe, OpIsDistinctFrom:
+			va, vb := binOps(n, scrA, scrB)
+			a.neonCmeq2D(vd, va, vb)
+			if !(pl.invertRootCount && i == p.FilterNode) {
+				a.neonNot16B(vd, vd)
+			}
+		case OpGt:
+			va, vb := binOps(n, scrA, scrB)
+			a.neonCmgt2D(vd, va, vb)
+		case OpLt:
+			va, vb := binOps(n, scrA, scrB)
+			a.neonCmgt2D(vd, vb, va)
+		case OpGe:
+			va, vb := binOps(n, scrA, scrB)
+			a.neonCmge2D(vd, va, vb)
+		case OpLe:
+			va, vb := binOps(n, scrA, scrB)
+			a.neonCmge2D(vd, vb, va)
+		case OpPrefixLt:
+			va, vb := binOps(n, scrA, scrB)
+			a.neonCmhs2D(vd, va, vb)
+			a.neonNot16B(vd, vd)
+		case OpBetween:
+			switch pl.betweenMode[i] {
+			case betweenFalse:
+				a.neonEor16B(vd, vd, vd)
+			case betweenEq:
 				va := vreg(pl.loc[n.A])
 				vb := matVec(n.B, scrA)
-				vc := matVec(n.C, scrB)
-				a.neonOrr16B(vd, va, va)
-				a.neonBsl16B(vd, vb, vc)
+				a.neonCmeq2D(vd, va, vb)
+			case betweenSpanZero:
+				va := vreg(pl.loc[n.A])
+				vc := matVec(n.C, scrA)
+				a.neonCmhs2D(vd, vc, va)
+			case betweenSpan:
+				va := vreg(pl.loc[n.A])
+				vb := matVec(n.B, scrA)
+				a.neonSub2D(vd, va, vb)
+				vc := matVec(n.C, scrA)
+				a.neonCmhs2D(vd, vc, vd)
+			default:
+				vScr := vreg(pl.betweenScr[i])
+				va := vreg(pl.loc[n.A])
+				vc := matVec(n.C, pl.betweenScr[i])
+				a.neonCmge2D(vScr, vc, va)
+				bScr := pl.loc[i]
+				if pl.loc[i] == pl.loc[n.A] {
+					bScr = scrA
+				}
+				vb := matVec(n.B, bScr)
+				a.neonCmge2D(vd, va, vb)
+				a.neonAnd16B(vd, vd, vScr)
+			}
+		case OpSelect:
+			va := vreg(pl.loc[n.A])
+			vb := matVec(n.B, scrA)
+			vc := matVec(n.C, scrB)
+			a.neonOrr16B(vd, va, va)
+			a.neonBsl16B(vd, vb, vc)
 		}
 	}
 

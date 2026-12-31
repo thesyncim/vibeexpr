@@ -23,7 +23,7 @@ func (a *x64Asm) storeOutQDisp(base, src uint8, disp uint32) {
 //   - Separate SelCount == 0 (2x unrolled sequential + odd tail) vs SelCount > 0 loops
 //   - Single 64-bit BSWAP64 + MOV qword per int64/float64 column payload.
 func EmitAMD64WireBinaryNoNull(specs []WireColSpec) ([]byte, error) {
-	if err := validateNativeWireSpecs(specs); err != nil {
+	if err := validateNativeWireNoNullSpecs(specs); err != nil {
 		return nil, err
 	}
 	rowBytes := fixedWireRowBytes(specs)
@@ -57,7 +57,7 @@ func EmitAMD64WireBinaryNoNull(specs []WireColSpec) ([]byte, error) {
 	a.loadDisp32(x64R9, x64RDI, offWireOutPtr)
 	a.testRR(x64R9, x64R9)
 	oobJumps = append(oobJumps, a.jccRel32(x64CondE))
-	for i := range specs {
+	for i, s := range specs {
 		dst := uint8(x64R9)
 		if colBase[i] >= 0 {
 			dst = uint8(colBase[i])
@@ -65,6 +65,11 @@ func EmitAMD64WireBinaryNoNull(specs []WireColSpec) ([]byte, error) {
 		a.loadDisp32(dst, x64RDI, offWireColPtrs+uint32(i)*8)
 		a.testRR(dst, dst)
 		oobJumps = append(oobJumps, a.jccRel32(x64CondE))
+		if s.Kind == WireColUUID16 || s.Kind == WireColUUID16Biased {
+			a.loadDisp32(x64R9, x64RDI, offWireColAuxPtrs+uint32(i)*8)
+			a.testRR(x64R9, x64R9)
+			oobJumps = append(oobJumps, a.jccRel32(x64CondE))
+		}
 	}
 
 	// Single upfront overflow-safe bounds check.
@@ -87,6 +92,7 @@ func EmitAMD64WireBinaryNoNull(specs []WireColSpec) ([]byte, error) {
 	a.addRR(x64R10, x64RCX)
 
 	hdr64 := prebakeWireHeader64(rowBytes, uint16(len(specs)))
+	be32Sixteen := uint32(0x10000000)
 	be32Eight := uint32(0x08000000)
 	be32Four := uint32(0x04000000)
 	be32Two := uint32(0x02000000)
@@ -107,6 +113,24 @@ func EmitAMD64WireBinaryNoNull(specs []WireColSpec) ([]byte, error) {
 			}
 			a.loadIdx8(x64RAX, base, rowReg)
 			switch s.Kind {
+			case WireColUUID16, WireColUUID16Biased:
+				a.movImm64(x64RDX, int64(be32Sixteen))
+				a.storeOutWDisp(x64R10, x64RDX, off)
+				a.bswap64(x64RAX)
+				if s.Kind == WireColUUID16Biased {
+					a.movImm64(x64RDX, 0x80)
+					a.xorRR(x64RAX, x64RDX)
+				}
+				a.storeOutQDisp(x64R10, x64RAX, off+4)
+				a.loadDisp32(x64R9, x64RDI, offWireColAuxPtrs+uint32(i)*8)
+				a.loadIdx8(x64RAX, x64R9, rowReg)
+				a.bswap64(x64RAX)
+				if s.Kind == WireColUUID16Biased {
+					a.movImm64(x64RDX, 0x80)
+					a.xorRR(x64RAX, x64RDX)
+				}
+				a.storeOutQDisp(x64R10, x64RAX, off+12)
+				off += 20
 			case WireColInt64, WireColFloat64:
 				a.movImm64(x64RDX, int64(be32Eight))
 				a.storeOutWDisp(x64R10, x64RDX, off)
