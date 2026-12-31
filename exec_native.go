@@ -966,6 +966,16 @@ func (vp *VerifiedProgram) emitAndVerifyHost() ([]byte, []byte, CompileInfo, err
 			info.Native = true
 			info.PrimaryKernel = KernelAMD64F64Scalar
 			info.CodeBytes = len(raw)
+			if !vp.UsesStrView && hostHasAVX512() {
+				if avx512Raw, aerr := vp.EmitAMD64AVX512(); aerr == nil {
+					info.FastKernel = KernelAMD64AVX512
+					info.HasFastKernel = true
+					info.NoNullCodeBytes = len(avx512Raw)
+					info.VectorWidth = 8
+					info.Unroll = 1
+					return raw, avx512Raw, info, nil
+				}
+			}
 			if !vp.UsesStrView && hostHasAVX2() {
 				if avxRaw, aerr := vp.EmitAMD64F64AVX2(); aerr == nil {
 					info.FastKernel = KernelAMD64F64AVX2
@@ -1018,6 +1028,16 @@ func (vp *VerifiedProgram) emitAndVerifyHost() ([]byte, []byte, CompileInfo, err
 			info.Native = true
 			info.PrimaryKernel = KernelAMD64Scalar
 			info.CodeBytes = len(raw)
+		}
+		if !vp.UsesStrView && hostHasAVX512() {
+			if avx512Raw, aerr := vp.EmitAMD64AVX512(); aerr == nil {
+				info.FastKernel = KernelAMD64AVX512
+				info.HasFastKernel = true
+				info.NoNullCodeBytes = len(avx512Raw)
+				info.VectorWidth = 8
+				info.Unroll = 1
+				return raw, avx512Raw, info, nil
+			}
 		}
 		if !vp.UsesStrView && hostHasAVX2() {
 			if avxRaw, aerr := vp.EmitAMD64AVX2(); aerr == nil {

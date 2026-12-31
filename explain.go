@@ -23,6 +23,7 @@ const (
 	KernelAMD64Scalar
 	KernelAMD64NoNull
 	KernelAMD64AVX2
+	KernelAMD64AVX512
 	KernelAMD64AVX2Nullable
 	KernelAMD64F64Scalar
 	KernelAMD64F64AVX2
@@ -59,6 +60,8 @@ func (k KernelKind) String() string {
 		return "amd64-scalar-nonull"
 	case KernelAMD64AVX2:
 		return "amd64-avx2"
+	case KernelAMD64AVX512:
+		return "amd64-avx512"
 	case KernelAMD64AVX2Nullable:
 		return "amd64-avx2-nullable"
 	case KernelAMD64F64Scalar:

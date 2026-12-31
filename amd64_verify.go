@@ -144,9 +144,21 @@ func VerifyAMD64Code(code []byte) error {
 			continue
 		}
 
-		// VEX3 (0xC4): strictly whitelisted AVX2 YMM0..YMM7 ops.
+		// VEX3 (0xC4): strictly whitelisted AVX2 / K-mask ops.
 		if b0 == 0xC4 {
 			inst, end, err := decodeX64VEX3(code, pos)
+			if err != nil {
+				return err
+			}
+			usesAVX2 = true
+			insts = append(insts, inst)
+			pos = end
+			continue
+		}
+
+		// EVEX (0x62): strictly whitelisted AVX-512F+VL+DQ ZMM0..ZMM31 / k0..k7 ops.
+		if b0 == 0x62 {
+			inst, end, err := decodeX64EVEX(code, pos)
 			if err != nil {
 				return err
 			}
@@ -998,8 +1010,169 @@ func decodeX64VEX3(code []byte, pos int) (x64Inst, int, error) {
 			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d invalid VPUNPCKHQDQ (d=%d v=%d m=%d)", ErrVerifyRejected, start, reg, vvvv, rm)
 		}
 
+	// K-mask VEX3 ops: KANDW, KORW, KNOTW, KORTESTW, KMOVW (r64 <- k, k <- r64).
+	case mmmmm == vexMap0F && w == 0 && pp == vexPPNone && (op == 0x41 || op == 0x45 || op == 0x44 || op == 0x98 || op == 0x93 || op == 0x92):
+		if mod != 3 {
+			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d invalid K-mask mod=%d op=%#02x", ErrVerifyRejected, start, mod, op)
+		}
+		if op == 0x93 {
+			if !x64AllowedReg(reg) || reg == x64RDI || rm > 7 {
+				return x64Inst{}, 0, fmt.Errorf("%w: pc=%d invalid KMOVW r64=R%d k=%d", ErrVerifyRejected, start, reg, rm)
+			}
+			inst.kind = x64KindClobberReg
+			inst.dst = reg
+			inst.clobMask = 1 << reg
+		} else if op == 0x92 {
+			if !x64AllowedReg(rm) || reg > 7 {
+				return x64Inst{}, 0, fmt.Errorf("%w: pc=%d invalid KMOVW k=%d src=R%d", ErrVerifyRejected, start, reg, rm)
+			}
+		} else if reg > 7 || rm > 7 || vvvv > 7 {
+			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d invalid K-mask register range d=%d v=%d m=%d", ErrVerifyRejected, start, reg, vvvv, rm)
+		}
+
 	default:
 		return x64Inst{}, 0, fmt.Errorf("%w: pc=%d forbidden VEX3 opcode map=%d L=%d W=%d pp=%d op=%#02x", ErrVerifyRejected, start, mmmmm, l, w, pp, op)
+	}
+
+	inst.next = end
+	return inst, end, nil
+}
+
+// decodeX64EVEX decodes and validates a strictly whitelisted 4-byte EVEX AVX-512 instruction.
+func decodeX64EVEX(code []byte, pos int) (x64Inst, int, error) {
+	start := pos
+	if pos+6 > len(code)-1 || code[pos] != 0x62 {
+		return x64Inst{}, 0, fmt.Errorf("%w: pc=%d truncated EVEX prefix", ErrVerifyRejected, start)
+	}
+	p0, p1, p2, op, m := code[pos+1], code[pos+2], code[pos+3], code[pos+4], code[pos+5]
+	// EVEX requires bit 2 of P1 == 1 and bits 3:2 of P0 == 0.
+	if (p1&0x04) == 0 || (p0&0x0C) != 0 {
+		return x64Inst{}, 0, fmt.Errorf("%w: pc=%d malformed EVEX p0=%#x p1=%#x", ErrVerifyRejected, start, p0, p1)
+	}
+	rexR := ((^p0) >> 7) & 1
+	rexX := ((^p0) >> 6) & 1
+	rexB := ((^p0) >> 5) & 1
+	mmm := p0 & 0x07
+	w := (p1 >> 7) & 1
+	pp := p1 & 3
+	ll := (p2 >> 5) & 3
+	mod := m >> 6
+	rm := (rexB << 3) | (m & 7)
+
+	end := pos + 6
+	inst := x64Inst{pc: start, kind: x64KindOther, isAVX2: true}
+
+	switch {
+	// VMOVDQU64 / VMOVUPD 512-bit SIB load/store
+	case (mmm == vexMap0F && w == 1 && ll == evexLL512 && pp == vexPPF3 && (op == 0x6F || op == 0x7F)) ||
+		(mmm == vexMap0F && w == 1 && ll == evexLL512 && pp == vexPP66 && (op == 0x10 || op == 0x11)):
+		if mod != 0 || (m&7) != 4 || pos+7 > len(code)-1 {
+			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d invalid EVEX VMOV* SIB", ErrVerifyRejected, start)
+		}
+		sib := code[pos+6]
+		end = pos + 7
+		scale := sib >> 6
+		idx := (rexX << 3) | ((sib >> 3) & 7)
+		base := (rexB << 3) | (sib & 7)
+		if !x64AllowedReg(base) || !x64AllowedReg(idx) || scale != 3 {
+			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d invalid EVEX VMOV* base=R%d idx=R%d scale=%d", ErrVerifyRejected, start, base, idx, scale)
+		}
+		inst.kind = x64KindDerefSIB
+		inst.src = base
+
+	// VMOVDQU32 256-bit load [base + disp32] (for RowIdx/Eight init)
+	case mmm == vexMap0F && w == 0 && ll == evexLL256 && pp == vexPPF3 && op == 0x6F:
+		if mod != 2 || pos+10 > len(code)-1 || !x64AllowedReg(rm) || rm == x64RDI {
+			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d invalid EVEX VMOVDQU32 disp32", ErrVerifyRejected, start)
+		}
+		end = pos + 10
+		inst.kind = x64KindDerefR9
+		inst.src = rm
+
+	// VPCOMPRESSD [base + idx*4] {k}, ymm
+	case mmm == vexMap0F38 && w == 0 && ll == evexLL256 && pp == vexPP66 && op == 0x8B:
+		if mod != 0 || (m&7) != 4 || pos+7 > len(code)-1 {
+			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d invalid EVEX VPCOMPRESSD SIB", ErrVerifyRejected, start)
+		}
+		sib := code[pos+6]
+		end = pos + 7
+		scale := sib >> 6
+		idx := (rexX << 3) | ((sib >> 3) & 7)
+		base := (rexB << 3) | (sib & 7)
+		if !x64AllowedReg(base) || !x64AllowedReg(idx) || scale != 2 {
+			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d invalid EVEX VPCOMPRESSD base=R%d idx=R%d scale=%d", ErrVerifyRejected, start, base, idx, scale)
+		}
+		inst.kind = x64KindDerefSIB
+		inst.src = base
+
+	// VPBROADCASTQ zmm, r64
+	case mmm == vexMap0F38 && w == 1 && ll == evexLL512 && pp == vexPP66 && op == 0x7C:
+		if mod != 3 || (p0&0x40) == 0 || !x64AllowedReg(rm) {
+			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d invalid EVEX VPBROADCASTQ p0=%#x r64=R%d", ErrVerifyRejected, start, p0, rm)
+		}
+
+	// 512-bit reg-reg ALU/FP: VPADDQ, VPSUBQ, VPMULLQ, VPMINSQ, VPMAXSQ, VPANDQ, VPORQ, VPXORQ,
+	// VPBLENDMQ, VADDPD, VSUBPD, VMULPD, VDIVPD, VFMADD231PD, VFMSUB231PD
+	case (mmm == vexMap0F && w == 1 && ll == evexLL512 && pp == vexPP66 &&
+		(op == 0xD4 || op == 0xFB || op == 0xDB || op == 0xEB || op == 0xEF ||
+			op == 0x58 || op == 0x5C || op == 0x59 || op == 0x5E)) ||
+		(mmm == vexMap0F38 && w == 1 && ll == evexLL512 && pp == vexPP66 &&
+			(op == 0x40 || op == 0x39 || op == 0x3D || op == 0x66 || op == 0xB8 || op == 0xBA)):
+		if mod != 3 {
+			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d invalid EVEX ALU/FP mod=%d op=%#02x", ErrVerifyRejected, start, mod, op)
+		}
+
+	// VPADDD ymm, ymm, ymm
+	case mmm == vexMap0F && w == 0 && ll == evexLL256 && pp == vexPP66 && op == 0xFE:
+		if mod != 3 {
+			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d invalid EVEX VPADDD mod=%d", ErrVerifyRejected, start, mod)
+		}
+
+	// VPSLLQ/VPSRLQ zmm, imm8
+	case mmm == vexMap0F && w == 1 && ll == evexLL512 && pp == vexPP66 && op == 0x73:
+		if pos+7 > len(code)-1 {
+			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d truncated EVEX VPS*Q", ErrVerifyRejected, start)
+		}
+		imm := code[pos+6]
+		end = pos + 7
+		if mod != 3 || rexR != 0 || ((m>>3)&7 != 2 && (m>>3)&7 != 6) || imm > 63 {
+			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d invalid EVEX VPS*Q imm=%d", ErrVerifyRejected, start, imm)
+		}
+
+	// VPCMPQ k, zmm, zmm, imm8
+	case mmm == vexMap0F3A && w == 1 && ll == evexLL512 && pp == vexPP66 && op == 0x1F:
+		if pos+7 > len(code)-1 {
+			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d truncated EVEX VPCMPQ", ErrVerifyRejected, start)
+		}
+		imm := code[pos+6]
+		end = pos + 7
+		if mod != 3 || imm > 7 {
+			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d invalid EVEX VPCMPQ imm=%d", ErrVerifyRejected, start, imm)
+		}
+
+	// VCMPPD k, zmm, zmm, imm8
+	case mmm == vexMap0F && w == 1 && ll == evexLL512 && pp == vexPP66 && op == 0xC2:
+		if pos+7 > len(code)-1 {
+			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d truncated EVEX VCMPPD", ErrVerifyRejected, start)
+		}
+		end = pos + 7
+		if mod != 3 {
+			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d invalid EVEX VCMPPD mod=%d", ErrVerifyRejected, start, mod)
+		}
+
+	// VEXTRACTI64X4 / VEXTRACTF64X4 ymm, zmm, imm8
+	case mmm == vexMap0F3A && w == 1 && ll == evexLL512 && pp == vexPP66 && (op == 0x3B || op == 0x1B):
+		if pos+7 > len(code)-1 {
+			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d truncated EVEX VEXTRACT*64X4", ErrVerifyRejected, start)
+		}
+		imm := code[pos+6]
+		end = pos + 7
+		if mod != 3 || imm > 1 {
+			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d invalid EVEX VEXTRACT*64X4 imm=%d", ErrVerifyRejected, start, imm)
+		}
+
+	default:
+		return x64Inst{}, 0, fmt.Errorf("%w: pc=%d forbidden EVEX opcode m=%d W=%d LL=%d pp=%d op=%#02x", ErrVerifyRejected, start, mmm, w, ll, pp, op)
 	}
 
 	inst.next = end
