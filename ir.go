@@ -433,9 +433,24 @@ type Program struct {
 	GroupCol2    int       // optional second grouping column when HasGroupCol2 is true
 	HasGroupCol2 bool      // enables 2-column composite key on hash-group sinks
 	MaxGroups    int       // 1..MaxGroups for SinkGroupCodeSum
-	Sink         SinkKind  // reduction or output sink
-	FloatMode    FloatMode // floating-point reduction semantics (default FloatStrict)
-	Aggs         []AggSpec // required (1..MaxAggs) for SinkMultiAgg
+	Sink         SinkKind   // reduction or output sink
+	FloatMode    FloatMode  // floating-point reduction semantics (default FloatStrict)
+	Aggs         []AggSpec  // required (1..MaxAggs) for SinkMultiAgg
+	ColRanges    []ColRange // optional per-column zone-map/interval bounds (indexed by col when ColRangeMask bit is set)
+	ColRangeMask uint32     // bit c=1 means ColRanges[c] is valid; when 0, Fingerprint() is unchanged
+}
+
+// IntRange constructs an exact non-null integer ColRange [min, max].
+func IntRange(min, max int64) ColRange {
+	return ColRange{Min: min, Max: max}
+}
+
+// ColRangeAt returns the declared ColRange for column col when ColRangeMask bit col is set.
+func (p *Program) ColRangeAt(col int) (ColRange, bool) {
+	if p == nil || col < 0 || col >= MaxCols || (p.ColRangeMask&(1<<uint(col))) == 0 || col >= len(p.ColRanges) {
+		return ColRange{}, false
+	}
+	return p.ColRanges[col], true
 }
 
 // EvalInput supplies borrowed columnar buffers and optional output slices.
@@ -801,6 +816,26 @@ func (p *Program) Fingerprint() uint64 {
 		binary.LittleEndian.PutUint32(buf[4:8], uint32(p.Aggs[i].ValueNode))
 		_, _ = d.Write(buf[:8])
 	}
+	if p.ColRangeMask != 0 {
+		binary.LittleEndian.PutUint32(buf[0:4], p.ColRangeMask)
+		_, _ = d.Write(buf[:4])
+		for c := range MaxCols {
+			if (p.ColRangeMask & (1 << uint(c))) == 0 {
+				continue
+			}
+			var r ColRange
+			if c < len(p.ColRanges) {
+				r = p.ColRanges[c]
+			}
+			binary.LittleEndian.PutUint64(buf[0:8], uint64(r.Min))
+			binary.LittleEndian.PutUint64(buf[8:16], uint64(r.Max))
+			buf[16] = 0
+			if r.HasNulls {
+				buf[16] = 1
+			}
+			_, _ = d.Write(buf[:17])
+		}
+	}
 	return d.Sum64()
 }
 
@@ -822,9 +857,22 @@ func (p *Program) Equal(other *Program) bool {
 		p.MaxGroups != other.MaxGroups ||
 		p.Sink != other.Sink ||
 		p.FloatMode != other.FloatMode ||
+		p.ColRangeMask != other.ColRangeMask ||
 		len(p.Nodes) != len(other.Nodes) ||
 		len(p.Aggs) != len(other.Aggs) {
 		return false
+	}
+	if p.ColRangeMask != 0 {
+		for c := range MaxCols {
+			if (p.ColRangeMask & (1 << uint(c))) == 0 {
+				continue
+			}
+			a, _ := p.ColRangeAt(c)
+			b, _ := other.ColRangeAt(c)
+			if a != b {
+				return false
+			}
+		}
 	}
 	for i := range p.Nodes {
 		if p.Nodes[i] != other.Nodes[i] {

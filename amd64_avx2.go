@@ -210,6 +210,12 @@ func (a *x64Asm) vpmuludq(yd, yn, ym uint8) {
 	a.emit(0xF4, modrm(3, yd, ym))
 }
 
+// vpmuldq emits VPMULDQ yd, yn, ym (signed 32x32->64 multiply of low 32 bits per 64-bit lane).
+func (a *x64Asm) vpmuldq(yd, yn, ym uint8) {
+	a.vex3(vexMap0F38, 0, yn, 1, vexPP66, yd, 0, ym)
+	a.emit(0x28, modrm(3, yd, ym))
+}
+
 // vpsrlvq emits VPSRLVQ yd, yn, ym (per-lane logical right shift; counts >= 64 yield 0).
 func (a *x64Asm) vpsrlvq(yd, yn, ym uint8) {
 	a.vex3(vexMap0F38, 1, yn, 1, vexPP66, yd, 0, ym)
@@ -668,7 +674,7 @@ func (vp *VerifiedProgram) EligibleForAMD64AVX2() bool {
 }
 
 // emitAVX2IntNodes emits a subset of nodes (in slice order) for the 4 rows starting at rIdx.
-func (a *x64Asm) emitAVX2IntNodes(nodes []Node, idxs []int, nodeReg []int, pinned []bool, lastUse []int, colReg *[MaxCols]int8, rIdx, yScr, yTmp1, yTmp2 uint8, constYMM map[int64]uint8) {
+func (a *x64Asm) emitAVX2IntNodes(nodes []Node, idxs []int, nodeReg []int, pinned []bool, lastUse []int, colReg *[MaxCols]int8, rIdx, yScr, yTmp1, yTmp2 uint8, constYMM map[int64]uint8, ivs *[MaxOps]ivRange, hasIv *[MaxOps]bool) {
 	for _, i := range idxs {
 		if lastUse[i] < 0 {
 			continue
@@ -708,10 +714,42 @@ func (a *x64Asm) emitAVX2IntNodes(nodes []Node, idxs []int, nodeReg []int, pinne
 		case OpSub:
 			a.vpsubq(yd, uint8(nodeReg[n.A]), uint8(nodeReg[n.B]))
 		case OpMul:
+			if ivs != nil && hasIv != nil {
+				switch classifyMulInterval(ivs, hasIv, n.A, n.B) {
+				case mulUnsigned32:
+					a.vpmuludq(yd, uint8(nodeReg[n.A]), uint8(nodeReg[n.B]))
+					continue
+				case mulSigned32:
+					a.vpmuldq(yd, uint8(nodeReg[n.A]), uint8(nodeReg[n.B]))
+					continue
+				}
+			}
 			a.emitAVX2Mul(yd, uint8(nodeReg[n.A]), uint8(nodeReg[n.B]), yScr, yTmp1)
 		case OpInBitset64:
 			a.emitAVX2InBitset64Const(yd, uint8(nodeReg[n.A]), yScr, yTmp1, n.Imm, n.Mask, constYMM)
 		case OpDivConst, OpModConst:
+			if n.Op == OpDivConst && ivs != nil && hasIv != nil && n.A >= 0 && hasIv[n.A] && fitsUnsigned32(ivs[n.A]) && n.Imm > 1 && n.Imm <= math.MaxUint32 {
+				if md, ok := computeMagicDiv32U(uint32(n.Imm)); ok {
+					ya := uint8(nodeReg[n.A])
+					if md.pow2 {
+						a.vpsrlqImm(yd, ya, uint8(md.shift))
+						continue
+					}
+					rM := a.constYMMOrLoad(yScr, int64(md.mult), constYMM)
+					if !md.add {
+						a.vpmuludq(yd, ya, rM)
+						a.vpsrlqImm(yd, yd, uint8(32+md.shift))
+					} else {
+						a.vpmuludq(yTmp2, ya, rM)
+						a.vpsrlqImm(yTmp2, yTmp2, 32)
+						a.vpsubq(yTmp1, ya, yTmp2)
+						a.vpsrlqImm(yTmp1, yTmp1, 1)
+						a.vpaddq(yTmp2, yTmp2, yTmp1)
+						a.vpsrlqImm(yd, yTmp2, uint8(md.shift-1))
+					}
+					continue
+				}
+			}
 			a.emitAVX2DivModConstHoisted(yd, uint8(nodeReg[n.A]), yScr, yTmp1, yTmp2, n.Imm, n.Op == OpModConst, constYMM)
 		case OpBitAnd, OpAnd:
 			a.vpand(yd, uint8(nodeReg[n.A]), uint8(nodeReg[n.B]))
@@ -750,12 +788,12 @@ func (a *x64Asm) emitAVX2IntNodes(nodes []Node, idxs []int, nodeReg []int, pinne
 }
 
 // emitAVX2IntBody emits the 4-wide vector DAG body for the 4 rows starting at rIdx.
-func (a *x64Asm) emitAVX2IntBody(nodes []Node, nodeReg []int, pinned []bool, lastUse []int, colReg *[MaxCols]int8, rIdx, yScr, yTmp1, yTmp2 uint8, constYMM map[int64]uint8) {
+func (a *x64Asm) emitAVX2IntBody(nodes []Node, nodeReg []int, pinned []bool, lastUse []int, colReg *[MaxCols]int8, rIdx, yScr, yTmp1, yTmp2 uint8, constYMM map[int64]uint8, ivs *[MaxOps]ivRange, hasIv *[MaxOps]bool) {
 	idxs := make([]int, len(nodes))
 	for i := range nodes {
 		idxs[i] = i
 	}
-	a.emitAVX2IntNodes(nodes, idxs, nodeReg, pinned, lastUse, colReg, rIdx, yScr, yTmp1, yTmp2, constYMM)
+	a.emitAVX2IntNodes(nodes, idxs, nodeReg, pinned, lastUse, colReg, rIdx, yScr, yTmp1, yTmp2, constYMM, ivs, hasIv)
 }
 
 // EmitAMD64AVX2 compiles an eligible NOT-NULL VerifiedProgram into a verified
@@ -769,6 +807,7 @@ func (vp *VerifiedProgram) EmitAMD64AVX2() ([]byte, error) {
 	}
 	p := &vp.Program
 	nodes := p.Nodes
+	ivs, hasIv := computeNodeIntervals(p)
 	var a x64Asm
 
 	const (
@@ -1070,16 +1109,16 @@ func (vp *VerifiedProgram) EmitAMD64AVX2() ([]byte, error) {
 
 	emitCountSumBlock := func(rIdx, accCnt, accSum uint8) {
 		if useLateMat {
-			a.emitAVX2IntNodes(nodes, predNodes, nodeReg, pinned, lastUse, &colReg, rIdx, yScr, yTmp1, yTmp2, constYMM)
+			a.emitAVX2IntNodes(nodes, predNodes, nodeReg, pinned, lastUse, &colReg, rIdx, yScr, yTmp1, yTmp2, constYMM, &ivs, &hasIv)
 			yf := uint8(nodeReg[p.FilterNode])
 			a.vptest(yf, yf)
 			skipPayload := a.jccRel32(x64CondE)
-			a.emitAVX2IntNodes(nodes, payloadNodes, nodeReg, pinned, lastUse, &colReg, rIdx, yScr, yTmp1, yTmp2, constYMM)
+			a.emitAVX2IntNodes(nodes, payloadNodes, nodeReg, pinned, lastUse, &colReg, rIdx, yScr, yTmp1, yTmp2, constYMM, &ivs, &hasIv)
 			emitSinkCountSum(accCnt, accSum)
 			a.patchRel32(skipPayload, len(a.b))
 			return
 		}
-		a.emitAVX2IntBody(nodes, nodeReg, pinned, lastUse, &colReg, rIdx, yScr, yTmp1, yTmp2, constYMM)
+		a.emitAVX2IntBody(nodes, nodeReg, pinned, lastUse, &colReg, rIdx, yScr, yTmp1, yTmp2, constYMM, &ivs, &hasIv)
 		emitSinkCountSum(accCnt, accSum)
 	}
 
@@ -1118,13 +1157,13 @@ func (vp *VerifiedProgram) EmitAMD64AVX2() ([]byte, error) {
 		vecHead := len(a.b)
 		skipLateMM := -1
 		if useLateMat && isMinMax {
-			a.emitAVX2IntNodes(nodes, predNodes, nodeReg, pinned, lastUse, &colReg, x64RSI, yScr, yTmp1, yTmp2, constYMM)
+			a.emitAVX2IntNodes(nodes, predNodes, nodeReg, pinned, lastUse, &colReg, x64RSI, yScr, yTmp1, yTmp2, constYMM, &ivs, &hasIv)
 			yf := uint8(nodeReg[p.FilterNode])
 			a.vptest(yf, yf)
 			skipLateMM = a.jccRel32(x64CondE)
-			a.emitAVX2IntNodes(nodes, payloadNodes, nodeReg, pinned, lastUse, &colReg, x64RSI, yScr, yTmp1, yTmp2, constYMM)
+			a.emitAVX2IntNodes(nodes, payloadNodes, nodeReg, pinned, lastUse, &colReg, x64RSI, yScr, yTmp1, yTmp2, constYMM, &ivs, &hasIv)
 		} else {
-			a.emitAVX2IntBody(nodes, nodeReg, pinned, lastUse, &colReg, x64RSI, yScr, yTmp1, yTmp2, constYMM)
+			a.emitAVX2IntBody(nodes, nodeReg, pinned, lastUse, &colReg, x64RSI, yScr, yTmp1, yTmp2, constYMM, &ivs, &hasIv)
 		}
 
 		switch p.Sink {

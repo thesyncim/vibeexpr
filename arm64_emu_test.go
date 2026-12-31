@@ -836,7 +836,16 @@ func runARM64EmuMem(words []uint32, m a64EmuMemIF) error {
 					return err
 				}
 			}
-		case (w&0xFFE0FC00) == 0x3CE07800 || (w&0xFFE0FC00) == 0x3CA06800 || (w&0xFFE0FC00) == 0x3CA07800: // indexed LDR/STR Q
+		case (w & 0xFFE0FC00) == 0xFC606800: // LDR Dd, [Xn, Xm]
+			if err := checkV(rd); err != nil {
+				return err
+			}
+			val, err := m.readU64(getX(rn) + getX(rm))
+			if err != nil {
+				return err
+			}
+			v[rd][0], v[rd][1] = val, 0
+		case (w&0xFFE0FC00) == 0x3CE06800 || (w&0xFFE0FC00) == 0x3CE07800 || (w&0xFFE0FC00) == 0x3CA06800 || (w&0xFFE0FC00) == 0x3CA07800: // indexed LDR/STR Q
 			if err := checkV(rd); err != nil {
 				return err
 			}
@@ -1427,6 +1436,20 @@ func runARM64EmuMem(words []uint32, m a64EmuMemIF) error {
 			b0, b1 := uint64(uint32(v[rm][0])), uint64(uint32(v[rm][0]>>32))
 			v[rd][0] = a0 * b0
 			v[rd][1] = a1 * b1
+		case (w & 0xFFE0FC00) == 0x0EA0C000: // SMULL.2D Vd, Vn.2S, Vm.2S
+			if err := checkV(rd); err != nil {
+				return err
+			}
+			if err := checkV(rn); err != nil {
+				return err
+			}
+			if err := checkV(rm); err != nil {
+				return err
+			}
+			a0, a1 := int64(int32(v[rn][0])), int64(int32(v[rn][0]>>32))
+			b0, b1 := int64(int32(v[rm][0])), int64(int32(v[rm][0]>>32))
+			v[rd][0] = uint64(a0 * b0)
+			v[rd][1] = uint64(a1 * b1)
 		case (w & 0xFFE0FC00) == 0x2EA08000: // UMLAL.2D Vd, Vn.2S, Vm.2S
 			if err := checkV(rd); err != nil {
 				return err
@@ -1580,6 +1603,47 @@ func runARM64EmuMem(words []uint32, m a64EmuMemIF) error {
 		case (w & 0xFFFFFC00) == 0x6EA02800: // UADDLP.2D
 			v[rd][0] = uint64(uint32(v[rn][0])) + uint64(uint32(v[rn][0]>>32))
 			v[rd][1] = uint64(uint32(v[rn][1])) + uint64(uint32(v[rn][1]>>32))
+		case (w & 0xFFFFFC00) == 0x4EA06800: // SADALP.2D
+			v[rd][0] += uint64(int64(int32(v[rn][0])) + int64(int32(v[rn][0]>>32)))
+			v[rd][1] += uint64(int64(int32(v[rn][1])) + int64(int32(v[rn][1]>>32)))
+		case (w & 0xFFFFFC00) == 0x6EA06800: // UADALP.2D
+			v[rd][0] += uint64(uint32(v[rn][0])) + uint64(uint32(v[rn][0]>>32))
+			v[rd][1] += uint64(uint32(v[rn][1])) + uint64(uint32(v[rn][1]>>32))
+		case (w & 0xFFFFFC00) == 0x0EA12800: // XTN.2S
+			v[rd][0] = uint64(uint32(v[rn][0])) | (uint64(uint32(v[rn][1])) << 32)
+			v[rd][1] = 0
+		case (w & 0xFFFFFC00) == 0x2F08A400: // USHLL.8H #0
+			src := v[rn][0]
+			var lo, hi uint64
+			for k := range 4 {
+				lo |= uint64(uint8(src>>uint(k*8))) << uint(k*16)
+				hi |= uint64(uint8(src>>uint((k+4)*8))) << uint(k*16)
+			}
+			v[rd][0], v[rd][1] = lo, hi
+		case (w & 0xFFFFFC00) == 0x2F10A400: // USHLL.4S #0
+			src := v[rn][0]
+			v[rd][0] = uint64(uint16(src)) | (uint64(uint16(src>>16)) << 32)
+			v[rd][1] = uint64(uint16(src>>32)) | (uint64(uint16(src>>48)) << 32)
+		case (w & 0xFFFFFC00) == 0x6F10A400: // USHLL2.4S #0
+			src := v[rn][1]
+			v[rd][0] = uint64(uint16(src)) | (uint64(uint16(src>>16)) << 32)
+			v[rd][1] = uint64(uint16(src>>32)) | (uint64(uint16(src>>48)) << 32)
+		case (w & 0xFFFFFC00) == 0x0F10A400: // SSHLL.4S #0
+			src := v[rn][0]
+			v[rd][0] = uint64(uint32(int32(int16(src)))) | (uint64(uint32(int32(int16(src>>16)))) << 32)
+			v[rd][1] = uint64(uint32(int32(int16(src>>32)))) | (uint64(uint32(int32(int16(src>>48)))) << 32)
+		case (w & 0xFFE0FC00) == 0x4EA06C00: // SMIN.4S
+			for half := range 2 {
+				a0, a1 := int32(v[rn][half]), int32(v[rn][half]>>32)
+				b0, b1 := int32(v[rm][half]), int32(v[rm][half]>>32)
+				v[rd][half] = uint64(uint32(min(a0, b0))) | (uint64(uint32(min(a1, b1))) << 32)
+			}
+		case (w & 0xFFE0FC00) == 0x4EA06400: // SMAX.4S
+			for half := range 2 {
+				a0, a1 := int32(v[rn][half]), int32(v[rn][half]>>32)
+				b0, b1 := int32(v[rm][half]), int32(v[rm][half]>>32)
+				v[rd][half] = uint64(uint32(max(a0, b0))) | (uint64(uint32(max(a1, b1))) << 32)
+			}
 		case (w & 0xFFFFFC00) == 0x5E080400: // DUP Dd, Vn.D[0]
 			v[rd][0], v[rd][1] = v[rn][0], 0
 		case (w & 0xFFFFFC00) == 0x5E180400: // DUP Dd, Vn.D[1]

@@ -86,6 +86,63 @@ func (a *a64Asm) umovW(rd, vn, lane uint32) {
 func (a *a64Asm) ldrQIdx16(vd, rn, rm uint32) {
 	a.emit(0x3CE07800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (vd & 31))
 }
+func (a *a64Asm) ldrQIdx(vd, rn, rm uint32) {
+	a.emit(0x3CE06800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (vd & 31))
+}
+func (a *a64Asm) strQIdx(vd, rn, rm uint32) {
+	a.emit(0x3CA06800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (vd & 31))
+}
+func (a *a64Asm) ldrDIdx(vd, rn, rm uint32) {
+	a.emit(0xFC606800 | ((rm & 31) << 16) | ((rn & 31) << 5) | (vd & 31))
+}
+func (a *a64Asm) neonXtn2S(vd, vn uint32) {
+	a.emit(0x0EA12800 | ((vn & 31) << 5) | (vd & 31))
+}
+func (a *a64Asm) neonSmull2D(vd, vn, vm uint32) {
+	a.emit(0x0EA0C000 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31))
+}
+func (a *a64Asm) neonSadalp2D(vd, vn uint32) {
+	a.emit(0x4EA06800 | ((vn & 31) << 5) | (vd & 31))
+}
+func (a *a64Asm) neonUadalp2D(vd, vn uint32) {
+	a.emit(0x6EA06800 | ((vn & 31) << 5) | (vd & 31))
+}
+func (a *a64Asm) neonUshll8H(vd, vn uint32) {
+	a.emit(0x2F08A400 | ((vn & 31) << 5) | (vd & 31))
+}
+func (a *a64Asm) neonUshll4S(vd, vn uint32) {
+	a.emit(0x2F10A400 | ((vn & 31) << 5) | (vd & 31))
+}
+func (a *a64Asm) neonUshll24S(vd, vn uint32) {
+	a.emit(0x6F10A400 | ((vn & 31) << 5) | (vd & 31))
+}
+func (a *a64Asm) neonSshll4S(vd, vn uint32) {
+	a.emit(0x0F10A400 | ((vn & 31) << 5) | (vd & 31))
+}
+func (a *a64Asm) neonSmin4S(vd, vn, vm uint32) {
+	a.emit(0x4EA06C00 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31))
+}
+func (a *a64Asm) neonSmax4S(vd, vn, vm uint32) {
+	a.emit(0x4EA06400 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31))
+}
+func (a *a64Asm) neonSub4S(vd, vn, vm uint32) {
+	a.emit(0x6EA08400 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31))
+}
+func (a *a64Asm) neonMul4S(vd, vn, vm uint32) {
+	a.emit(0x4EA09C00 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31))
+}
+func (a *a64Asm) neonCmeq4S(vd, vn, vm uint32) {
+	a.emit(0x6EA08C00 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31))
+}
+func (a *a64Asm) neonCmgt4S(vd, vn, vm uint32) {
+	a.emit(0x4EA03400 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31))
+}
+func (a *a64Asm) neonCmge4S(vd, vn, vm uint32) {
+	a.emit(0x4EA03C00 | ((vm & 31) << 16) | ((vn & 31) << 5) | (vd & 31))
+}
+func (a *a64Asm) neonDup4SW(vd, rn uint32) {
+	a.emit(0x4E040C00 | ((rn & 31) << 5) | (vd & 31))
+}
 func (a *a64Asm) dup2D(vd, rn uint32) {
 	a.emit(0x4E080C00 | ((rn & 31) << 5) | (vd & 31))
 }
@@ -1266,6 +1323,7 @@ func (vp *VerifiedProgram) EmitARM64NEON() ([]uint32, []byte, error) {
 	}
 	p := &vp.Program
 	nodes := p.Nodes
+	ivs, hasIv := computeNodeIntervals(p)
 	var a a64Asm
 
 	// Register plan:
@@ -1514,9 +1572,16 @@ func (vp *VerifiedProgram) EmitARM64NEON() ([]uint32, []byte, error) {
 	if p.Sink == SinkProjectI64 {
 		totalPtrs++
 	}
+	hasDiv32U := false
+	for _, nd := range nodes {
+		if nd.Op == OpDivConst && nd.A >= 0 && hasIv[nd.A] && fitsUnsigned32(ivs[nd.A]) && nd.Imm > 1 && nd.Imm <= math.MaxUint32 {
+			hasDiv32U = true
+			break
+		}
+	}
 	nextPtrReg := uint32(a64TmpA)
-	if totalPtrs > 3 || p.Sink == SinkFilterBitmask || p.Sink == SinkFilterIndices {
-		// Reserve a64TmpA (X3) as scratch for uncached columns and nibble packing.
+	if totalPtrs > 3 || p.Sink == SinkFilterBitmask || p.Sink == SinkFilterIndices || hasDiv32U {
+		// Reserve a64TmpA (X3) as scratch for uncached columns, nibble packing, and magic32u loads.
 		nextPtrReg = a64TmpB
 	}
 	if !useLateMat {
@@ -1726,6 +1791,7 @@ func (vp *VerifiedProgram) EmitARM64NEON() ([]uint32, []byte, error) {
 				va, vb := binOps(n, scrA, scrB)
 				a.neonSub2D(vd, va, vb)
 			case OpMul:
+				mk := classifyMulInterval(&ivs, &hasIv, n.A, n.B)
 				aB := isNEONBroadcastNode(nodes[n.A].Op)
 				bB := isNEONBroadcastNode(nodes[n.B].Op)
 				if aB != bB {
@@ -1733,14 +1799,35 @@ func (vp *VerifiedProgram) EmitARM64NEON() ([]uint32, []byte, error) {
 					if aB {
 						cIdx, vIdx = n.A, n.B
 					}
-					var bHi uint32
-					if pl.mulConstHi[cIdx] >= 0 {
-						bHi = vreg(pl.mulConstHi[cIdx])
+					t0 := vreg(pl.opScr[0])
+					if mk == mulUnsigned32 {
+						a.neonXtn2S(t0, vreg(pl.loc[vIdx]))
+						a.neonUmull2D(vd, t0, vreg(pl.mulConstLo[cIdx]))
+					} else if mk == mulSigned32 {
+						a.neonXtn2S(t0, vreg(pl.loc[vIdx]))
+						a.neonSmull2D(vd, t0, vreg(pl.mulConstLo[cIdx]))
+					} else {
+						var bHi uint32
+						if pl.mulConstHi[cIdx] >= 0 {
+							bHi = vreg(pl.mulConstHi[cIdx])
+						}
+						a.emitNEONMulByParts2D(vd, vreg(pl.loc[vIdx]), vreg(pl.mulConstLo[cIdx]), bHi, pl.mulConstHiZero[cIdx], t0, vreg(pl.opScr[1]))
 					}
-					a.emitNEONMulByParts2D(vd, vreg(pl.loc[vIdx]), vreg(pl.mulConstLo[cIdx]), bHi, pl.mulConstHiZero[cIdx], vreg(pl.opScr[0]), vreg(pl.opScr[1]))
 				} else {
 					va, vb := binOps(n, scrA, scrB)
-					a.emitNEONMul2D(vd, va, vb, vreg(pl.opScr[0]), vreg(pl.opScr[1]), vreg(pl.opScr[2]))
+					if mk == mulUnsigned32 {
+						t0, t1 := vreg(pl.opScr[0]), vreg(pl.opScr[1])
+						a.neonXtn2S(t0, va)
+						a.neonXtn2S(t1, vb)
+						a.neonUmull2D(vd, t0, t1)
+					} else if mk == mulSigned32 {
+						t0, t1 := vreg(pl.opScr[0]), vreg(pl.opScr[1])
+						a.neonXtn2S(t0, va)
+						a.neonXtn2S(t1, vb)
+						a.neonSmull2D(vd, t0, t1)
+					} else {
+						a.emitNEONMul2D(vd, va, vb, vreg(pl.opScr[0]), vreg(pl.opScr[1]), vreg(pl.opScr[2]))
+					}
 				}
 			case OpInBitset64:
 				if n.Mask == 0 {
@@ -1753,6 +1840,33 @@ func (vp *VerifiedProgram) EmitARM64NEON() ([]uint32, []byte, error) {
 					a.emitNEONInBitset642D(vd, vreg(pl.loc[n.A]), vBase, vreg(pl.bsMask[i]), vreg(pl.bs64), vreg(pl.bsOne), vreg(pl.opScr[0]), vreg(pl.opScr[1]), n.Imm, n.Mask)
 				}
 			case OpDivConst, OpModConst:
+				if n.Op == OpDivConst && n.A >= 0 && hasIv[n.A] && fitsUnsigned32(ivs[n.A]) && n.Imm > 1 && n.Imm <= math.MaxUint32 &&
+					pl.opScr[0] >= 0 && pl.opScr[1] >= 0 && pl.opScr[2] >= 0 {
+					if md, ok := computeMagicDiv32U(uint32(n.Imm)); ok {
+						va := vreg(pl.loc[n.A])
+						t0, t1, t2 := vreg(pl.opScr[0]), vreg(pl.opScr[1]), vreg(pl.opScr[2])
+						if md.pow2 {
+							a.neonUshr2DImm(vd, va, md.shift)
+							break
+						}
+						a.loadImm64(a64TmpA, int64(md.mult))
+						a.dup2D(t0, a64TmpA)
+						a.neonXtn2S(t0, t0)
+						a.neonXtn2S(t1, va)
+						if !md.add {
+							a.neonUmull2D(vd, t1, t0)
+							a.neonUshr2DImm(vd, vd, 32+md.shift)
+						} else {
+							a.neonUmull2D(t2, t1, t0)
+							a.neonUshr2DImm(t2, t2, 32)
+							a.neonSub2D(t1, va, t2)
+							a.neonUshr2DImm(t1, t1, 1)
+							a.neonAdd2D(t2, t2, t1)
+							a.neonUshr2DImm(vd, t2, md.shift-1)
+						}
+						break
+					}
+				}
 				slot := pl.divSlots[pl.divSlotIdx[i]]
 				var bVec, bLo, bHi, dLo, dHi, t0, t1, t2 uint32
 				if slot.bVec >= 0 {

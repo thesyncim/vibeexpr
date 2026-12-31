@@ -954,6 +954,52 @@ func decodeX64VEX3(code []byte, pos int) (x64Inst, int, error) {
 			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d invalid VPSRLVQ mod=%d", ErrVerifyRejected, start, mod)
 		}
 
+	// VPMULDQ yd, yn, ym (VEX3 66 0F38 W=0 L=1 28)
+	case mmmmm == vexMap0F38 && w == 0 && l == 1 && pp == vexPP66 && op == 0x28:
+		if mod != 3 {
+			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d invalid VPMULDQ mod=%d", ErrVerifyRejected, start, mod)
+		}
+
+	// VPMINSD / VPMAXSD yd, yn, ym (VEX3 66 0F38 W=0 L=1 39/3D)
+	case mmmmm == vexMap0F38 && w == 0 && l == 1 && pp == vexPP66 && (op == 0x39 || op == 0x3D):
+		if mod != 3 {
+			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d invalid VPMINSD/VPMAXSD mod=%d", ErrVerifyRejected, start, mod)
+		}
+
+	// VPMOVZXWD / VPMOVZXBD ymm, xmm or [base + idx*(2|1)] (VEX3 66 0F38 W=0 L=1 33/31)
+	case mmmmm == vexMap0F38 && w == 0 && vvvv == 0 && l == 1 && pp == vexPP66 && (op == 0x33 || op == 0x31):
+		if mod == 3 {
+			break
+		}
+		if mod != 0 || (m&7) != 4 || pos+6 > len(code)-1 {
+			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d invalid VPMOVZX*D SIB", ErrVerifyRejected, start)
+		}
+		sib := code[pos+5]
+		end = pos + 6
+		scale := sib >> 6
+		idx := (rexX << 3) | ((sib >> 3) & 7)
+		base := (rexB << 3) | (sib & 7)
+		wantScale := uint8(0)
+		if op == 0x33 {
+			wantScale = 1
+		}
+		if !x64AllowedReg(base) || !x64AllowedReg(idx) || scale != wantScale {
+			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d invalid VPMOVZX*D base=R%d idx=R%d scale=%d", ErrVerifyRejected, start, base, idx, scale)
+		}
+		inst.kind = x64KindDerefSIB
+		inst.src = base
+
+	// VPSRLD yd(vvvv), ym(rm), imm8 (modrm.reg must be 2, imm8 <= 31)
+	case mmmmm == vexMap0F && w == 0 && l == 1 && pp == vexPP66 && op == 0x72:
+		if pos+6 > len(code)-1 {
+			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d truncated VPSRLD", ErrVerifyRejected, start)
+		}
+		imm := code[pos+5]
+		end = pos + 6
+		if mod != 3 || reg != 2 || imm > 31 {
+			return x64Inst{}, 0, fmt.Errorf("%w: pc=%d invalid VPSRLD reg=%d imm=%d", ErrVerifyRejected, start, reg, imm)
+		}
+
 	// VPSRLQ/VPSLLQ yd(vvvv), ym(rm), imm8 (modrm.reg must be 2 or 6, imm8 <= 63)
 	case mmmmm == vexMap0F && w == 0 && l == 1 && pp == vexPP66 && op == 0x73:
 		if pos+6 > len(code)-1 {

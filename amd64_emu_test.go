@@ -1581,6 +1581,81 @@ func runAMD64EmuMetrics(code []byte, m *emuMem, met *amd64EmuMetrics) error {
 					}
 				}
 				ymmDirty = true
+			case mmmmm == vexMap0F38 && w == 0 && l == 1 && pp == vexPP66 && op == 0x28: // VPMULDQ yd, yn, ym
+				if err := checkYMM(reg); err != nil {
+					return err
+				}
+				if err := checkYMM(vvvv); err != nil {
+					return err
+				}
+				if err := checkYMM(rm); err != nil {
+					return err
+				}
+				for lane := range 4 {
+					a := int64(int32(ymms[vvvv][lane]))
+					b := int64(int32(ymms[rm][lane]))
+					ymms[reg][lane] = uint64(a * b)
+				}
+				ymmDirty = true
+			case mmmmm == vexMap0F38 && w == 0 && l == 1 && pp == vexPP66 && (op == 0x39 || op == 0x3D): // VPMINSD/VPMAXSD
+				for lane := range 4 {
+					a0, a1 := int32(ymms[vvvv][lane]), int32(ymms[vvvv][lane]>>32)
+					b0, b1 := int32(ymms[rm][lane]), int32(ymms[rm][lane]>>32)
+					if op == 0x39 {
+						ymms[reg][lane] = uint64(uint32(min(a0, b0))) | (uint64(uint32(min(a1, b1))) << 32)
+					} else {
+						ymms[reg][lane] = uint64(uint32(max(a0, b0))) | (uint64(uint32(max(a1, b1))) << 32)
+					}
+				}
+				ymmDirty = true
+			case mmmmm == vexMap0F38 && w == 0 && vvvv == 0 && l == 1 && pp == vexPP66 && (op == 0x33 || op == 0x31): // VPMOVZXWD / VPMOVZXBD
+				mod := modrm >> 6
+				var src [16]byte
+				if mod == 3 {
+					binary.LittleEndian.PutUint64(src[0:8], ymms[rm][0])
+					binary.LittleEndian.PutUint64(src[8:16], ymms[rm][1])
+				} else {
+					sib := code[pc+5]
+					nextPC = pc + 6
+					idx := (rexX << 3) | ((sib >> 3) & 7)
+					base := (rexB << 3) | (sib & 7)
+					addr := regs[base] + (regs[idx] << (sib >> 6))
+					nBytes := 8
+					if op == 0x33 {
+						nBytes = 16
+					}
+					if met != nil {
+						met.MemLoads++
+					}
+					for bi := range nBytes {
+						bVal, err := m.readU8(addr + uint64(bi))
+						if err != nil {
+							return err
+						}
+						src[bi] = bVal
+					}
+				}
+				for lane := range 4 {
+					var d0, d1 uint32
+					if op == 0x33 {
+						d0 = uint32(binary.LittleEndian.Uint16(src[lane*4 : lane*4+2]))
+						d1 = uint32(binary.LittleEndian.Uint16(src[lane*4+2 : lane*4+4]))
+					} else {
+						d0 = uint32(src[lane*2])
+						d1 = uint32(src[lane*2+1])
+					}
+					ymms[reg][lane] = uint64(d0) | (uint64(d1) << 32)
+				}
+				ymmDirty = true
+			case mmmmm == vexMap0F && w == 0 && l == 1 && pp == vexPP66 && op == 0x72: // VPSRLD imm
+				imm := code[pc+5] & 31
+				nextPC = pc + 6
+				for lane := range 4 {
+					d0 := uint32(ymms[rm][lane]) >> imm
+					d1 := uint32(ymms[rm][lane]>>32) >> imm
+					ymms[vvvv][lane] = uint64(d0) | (uint64(d1) << 32)
+				}
+				ymmDirty = true
 			case mmmmm == vexMap0F && w == 0 && pp == vexPP66 &&
 				(op == 0xD4 || op == 0xFB || op == 0xFE || op == 0xFA || op == 0xDB || op == 0xDF ||
 					op == 0xEB || op == 0xEF || op == 0xF4 || op == 0x76 || op == 0x66): // VPADD/SUB/AND/OR/XOR/PMULUDQ/CMP*D

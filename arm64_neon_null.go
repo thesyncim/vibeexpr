@@ -18,6 +18,7 @@ func (vp *VerifiedProgram) EmitARM64NEONNullable() ([]uint32, []byte, error) {
 	}
 	p := &vp.Program
 	nodes := p.Nodes
+	ivs, hasIv := computeNodeIntervals(p)
 	var a a64Asm
 
 	const (
@@ -225,6 +226,7 @@ func (vp *VerifiedProgram) EmitARM64NEONNullable() ([]uint32, []byte, error) {
 				a.neonOrr16B(nd, vreg(pl.nloc[n.A]), vreg(pl.nloc[n.A]))
 			}
 		case OpMul:
+			mk := classifyMulInterval(&ivs, &hasIv, n.A, n.B)
 			aB := nodes[n.A].Op == OpConstI64 || nodes[n.A].Op == OpParamI64
 			bB := nodes[n.B].Op == OpConstI64 || nodes[n.B].Op == OpParamI64
 			if aB != bB {
@@ -232,11 +234,27 @@ func (vp *VerifiedProgram) EmitARM64NEONNullable() ([]uint32, []byte, error) {
 				if aB {
 					cIdx, vIdx = n.A, n.B
 				}
-				var bHi uint32
-				if pl.mulConstHi[cIdx] >= 0 {
-					bHi = vreg(pl.mulConstHi[cIdx])
+				if mk == mulUnsigned32 {
+					a.neonXtn2S(vScr, vreg(pl.loc[vIdx]))
+					a.neonUmull2D(vd, vScr, vreg(pl.mulConstLo[cIdx]))
+				} else if mk == mulSigned32 {
+					a.neonXtn2S(vScr, vreg(pl.loc[vIdx]))
+					a.neonSmull2D(vd, vScr, vreg(pl.mulConstLo[cIdx]))
+				} else {
+					var bHi uint32
+					if pl.mulConstHi[cIdx] >= 0 {
+						bHi = vreg(pl.mulConstHi[cIdx])
+					}
+					a.emitNEONMulByParts2D(vd, vreg(pl.loc[vIdx]), vreg(pl.mulConstLo[cIdx]), bHi, pl.mulConstHiZero[cIdx], vScr, vScr2)
 				}
-				a.emitNEONMulByParts2D(vd, vreg(pl.loc[vIdx]), vreg(pl.mulConstLo[cIdx]), bHi, pl.mulConstHiZero[cIdx], vScr, vScr2)
+			} else if mk == mulUnsigned32 {
+				a.neonXtn2S(vScr, vreg(pl.loc[n.A]))
+				a.neonXtn2S(vScr2, vreg(pl.loc[n.B]))
+				a.neonUmull2D(vd, vScr, vScr2)
+			} else if mk == mulSigned32 {
+				a.neonXtn2S(vScr, vreg(pl.loc[n.A]))
+				a.neonXtn2S(vScr2, vreg(pl.loc[n.B]))
+				a.neonSmull2D(vd, vScr, vScr2)
 			} else {
 				a.emitNEONMul2D(vd, vreg(pl.loc[n.A]), vreg(pl.loc[n.B]), vScr, vScr2, vOpScr2)
 			}

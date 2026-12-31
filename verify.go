@@ -99,6 +99,11 @@ func (p *Program) clone() Program {
 		out.Aggs = make([]AggSpec, len(p.Aggs))
 		copy(out.Aggs, p.Aggs)
 	}
+	if p.ColRangeMask != 0 && len(p.ColRanges) > 0 {
+		out.ColRangeMask = p.ColRangeMask
+		out.ColRanges = make([]ColRange, len(p.ColRanges))
+		copy(out.ColRanges, p.ColRanges)
+	}
 	return out
 }
 

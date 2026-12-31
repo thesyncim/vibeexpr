@@ -997,13 +997,21 @@ func (vp *VerifiedProgram) emitAndVerifyHost() ([]byte, []byte, CompileInfo, err
 		var raw []byte
 		var err error
 		if !vp.UsesStrView && vp.CompressedColMask != 0 && hostHasAVX2() {
-			if compRaw, cerr := vp.EmitAMD64CompressedAVX2(); cerr == nil {
+			compRaw, cerr := vp.EmitAMD64CompressedAVX2()
+			fastRaw, ferr := vp.EmitAMD64CompressedAVX2NoNull()
+			if cerr == nil {
 				raw = compRaw
 				info.Native = true
 				info.PrimaryKernel = KernelAMD64AVX2Nullable
 				info.FastKernel = KernelAMD64AVX2
 				info.HasFastKernel = true
 				info.CodeBytes = len(compRaw)
+				if ferr == nil {
+					info.NoNullCodeBytes = len(fastRaw)
+					info.VectorWidth = 8
+					info.Unroll = 1
+					return raw, fastRaw, info, nil
+				}
 				info.NoNullCodeBytes = len(compRaw)
 				info.VectorWidth = 4
 				info.Unroll = 1

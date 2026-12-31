@@ -454,6 +454,7 @@ func (vp *VerifiedProgram) EmitAMD64AVX2Nullable() ([]byte, error) {
 	}
 	p := &vp.Program
 	nodes := p.Nodes
+	ivs, hasIv := computeNodeIntervals(p)
 	mayNull := plan.mayNull
 	yScr := plan.yScr
 	ySum := plan.ySum
@@ -606,7 +607,14 @@ func (vp *VerifiedProgram) EmitAMD64AVX2Nullable() ([]byte, error) {
 
 		case OpMul:
 			if plan.valLive[i] {
-				a.emitAVX2Mul(yV, uint8(plan.valReg[n.A]), uint8(plan.valReg[n.B]), yScr, plan.yTmp1)
+				switch classifyMulInterval(&ivs, &hasIv, n.A, n.B) {
+				case mulUnsigned32:
+					a.vpmuludq(yV, uint8(plan.valReg[n.A]), uint8(plan.valReg[n.B]))
+				case mulSigned32:
+					a.vpmuldq(yV, uint8(plan.valReg[n.A]), uint8(plan.valReg[n.B]))
+				default:
+					a.emitAVX2Mul(yV, uint8(plan.valReg[n.A]), uint8(plan.valReg[n.B]), yScr, plan.yTmp1)
+				}
 			}
 			emitStrictNull()
 

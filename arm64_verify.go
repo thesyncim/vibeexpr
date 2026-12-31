@@ -440,8 +440,8 @@ func VerifyARM64Code(words []uint32) error {
 				ef.dst, ef.rn = rn, rn
 			}
 
-		// LDR Qd, [Xn, Xm, LSL #4] / STR Qd, [Xn, Xm] / STR Qd, [Xn, Xm, LSL #4]
-		case (w&0xFFE0FC00) == 0x3CE07800 || (w&0xFFE0FC00) == 0x3CA06800 || (w&0xFFE0FC00) == 0x3CA07800:
+		// LDR Qd, [Xn, Xm] / LDR Qd, [Xn, Xm, LSL #4] / STR Qd, [Xn, Xm] / STR Qd, [Xn, Xm, LSL #4] / LDR Dd, [Xn, Xm]
+		case (w&0xFFE0FC00) == 0x3CE06800 || (w&0xFFE0FC00) == 0x3CE07800 || (w&0xFFE0FC00) == 0x3CA06800 || (w&0xFFE0FC00) == 0x3CA07800 || (w&0xFFE0FC00) == 0xFC606800:
 			if !isAllowedARM64VReg(rd) || !isAllowedARM64MemBase(rn) || !isAllowedARM64GPR(rm) {
 				return fmt.Errorf("%w: pc=%d NEON indexed LDR/STR Q invalid V%d, [X%d, X%d]", ErrVerifyRejected, pc, rd, rn, rm)
 			}
@@ -537,7 +537,9 @@ func VerifyARM64Code(words []uint32) error {
 			(w&0xFFE0FC00) == 0x6EA03C00 || // CMHS.4S
 			(w&0xFFE0FC00) == 0x6EA03400 || // CMHI.4S
 			(w&0xFFE0FC00) == 0x6EA0A400 || // UMAXP.4S
-			(w&0xFFE0FC00) == 0x4EA08C00: // CMTST.4S
+			(w&0xFFE0FC00) == 0x4EA08C00 || // CMTST.4S
+			(w&0xFFE0FC00) == 0x4EA06C00 || // SMIN.4S
+			(w&0xFFE0FC00) == 0x4EA06400: // SMAX.4S
 			if !isAllowedARM64VReg(rd) || !isAllowedARM64VReg(rn) || !isAllowedARM64VReg(rm) {
 				return fmt.Errorf("%w: pc=%d NEON op touches forbidden reg V%d/V%d/V%d", ErrVerifyRejected, pc, rd, rn, rm)
 			}
@@ -563,6 +565,13 @@ func VerifyARM64Code(words []uint32) error {
 			(w&0xFFFFFC00) == 0x6EB0A800 || // UMAXV.4S
 			(w&0xFFFFFC00) == 0x4EA02800 || // SADDLP.2D
 			(w&0xFFFFFC00) == 0x6EA02800 || // UADDLP.2D
+			(w&0xFFFFFC00) == 0x4EA06800 || // SADALP.2D
+			(w&0xFFFFFC00) == 0x6EA06800 || // UADALP.2D
+			(w&0xFFFFFC00) == 0x0EA12800 || // XTN.2S
+			(w&0xFFFFFC00) == 0x2F08A400 || // USHLL.8H #0
+			(w&0xFFFFFC00) == 0x2F10A400 || // USHLL.4S #0
+			(w&0xFFFFFC00) == 0x6F10A400 || // USHLL2.4S #0
+			(w&0xFFFFFC00) == 0x0F10A400 || // SSHLL.4S #0
 			(w&0xFFFFFC00) == 0x5E080400 || // DUP Dd, Vn.D[0]
 			(w&0xFFFFFC00) == 0x5E180400: // DUP Dd, Vn.D[1]
 			if !isAllowedARM64VReg(rd) || !isAllowedARM64VReg(rn) {
