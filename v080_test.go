@@ -709,6 +709,19 @@ func TestV080GroupedArgMaxArgMinParity(t *testing.T) {
 				t.Fatalf("Compile: %v", err)
 			}
 			defer cp.Release()
+			info := cp.Info()
+			if NativeJITSupported() {
+				if !info.Native {
+					t.Fatalf("expected native compilation, got info=%+v", info)
+				}
+			}
+			if err := cp.VerifyAgainstOracle(vp); err != nil {
+				t.Fatalf("VerifyAgainstOracle: %v", err)
+			}
+			if err := cp.VerifyAgainstOracleFast(vp); err != nil {
+				t.Fatalf("VerifyAgainstOracleFast: %v", err)
+			}
+			t.Logf("info: native=%v primary=%s fast=%s hasFast=%v reject=%q", info.Native, info.PrimaryKernel, info.FastKernel, info.HasFastKernel, info.SIMDRejectReason)
 			gIn := makeIn(tc.base, tc.hCap)
 			var got EvalResult
 			if err := cp.Eval(&gIn, &got); err != nil {

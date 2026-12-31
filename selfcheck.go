@@ -290,27 +290,28 @@ func (cp *CompiledProgram) VerifyAgainstOracle(vp *VerifiedProgram) error {
 	}
 
 	type oracleScratch struct {
-		outIndices    []uint32
-		groupSums     []int64
-		groupCounts   []uint64
-		groupMins     []int64
-		groupMaxs     []int64
-		hashKeys      []int64
-		hashKeys2     []int64
-		hashSums      []int64
-		hashCounts    []uint64
-		hashMins      []int64
-		hashMaxs      []int64
-		hashTouched   []uint32
-		outI64        []int64
-		outF64        []float64
-		outNulls      []uint64
-		outBitmask    []uint64
-		topKIdx       []int32
-		topKScore     []float64
-		topKI64Score  []int64
-		hashAggVals   [MaxAggs][]int64
-		hashAggCounts [MaxAggs][]uint64
+		outIndices     []uint32
+		groupSums      []int64
+		groupCounts    []uint64
+		groupMins      []int64
+		groupMaxs      []int64
+		hashKeys       []int64
+		hashKeys2      []int64
+		hashSums       []int64
+		hashCounts     []uint64
+		hashMins       []int64
+		hashMaxs       []int64
+		hashTouched    []uint32
+		outI64         []int64
+		outF64         []float64
+		outNulls       []uint64
+		outBitmask     []uint64
+		topKIdx        []int32
+		topKScore      []float64
+		topKI64Score   []int64
+		hashAggVals    [MaxAggs][]int64
+		hashAggCounts  [MaxAggs][]uint64
+		hashAggArgRows [MaxAggs][]int64
 	}
 	const selfHashCap = 128 // power of 2 covering 65 rows with collisions
 	newScratch := func() oracleScratch {
@@ -321,14 +322,20 @@ func (cp *CompiledProgram) VerifyAgainstOracle(vp *VerifiedProgram) error {
 			s.hashKeys2 = make([]int64, selfHashCap)
 			s.hashCounts = make([]uint64, selfHashCap)
 			s.hashTouched = make([]uint32, selfHashCap)
-			for ai := range p.Aggs {
+			for ai, a := range p.Aggs {
 				s.hashAggVals[ai] = make([]int64, selfHashCap)
 				s.hashAggCounts[ai] = make([]uint64, selfHashCap)
+				if a.Op == AggArgMaxI64 || a.Op == AggArgMinI64 {
+					s.hashAggArgRows[ai] = make([]int64, selfHashCap)
+				}
 			}
 		case SinkGroupMultiAgg:
-			for ai := range p.Aggs {
+			for ai, a := range p.Aggs {
 				s.hashAggVals[ai] = make([]int64, p.MaxGroups)
 				s.hashAggCounts[ai] = make([]uint64, p.MaxGroups)
+				if a.Op == AggArgMaxI64 || a.Op == AggArgMinI64 {
+					s.hashAggArgRows[ai] = make([]int64, p.MaxGroups)
+				}
 			}
 		case SinkFilterIndices:
 			s.outIndices = make([]uint32, maxLen)
@@ -482,6 +489,12 @@ func (cp *CompiledProgram) VerifyAgainstOracle(vp *VerifiedProgram) error {
 					clear(s.hashAggCounts[ai])
 					in.HashAggVals[ai] = s.hashAggVals[ai]
 					in.HashAggCounts[ai] = s.hashAggCounts[ai]
+					if len(s.hashAggArgRows[ai]) > 0 {
+						for sl := range s.hashAggArgRows[ai] {
+							s.hashAggArgRows[ai][sl] = -1
+						}
+						in.HashAggArgRows[ai] = s.hashAggArgRows[ai]
+					}
 				}
 			}
 			if p.Sink == SinkHashGroupMinMaxSumCount {
@@ -584,6 +597,9 @@ func (cp *CompiledProgram) VerifyAgainstOracle(vp *VerifiedProgram) error {
 					default:
 						if gv != wv {
 							return fmt.Errorf("selfcheck %s: grouped agg[%d] slot %d val got=%d want=%d", caseName(), ai, s, gv, wv)
+						}
+						if (a.Op == AggArgMaxI64 || a.Op == AggArgMinI64) && inGot.HashAggArgRows[ai][s] != inWant.HashAggArgRows[ai][s] {
+							return fmt.Errorf("selfcheck %s: grouped agg[%d] slot %d argRow got=%d want=%d", caseName(), ai, s, inGot.HashAggArgRows[ai][s], inWant.HashAggArgRows[ai][s])
 						}
 					}
 				}

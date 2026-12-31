@@ -31,24 +31,25 @@ var (
 )
 
 type oracleFastScratch struct {
-	outIndices    [oracleFastMaxRows]uint32
-	outI64        [oracleFastMaxRows]int64
-	outF64        [oracleFastMaxRows]float64
-	outNulls      [oracleFastNullWords]uint64
-	outBitmask    [oracleFastNullWords]uint64
-	groupSums     [oracleFastMaxGroups]int64
-	groupCounts   [oracleFastMaxGroups]uint64
-	groupMins     [oracleFastMaxGroups]int64
-	groupMaxs     [oracleFastMaxGroups]int64
-	hashKeys      [oracleFastHashCap]int64
-	hashKeys2     [oracleFastHashCap]int64
-	hashSums      [oracleFastHashCap]int64
-	hashCounts    [oracleFastHashCap]uint64
-	hashMins      [oracleFastHashCap]int64
-	hashMaxs      [oracleFastHashCap]int64
-	hashTouched   [oracleFastHashCap]uint32
-	hashAggVals   [MaxAggs][oracleFastMaxGroups]int64
-	hashAggCounts [MaxAggs][oracleFastMaxGroups]uint64
+	outIndices     [oracleFastMaxRows]uint32
+	outI64         [oracleFastMaxRows]int64
+	outF64         [oracleFastMaxRows]float64
+	outNulls       [oracleFastNullWords]uint64
+	outBitmask     [oracleFastNullWords]uint64
+	groupSums      [oracleFastMaxGroups]int64
+	groupCounts    [oracleFastMaxGroups]uint64
+	groupMins      [oracleFastMaxGroups]int64
+	groupMaxs      [oracleFastMaxGroups]int64
+	hashKeys       [oracleFastHashCap]int64
+	hashKeys2      [oracleFastHashCap]int64
+	hashSums       [oracleFastHashCap]int64
+	hashCounts     [oracleFastHashCap]uint64
+	hashMins       [oracleFastHashCap]int64
+	hashMaxs       [oracleFastHashCap]int64
+	hashTouched    [oracleFastHashCap]uint32
+	hashAggVals    [MaxAggs][oracleFastMaxGroups]int64
+	hashAggCounts  [MaxAggs][oracleFastMaxGroups]uint64
+	hashAggArgRows [MaxAggs][oracleFastMaxGroups]int64
 }
 
 type oracleFastArena struct {
@@ -332,11 +333,19 @@ func (a *oracleFastArena) prepareInput(
 		in.GroupMins = s.groupMins[:p.MaxGroups]
 		in.GroupMaxs = s.groupMaxs[:p.MaxGroups]
 	case SinkGroupMultiAgg:
-		for ai := range p.Aggs {
+		for ai, a := range p.Aggs {
 			clear(s.hashAggVals[ai][:p.MaxGroups])
 			clear(s.hashAggCounts[ai][:p.MaxGroups])
 			in.HashAggVals[ai] = s.hashAggVals[ai][:p.MaxGroups]
 			in.HashAggCounts[ai] = s.hashAggCounts[ai][:p.MaxGroups]
+			if a.Op == AggArgMaxI64 || a.Op == AggArgMinI64 {
+				for g := range p.MaxGroups {
+					s.hashAggArgRows[ai][g] = -1
+				}
+				in.HashAggArgRows[ai] = s.hashAggArgRows[ai][:p.MaxGroups]
+			} else {
+				in.HashAggArgRows[ai] = nil
+			}
 		}
 	case SinkHashGroupSum, SinkHashGroupMinMaxSumCount, SinkHashGroupMultiAgg:
 		clear(s.hashKeys[:])
@@ -360,11 +369,19 @@ func (a *oracleFastArena) prepareInput(
 			in.HashMaxs = s.hashMaxs[:]
 		}
 		if p.Sink == SinkHashGroupMultiAgg {
-			for ai := range p.Aggs {
+			for ai, a := range p.Aggs {
 				clear(s.hashAggVals[ai][:oracleFastHashCap])
 				clear(s.hashAggCounts[ai][:oracleFastHashCap])
 				in.HashAggVals[ai] = s.hashAggVals[ai][:oracleFastHashCap]
 				in.HashAggCounts[ai] = s.hashAggCounts[ai][:oracleFastHashCap]
+				if a.Op == AggArgMaxI64 || a.Op == AggArgMinI64 {
+					for sl := range oracleFastHashCap {
+						s.hashAggArgRows[ai][sl] = -1
+					}
+					in.HashAggArgRows[ai] = s.hashAggArgRows[ai][:oracleFastHashCap]
+				} else {
+					in.HashAggArgRows[ai] = nil
+				}
 			}
 		}
 	}
@@ -522,6 +539,9 @@ func compareOracleFastGroupedAggs(
 			default:
 				if gv != wv {
 					return fmt.Errorf("selfcheck %s: grouped agg[%d] slot %d val mismatch", oracleFastCaseName(mode, rowCount, paramSet), ai, s)
+				}
+				if (a.Op == AggArgMaxI64 || a.Op == AggArgMinI64) && inGot.HashAggArgRows[ai][s] != inWant.HashAggArgRows[ai][s] {
+					return fmt.Errorf("selfcheck %s: grouped agg[%d] slot %d argRow mismatch", oracleFastCaseName(mode, rowCount, paramSet), ai, s)
 				}
 			}
 		}
