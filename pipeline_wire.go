@@ -28,6 +28,22 @@ const WireColUUID16 PipelineWireColKind = WireColInt2 + 1
 // an exact 16-byte big-endian PGv3 UUID (OID 2950) binary cell without copying.
 const WireColUUID16Biased PipelineWireColKind = WireColUUID16 + 1
 
+// PGEpochUnixMicros is the offset in microseconds between the Unix epoch
+// (1970-01-01 00:00:00 UTC) and the PostgreSQL epoch (2000-01-01 00:00:00 UTC).
+const PGEpochUnixMicros int64 = 946_684_800_000_000
+
+// WireColInt64Text emits int64 values as PGv3 text-format (format code 0)
+// length-prefixed ASCII decimal cells (5..24 bytes: be32(len) + digits).
+const WireColInt64Text PipelineWireColKind = WireColUUID16Biased + 1
+
+// WireColBoolText emits int64 boolean values (0 = false, non-zero = true)
+// as 5-byte PGv3 text-format cells (\x00\x00\x00\x01f or \x00\x00\x00\x01t).
+const WireColBoolText PipelineWireColKind = WireColInt64Text + 1
+
+// WireColTimestamp64 emits int64 Unix microsecond timestamps as 12-byte PGv3
+// binary TIMESTAMP/TIMESTAMPTZ cells (be32(8) + be64(unixMicros - PGEpochUnixMicros)).
+const WireColTimestamp64 PipelineWireColKind = WireColBoolText + 1
+
 func appendPGInt32Bin(dst []byte, v int64) []byte {
 	u := uint32(int32(v))
 	return append(dst, 0, 0, 0, 4, byte(u>>24), byte(u>>16), byte(u>>8), byte(u))
