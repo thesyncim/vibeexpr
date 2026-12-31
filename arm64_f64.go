@@ -571,6 +571,10 @@ func (a *a64Asm) spillEmitIntNodeOpt(i int, n Node, checkNulls bool) (bool, erro
 		if err := a.emitStrView16Cmp(i, n); err != nil {
 			return false, err
 		}
+	case OpStrViewHashProbe:
+		if err := a.emitStrViewHashProbe(i, n); err != nil {
+			return false, err
+		}
 	default:
 		return false, nil
 	}

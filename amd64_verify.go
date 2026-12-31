@@ -474,10 +474,10 @@ func VerifyAMD64Code(code []byte) error {
 			rdxIsStrViewBound = false
 		} else if inst.kind == x64KindLoadArgs && inst.dst == x64RDX {
 			disp := binary.LittleEndian.Uint32(code[pos-4 : pos])
-			rdxIsStrViewLen = isStrViewTargetLenOffset(disp)
+			rdxIsStrViewLen = isStrViewTargetLenOffset(disp) || isStrViewArenaLenOffset(disp)
 			rdxIsStrViewBound = false
 			rdxIsCap = disp == offProbeCap ||
-				(disp >= offProbeSlotCap && disp < offBloomBlocksPtr && disp%8 == 0) ||
+				isProbeSlotCapOffset(disp) ||
 				rdxIsStrViewLen
 		}
 		inst.next = pos

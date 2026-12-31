@@ -243,13 +243,63 @@ func (vp *VerifiedProgram) EmitAMD64() ([]byte, error) {
 	a.xorRR(x64R10, x64R10)
 	a.xorRR(x64R11, x64R11)
 
-	for i, n := range p.Nodes {
-		ok, err := a.emitIntScalarNode(i, n)
-		if err != nil {
-			return nil, err
+	skipLeftN, skipLeftF := -1, -1
+	if (p.Sink == SinkFilterIndices || p.Sink == SinkFilterBitmask || p.Sink == SinkCount) &&
+		p.FilterNode >= 0 && p.Nodes[p.FilterNode].Op == OpAnd {
+		leftIdx := int(p.Nodes[p.FilterNode].A)
+		leftProg := Program{Nodes: p.Nodes, FilterNode: leftIdx}
+		inLeft, hasLeft := filterReachableMask(&leftProg)
+		if hasLeft {
+			for i, n := range p.Nodes {
+				if !inLeft[i] {
+					continue
+				}
+				ok, err := a.emitIntScalarNode(i, n)
+				if err != nil {
+					return nil, err
+				}
+				if !ok {
+					return nil, ErrUnsupported
+				}
+			}
+			a.getNull(x64RAX, leftIdx)
+			a.testRR(x64RAX, x64RAX)
+			skipLeftN = a.jccRel32(x64CondNE)
+			a.loadNode(x64RAX, leftIdx)
+			a.testRR(x64RAX, x64RAX)
+			skipLeftF = a.jccRel32(x64CondE)
+			for i, n := range p.Nodes {
+				if inLeft[i] {
+					continue
+				}
+				ok, err := a.emitIntScalarNode(i, n)
+				if err != nil {
+					return nil, err
+				}
+				if !ok {
+					return nil, ErrUnsupported
+				}
+			}
+		} else {
+			for i, n := range p.Nodes {
+				ok, err := a.emitIntScalarNode(i, n)
+				if err != nil {
+					return nil, err
+				}
+				if !ok {
+					return nil, ErrUnsupported
+				}
+			}
 		}
-		if !ok {
-			return nil, ErrUnsupported
+	} else {
+		for i, n := range p.Nodes {
+			ok, err := a.emitIntScalarNode(i, n)
+			if err != nil {
+				return nil, err
+			}
+			if !ok {
+				return nil, ErrUnsupported
+			}
 		}
 	}
 
@@ -350,7 +400,7 @@ func (vp *VerifiedProgram) EmitAMD64() ([]byte, error) {
 	}
 
 	nextRow := len(a.b)
-	for _, j := range []int{skipA, skipB, skipVal, skipGrpN, skipGrpR} {
+	for _, j := range []int{skipLeftN, skipLeftF, skipA, skipB, skipVal, skipGrpN, skipGrpR} {
 		if j >= 0 {
 			a.patchRel32(j, nextRow)
 		}

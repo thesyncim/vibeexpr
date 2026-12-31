@@ -562,6 +562,10 @@ func (a *x64Asm) emitIntScalarNode(i int, n Node) (bool, error) {
 		if err := a.emitStrView16Cmp(i, n); err != nil {
 			return false, err
 		}
+	case OpStrViewHashProbe:
+		if err := a.emitStrViewHashProbe(i, n); err != nil {
+			return false, err
+		}
 	case OpConstI64:
 		a.movImm64(x64RAX, n.Imm)
 		a.storeNode(i, x64RAX)

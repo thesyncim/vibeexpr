@@ -26,9 +26,10 @@ type VerifiedProgram struct {
 	JSONBColMask       uint8  // bit s = 1 iff OpJSONBGet* references slot s
 	RLEColMask         uint8  // bit s = 1 iff OpColRefRLE references slot s
 	ByteSliceColMask   uint8  // bit s = 1 iff OpColRefByteSlice references slot s
-	UsesStrView        bool   // true iff any OpStrView16Cmp node is present
-	StrViewColMask     uint8  // bit s = 1 iff OpStrView16Cmp references column slot s
+	UsesStrView        bool   // true iff any OpStrView16Cmp or OpStrViewHashProbe node is present
+	StrViewColMask     uint8  // bit s = 1 iff OpStrView* references column slot s
 	StrViewTargetMask  uint8  // bit t = 1 iff OpStrView16Cmp references target slot t
+	StrProbeSlotMask   uint8  // bit s = 1 iff OpStrViewHashProbe references probe table slot s
 	ParamMask          uint16 // bit s = 1 iff OpParamI64 or OpParamF64 references slot s
 	F64ParamMask       uint16 // bit s = 1 iff OpParamF64 references slot s
 	ParamCount         int    // popcount(ParamMask)
@@ -47,7 +48,7 @@ func (vp *VerifiedProgram) CheckBounds(in *EvalInput) error {
 	if in.RowCount == 0 {
 		return nil
 	}
-	return vp.Program.checkBoundsWithMetaV3(in, vp.UsedCol, vp.F64ColMask, vp.CompressedColMask, vp.ALPColMask, vp.CompressedColWidth, vp.UsesBitset, vp.BitsetSlotMask, vp.UsesProbe, vp.UsesProbeVals, vp.ProbeSlotMask, vp.ProbeSlotValMask, vp.BloomSlotMask, vp.StrViewColMask)
+	return vp.Program.checkBoundsWithMetaV4(in, vp.UsedCol, vp.F64ColMask, vp.CompressedColMask, vp.ALPColMask, vp.CompressedColWidth, vp.UsesBitset, vp.BitsetSlotMask, vp.UsesProbe, vp.UsesProbeVals, vp.ProbeSlotMask, vp.ProbeSlotValMask, vp.BloomSlotMask, vp.StrViewColMask, vp.StrProbeSlotMask)
 }
 
 // VerifyIR performs static eBPF-style validation on p driven directly by the
@@ -156,7 +157,7 @@ func (p *Program) verifyOpts(vp *VerifiedProgram, detailed, keepTypes bool, type
 	var bloomSlotMask uint8
 	var fsstColMask, jsonbColMask, rleColMask, byteSliceColMask uint8
 	usesStrView := false
-	var strViewColMask, strViewTargetMask uint8
+	var strViewColMask, strViewTargetMask, strProbeSlotMask uint8
 	var bitsetSlotMask uint8
 	var paramMask uint16
 	var f64ParamMask uint16
@@ -274,12 +275,20 @@ func (p *Program) verifyOpts(vp *VerifiedProgram, detailed, keepTypes bool, type
 				return fmt.Errorf("%w: node %d FSST slot/pattern out of [0,%d)", ErrInvalidIR, i, MaxFSSTCols)
 			}
 			fsstColMask |= 1 << n.Col
-		case OpJSONBGetI64, OpJSONBGetF64:
+		case OpJSONBGetI64, OpJSONBGetF64, OpJSONBHasKey, OpJSONBTypeOf, OpJSONBGetBool:
 			if int(n.Col) >= MaxJSONBCols || n.Imm < 0 || n.Imm >= MaxJSONBCols {
 				if !detailed {
 					return ErrInvalidIR
 				}
 				return fmt.Errorf("%w: node %d JSONB slot/key out of [0,%d)", ErrInvalidIR, i, MaxJSONBCols)
+			}
+			jsonbColMask |= 1 << n.Col
+		case OpJSONBStrEq, OpJSONBStrPrefix:
+			if int(n.Col) >= MaxJSONBCols || n.Imm < 0 || n.Imm >= MaxJSONBCols || n.Mask >= MaxJSONBCols {
+				if !detailed {
+					return ErrInvalidIR
+				}
+				return fmt.Errorf("%w: node %d JSONB slot/key/target out of [0,%d)", ErrInvalidIR, i, MaxJSONBCols)
 			}
 			jsonbColMask |= 1 << n.Col
 		case OpColRefRLE:
@@ -323,6 +332,22 @@ func (p *Program) verifyOpts(vp *VerifiedProgram, detailed, keepTypes bool, type
 			if op != StrOpIsNull && op != StrOpIsNotNull {
 				strViewTargetMask |= 1 << uint8(n.Imm)
 			}
+		case OpStrViewHashProbe:
+			if int(n.Col) >= MaxStrViewCols {
+				if !detailed {
+					return ErrInvalidIR
+				}
+				return fmt.Errorf("%w: node %d StrViewHashProbe col slot %d out of [0,%d)", ErrInvalidIR, i, n.Col, MaxStrViewCols)
+			}
+			if n.Imm < 0 || n.Imm >= MaxStrProbeTables {
+				if !detailed {
+					return ErrInvalidIR
+				}
+				return fmt.Errorf("%w: node %d StrViewHashProbe table slot %d out of [0,%d)", ErrInvalidIR, i, n.Imm, MaxStrProbeTables)
+			}
+			usesStrView = true
+			strViewColMask |= 1 << n.Col
+			strProbeSlotMask |= 1 << uint8(n.Imm)
 		case OpSelect:
 			if !validRef(int(n.C), i, types[n.B]) {
 				return badRef(int(n.C), i, types[n.B])
@@ -412,6 +437,19 @@ func (p *Program) verifyOpts(vp *VerifiedProgram, detailed, keepTypes bool, type
 					return fmt.Errorf("%w: Aggs[%d] AggCount invalid ValueNode %d", ErrInvalidIR, ai, a.ValueNode)
 				}
 			case AggSumI64, AggMinI64, AggMaxI64:
+				if !validRef(int(a.ValueNode), len(p.Nodes), TypeInt64) {
+					if !detailed {
+						return ErrInvalidIR
+					}
+					return fmt.Errorf("%w: Aggs[%d] value root invalid: %v", ErrInvalidIR, ai, badRef(int(a.ValueNode), len(p.Nodes), TypeInt64))
+				}
+			case AggArgMaxI64, AggArgMinI64:
+				if p.Sink != SinkHashGroupMultiAgg && p.Sink != SinkGroupMultiAgg {
+					if !detailed {
+						return ErrInvalidIR
+					}
+					return fmt.Errorf("%w: Aggs[%d] ArgMax/ArgMin only valid on SinkHashGroupMultiAgg or SinkGroupMultiAgg", ErrInvalidIR, ai)
+				}
 				if !validRef(int(a.ValueNode), len(p.Nodes), TypeInt64) {
 					if !detailed {
 						return ErrInvalidIR
@@ -522,6 +560,7 @@ func (p *Program) verifyOpts(vp *VerifiedProgram, detailed, keepTypes bool, type
 	vp.UsesStrView = usesStrView
 	vp.StrViewColMask = strViewColMask
 	vp.StrViewTargetMask = strViewTargetMask
+	vp.StrProbeSlotMask = strProbeSlotMask
 	vp.ParamMask = paramMask
 	vp.F64ParamMask = f64ParamMask
 	vp.ParamCount = bits.OnesCount16(paramMask)

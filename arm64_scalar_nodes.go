@@ -50,6 +50,13 @@ func (a *a64Scalar) emitNode(i int, n Node) error {
 		if a.loc[i] >= 0 {
 			a.spillLoadNode(dst, i)
 		}
+	case OpStrViewHashProbe:
+		if err := a.emitStrViewHashProbe(i, n); err != nil {
+			return err
+		}
+		if a.loc[i] >= 0 {
+			a.spillLoadNode(dst, i)
+		}
 	default:
 		return ErrUnsupported
 	}

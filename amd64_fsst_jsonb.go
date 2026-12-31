@@ -183,3 +183,28 @@ func EvalJSONBGetI64Fast(col JSONBCol, row int, key []byte) (int64, bool) {
 func EvalJSONBGetF64Fast(col JSONBCol, row int, key []byte) (float64, bool) {
 	return evalJSONBGetF64(col, row, key)
 }
+
+// EvalJSONBHasKeyFast is a zero-allocation wrapper matching evalJSONBHasKey bit-for-bit.
+func EvalJSONBHasKeyFast(col JSONBCol, row int, key []byte) bool {
+	return evalJSONBHasKey(col, row, key)
+}
+
+// EvalJSONBTypeOfFast is a zero-allocation wrapper matching evalJSONBTypeOf bit-for-bit.
+func EvalJSONBTypeOfFast(col JSONBCol, row int, key []byte) int64 {
+	return evalJSONBTypeOf(col, row, key)
+}
+
+// EvalJSONBGetBoolFast is a zero-allocation wrapper matching evalJSONBGetBool bit-for-bit.
+func EvalJSONBGetBoolFast(col JSONBCol, row int, key []byte) (int64, bool) {
+	return evalJSONBGetBool(col, row, key)
+}
+
+// EvalJSONBStrEqFast is a zero-allocation wrapper matching evalJSONBStrEq bit-for-bit.
+func EvalJSONBStrEqFast(col JSONBCol, row int, key, target []byte) (bool, bool) {
+	return evalJSONBStrEq(col, row, key, target)
+}
+
+// EvalJSONBStrPrefixFast is a zero-allocation wrapper matching evalJSONBStrPrefix bit-for-bit.
+func EvalJSONBStrPrefixFast(col JSONBCol, row int, key, target []byte) (bool, bool) {
+	return evalJSONBStrPrefix(col, row, key, target)
+}

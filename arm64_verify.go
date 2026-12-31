@@ -15,11 +15,12 @@ func isARM64ArgsPtrOffset(off uint32) bool {
 }
 
 func isARM64StrViewLenLoad(w uint32) bool {
-	// LDR X4, [X0, #offStrViewTargetLen + t*8]
+	// LDR X4, [X0, #offStrViewTargetLen + t*8] or [X0, #offStrViewArenaLen + c*8]
 	if (w & 0xFFC003FF) != 0xF9400004 {
 		return false
 	}
-	return isStrViewTargetLenOffset(((w >> 10) & 0xFFF) << 3)
+	off := ((w >> 10) & 0xFFF) << 3
+	return isStrViewTargetLenOffset(off) || isStrViewArenaLenOffset(off)
 }
 
 // VerifyARM64Code statically decodes and validates every 32-bit ARM64 instruction
@@ -267,10 +268,10 @@ func VerifyARM64Code(words []uint32) error {
 					ef.isPtrLoad = ePtr
 					ef.dst = rd
 				} else {
-					if (off == offProbeCap || (off >= offProbeSlotCap && off < offBloomBlocksPtr && off%8 == 0)) && rd == a64TmpB {
+					if (off == offProbeCap || isProbeSlotCapOffset(off)) && rd == a64TmpB {
 						probeCapSeen = true
 					}
-					if isStrViewTargetLenOffset(off) {
+					if isStrViewTargetLenOffset(off) || isStrViewArenaLenOffset(off) {
 						strViewLenMask |= 1 << rd
 					} else {
 						strViewLenMask &^= 1 << rd

@@ -21,11 +21,28 @@ const (
 
 // JSONB binary format tag nibbles matching vibeexpr/jsonb/format.go.
 const (
+	jsonbTagNull     byte = 0x00
+	jsonbTagFalse    byte = 0x01
+	jsonbTagTrue     byte = 0x02
 	jsonbTagSmallInt byte = 0x10
 	jsonbTagInt      byte = 0x20
 	jsonbTagDecimal  byte = 0x30
+	jsonbTagShortStr byte = 0x40
+	jsonbTagString   byte = 0x50
+	jsonbTagArray    byte = 0x60
 	jsonbTagObject   byte = 0x70
 	jsonbTagScaled   byte = 0x80
+)
+
+// JSONBTypeCode constants returned by OpJSONBTypeOf and EvalJSONBTypeOfBatch.
+const (
+	JSONBTypeMissing int64 = 0
+	JSONBTypeNull    int64 = 1
+	JSONBTypeBool    int64 = 2
+	JSONBTypeNumber  int64 = 3
+	JSONBTypeString  int64 = 4
+	JSONBTypeArray   int64 = 5
+	JSONBTypeObject  int64 = 6
 )
 
 // EmitARM64FSSTMatch emits a statically verified ARM64 W^X kernel that scans
@@ -463,4 +480,297 @@ func EvalJSONBGetF64Batch(col JSONBCol, key []byte, nulls []uint64, out []float6
 		nonNull++
 	}
 	return nonNull, nil
+}
+
+func jsonbDecodeTypeOfInline(sub []byte) int64 {
+	if len(sub) == 0 {
+		return JSONBTypeMissing
+	}
+	tag := sub[0]
+	switch tag & 0xf0 {
+	case 0x00:
+		switch tag {
+		case jsonbTagNull:
+			return JSONBTypeNull
+		case jsonbTagFalse, jsonbTagTrue:
+			return JSONBTypeBool
+		}
+		return JSONBTypeMissing
+	case jsonbTagSmallInt, jsonbTagInt, jsonbTagDecimal, jsonbTagScaled:
+		return JSONBTypeNumber
+	case jsonbTagShortStr, jsonbTagString:
+		return JSONBTypeString
+	case jsonbTagArray:
+		return JSONBTypeArray
+	case jsonbTagObject:
+		return JSONBTypeObject
+	default:
+		return JSONBTypeMissing
+	}
+}
+
+func jsonbDecodeBoolInline(sub []byte) (int64, bool) {
+	if len(sub) == 1 {
+		if sub[0] == jsonbTagFalse {
+			return 0, true
+		}
+		if sub[0] == jsonbTagTrue {
+			return 1, true
+		}
+	}
+	return 0, false
+}
+
+func jsonbDecodeStrInline(sub []byte) ([]byte, bool) {
+	if len(sub) == 0 {
+		return nil, false
+	}
+	switch sub[0] & 0xf0 {
+	case jsonbTagShortStr:
+		n := int(sub[0] & 0x0f)
+		if 1+n > len(sub) {
+			return nil, false
+		}
+		return sub[1 : 1+n], true
+	case jsonbTagString:
+		u, k := binary.Uvarint(sub[1:])
+		if k <= 0 || u > uint64(len(sub)-(1+k)) {
+			return nil, false
+		}
+		return sub[1+k : 1+k+int(u)], true
+	default:
+		return nil, false
+	}
+}
+
+// EvalJSONBHasKeyBatch tests whether key exists at the top level of each object
+// document in col using inline zero-allocation binary search.
+// SQL NULL docs are skipped (and marked in outNulls when non-empty).
+func EvalJSONBHasKeyBatch(col JSONBCol, key []byte, nulls []uint64, outMask, outNulls []uint64) (hitCount uint64, err error) {
+	if len(col.Offsets) == 0 {
+		return 0, nil
+	}
+	n := len(col.Offsets) - 1
+	nWords := (n + 63) >> 6
+	if len(outMask) < nWords {
+		return 0, ErrBounds
+	}
+	clear(outMask[:nWords])
+	writeNulls := len(outNulls) > 0
+	if writeNulls {
+		if len(outNulls) < nWords {
+			return 0, ErrBounds
+		}
+		clear(outNulls[:nWords])
+	}
+	hasNulls := len(nulls) > 0
+	dataLen := len(col.Data)
+	for r := range n {
+		if hasNulls {
+			w := r >> 6
+			if w < len(nulls) && (nulls[w]&(uint64(1)<<uint(r&63))) != 0 {
+				if writeNulls {
+					outNulls[w] |= uint64(1) << uint(r&63)
+				}
+				continue
+			}
+		}
+		start, end := int(col.Offsets[r]), int(col.Offsets[r+1])
+		if start < 0 || end < start || end > dataLen {
+			continue
+		}
+		if _, ok := jsonbLookupInline(col.Data[start:end], key); ok {
+			outMask[r>>6] |= uint64(1) << uint(r&63)
+			hitCount++
+		}
+	}
+	return hitCount, nil
+}
+
+// EvalJSONBTypeOfBatch writes the JSON value type code (0=missing, 1=null,
+// 2=bool, 3=number, 4=string, 5=array, 6=object) for key in each row of col.
+// SQL NULL docs emit 0 and set their bit in outNulls (when non-empty).
+func EvalJSONBTypeOfBatch(col JSONBCol, key []byte, nulls []uint64, out []int64, outNulls []uint64) (nonNull uint64, err error) {
+	if len(col.Offsets) == 0 {
+		return 0, nil
+	}
+	n := len(col.Offsets) - 1
+	if len(out) < n {
+		return 0, ErrBounds
+	}
+	nWords := (n + 63) >> 6
+	writeNulls := len(outNulls) > 0
+	if writeNulls {
+		if len(outNulls) < nWords {
+			return 0, ErrBounds
+		}
+		clear(outNulls[:nWords])
+	}
+	hasNulls := len(nulls) > 0
+	dataLen := len(col.Data)
+	for r := range n {
+		if hasNulls {
+			w := r >> 6
+			if w < len(nulls) && (nulls[w]&(uint64(1)<<uint(r&63))) != 0 {
+				out[r] = 0
+				if writeNulls {
+					outNulls[w] |= uint64(1) << uint(r&63)
+				}
+				continue
+			}
+		}
+		start, end := int(col.Offsets[r]), int(col.Offsets[r+1])
+		if start < 0 || end < start || end > dataLen {
+			out[r] = JSONBTypeMissing
+			nonNull++
+			continue
+		}
+		sub, ok := jsonbLookupInline(col.Data[start:end], key)
+		if !ok {
+			out[r] = JSONBTypeMissing
+		} else {
+			out[r] = jsonbDecodeTypeOfInline(sub)
+		}
+		nonNull++
+	}
+	return nonNull, nil
+}
+
+// EvalJSONBGetBoolBatch extracts key as int64 (0 or 1) for every row in col.
+// Rows with SQL NULL doc, missing key, or non-bool value emit 0 and set outNulls (when non-empty).
+func EvalJSONBGetBoolBatch(col JSONBCol, key []byte, nulls []uint64, out []int64, outNulls []uint64) (nonNull uint64, err error) {
+	if len(col.Offsets) == 0 {
+		return 0, nil
+	}
+	n := len(col.Offsets) - 1
+	if len(out) < n {
+		return 0, ErrBounds
+	}
+	nWords := (n + 63) >> 6
+	writeNulls := len(outNulls) > 0
+	if writeNulls {
+		if len(outNulls) < nWords {
+			return 0, ErrBounds
+		}
+		clear(outNulls[:nWords])
+	}
+	hasNulls := len(nulls) > 0
+	dataLen := len(col.Data)
+	for r := range n {
+		if hasNulls {
+			w := r >> 6
+			if w < len(nulls) && (nulls[w]&(uint64(1)<<uint(r&63))) != 0 {
+				out[r] = 0
+				if writeNulls {
+					outNulls[w] |= uint64(1) << uint(r&63)
+				}
+				continue
+			}
+		}
+		start, end := int(col.Offsets[r]), int(col.Offsets[r+1])
+		if start < 0 || end < start || end > dataLen {
+			out[r] = 0
+			if writeNulls {
+				outNulls[r>>6] |= uint64(1) << uint(r&63)
+			}
+			continue
+		}
+		sub, ok := jsonbLookupInline(col.Data[start:end], key)
+		if !ok {
+			out[r] = 0
+			if writeNulls {
+				outNulls[r>>6] |= uint64(1) << uint(r&63)
+			}
+			continue
+		}
+		v, ok := jsonbDecodeBoolInline(sub)
+		if !ok {
+			out[r] = 0
+			if writeNulls {
+				outNulls[r>>6] |= uint64(1) << uint(r&63)
+			}
+			continue
+		}
+		out[r] = v
+		nonNull++
+	}
+	return nonNull, nil
+}
+
+func evalJSONBStrCmpBatch(col JSONBCol, key, target []byte, prefix bool, nulls, outMask, outNulls []uint64) (hitCount uint64, err error) {
+	if len(col.Offsets) == 0 {
+		return 0, nil
+	}
+	n := len(col.Offsets) - 1
+	nWords := (n + 63) >> 6
+	if len(outMask) < nWords {
+		return 0, ErrBounds
+	}
+	clear(outMask[:nWords])
+	writeNulls := len(outNulls) > 0
+	if writeNulls {
+		if len(outNulls) < nWords {
+			return 0, ErrBounds
+		}
+		clear(outNulls[:nWords])
+	}
+	hasNulls := len(nulls) > 0
+	dataLen := len(col.Data)
+	for r := range n {
+		if hasNulls {
+			w := r >> 6
+			if w < len(nulls) && (nulls[w]&(uint64(1)<<uint(r&63))) != 0 {
+				if writeNulls {
+					outNulls[w] |= uint64(1) << uint(r&63)
+				}
+				continue
+			}
+		}
+		start, end := int(col.Offsets[r]), int(col.Offsets[r+1])
+		if start < 0 || end < start || end > dataLen {
+			if writeNulls {
+				outNulls[r>>6] |= uint64(1) << uint(r&63)
+			}
+			continue
+		}
+		sub, ok := jsonbLookupInline(col.Data[start:end], key)
+		if !ok {
+			if writeNulls {
+				outNulls[r>>6] |= uint64(1) << uint(r&63)
+			}
+			continue
+		}
+		s, ok := jsonbDecodeStrInline(sub)
+		if !ok {
+			if writeNulls {
+				outNulls[r>>6] |= uint64(1) << uint(r&63)
+			}
+			continue
+		}
+		var match bool
+		if prefix {
+			match = bytes.HasPrefix(s, target)
+		} else {
+			match = bytes.Equal(s, target)
+		}
+		if match {
+			outMask[r>>6] |= uint64(1) << uint(r&63)
+			hitCount++
+		}
+	}
+	return hitCount, nil
+}
+
+// EvalJSONBStrEqBatch compares the binary JSONB string at key directly against
+// target without decoding or allocating. Rows with SQL NULL doc, missing key,
+// or non-string value are marked in outNulls (when non-empty).
+func EvalJSONBStrEqBatch(col JSONBCol, key, target []byte, nulls, outMask, outNulls []uint64) (hitCount uint64, err error) {
+	return evalJSONBStrCmpBatch(col, key, target, false, nulls, outMask, outNulls)
+}
+
+// EvalJSONBStrPrefixBatch checks whether the binary JSONB string at key starts
+// with target without decoding or allocating. Rows with SQL NULL doc, missing key,
+// or non-string value are marked in outNulls (when non-empty).
+func EvalJSONBStrPrefixBatch(col JSONBCol, key, target []byte, nulls, outMask, outNulls []uint64) (hitCount uint64, err error) {
+	return evalJSONBStrCmpBatch(col, key, target, true, nulls, outMask, outNulls)
 }
