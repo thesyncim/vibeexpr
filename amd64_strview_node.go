@@ -2,7 +2,7 @@ package exprjit
 
 // emitStrView16Cmp emits a composable OpStrView16Cmp node on AMD64 using only
 // caller-saved GPRs {RAX, RCX, RDX, R9, R10, R11}, temporarily saving/restoring
-// scalar null words R10/R11 in args.Spill[MaxOps-2..MaxOps-1].
+// scalar null words R10/R11 in args.Spill[MaxOps+0..MaxOps+1].
 // Leaves RDI (argsPtr), RSI (rowIdx), and R8 (rowCount) untouched.
 //
 // Semantics match evalStrView16Node bit-for-bit:
@@ -60,9 +60,9 @@ func (a *x64Asm) emitStrView16Cmp(i int, n Node) error {
 	}
 
 	const (
-		saveNullLoOff = uint32((MaxOps - 2) * 8)
-		saveNullHiOff = uint32((MaxOps - 1) * 8)
-		saveTailOff   = uint32((MaxOps - 3) * 8)
+		saveNullLoOff = uint32((MaxOps + 0) * 8)
+		saveNullHiOff = uint32((MaxOps + 1) * 8)
+		saveTailOff   = uint32((MaxOps + 2) * 8)
 	)
 
 	// Optional NULL bitmap check before touching R10/R11.
@@ -87,7 +87,7 @@ func (a *x64Asm) emitStrView16Cmp(i int, n Node) error {
 
 	// Load row descriptor using 2x 64-bit indexed loads:
 	//   packed = col[row*2]   -> R10 = rowLen, R11 = rowPrefix
-	//   tail   = col[row*2+1] -> Spill[MaxOps-3]
+	//   tail   = col[row*2+1] -> Spill[MaxOps+2]
 	a.loadDisp32(x64R9, x64RDI, colPtrOff)
 	a.movRR(x64RCX, x64RSI)
 	a.shlImm(x64RCX, 1)
@@ -104,7 +104,7 @@ func (a *x64Asm) emitStrView16Cmp(i int, n Node) error {
 	var oobJumps []int
 	var doneNonNull []int
 
-	// Check arena bounds for (rowTail in Spill[MaxOps-3], rowLen in R10).
+	// Check arena bounds for (rowTail in Spill[MaxOps+2], rowLen in R10).
 	// Wait: after this check, R10 is repurposed as byteIdx=4 for the arena loop!
 	checkArenaOOB := func() {
 		a.loadDisp32(x64R9, x64RDI, offSpill)
@@ -535,8 +535,8 @@ func (a *x64Asm) emitStrView16Cmp(i int, n Node) error {
 		// Arena single flattened loop (rowLen > 12, 1 <= targetLen <= rowLen).
 		// R10 = step (immutable in body), RDX = bound (immutable in body,
 		// loaded from tgtLenOff then IMUL with maxStart+1).
-		// Packed (j << 32) | pos lives in Spill[MaxOps-4].
-		const saveStateOff = uint32((MaxOps - 4) * 8)
+		// Packed (j << 32) | pos lives in Spill[MaxOps+3].
+		const saveStateOff = uint32((MaxOps + 3) * 8)
 		a.patchRel32(goArena, len(a.b))
 		checkArenaOOB()
 		a.loadDisp32(x64RDX, x64RDI, tgtLenOff)
@@ -655,11 +655,11 @@ func (a *x64Asm) emitStrView16Cmp(i int, n Node) error {
 // emitStrViewHashProbe emits a composable OpStrViewHashProbe node on AMD64
 // using only caller-saved GPRs {RAX, RCX, RDX, R9, R10, R11}, temporarily
 // saving/restoring scalar null words R10/R11 and scratch state in
-// args.Spill[MaxOps-8..MaxOps-1]. Leaves RDI, RSI, and R8 untouched.
+// args.Spill[MaxOps+0..MaxOps+8]. Leaves RDI, RSI, and R8 untouched.
 func (a *x64Asm) emitStrViewHashProbe(i int, n Node) error {
 	c := uint32(n.Col)
 	t := uint32(n.Imm)
-	if i >= MaxOps-9 || int(c) >= MaxStrViewCols || int(t) >= MaxStrProbeTables {
+	if int(c) >= MaxStrViewCols || int(t) >= MaxStrProbeTables {
 		return ErrInvalidIR
 	}
 
@@ -675,15 +675,15 @@ func (a *x64Asm) emitStrViewHashProbe(i int, n Node) error {
 	tblArenaLenOff := uint32(offStrProbeArenaLen) + t*8
 
 	const (
-		saveNullHiOff = uint32((MaxOps - 1) * 8)
-		saveNullLoOff = uint32((MaxOps - 2) * 8)
-		saveTailOff   = uint32((MaxOps - 3) * 8)
-		saveRowLenOff = uint32((MaxOps - 4) * 8)
-		savePackedOff = uint32((MaxOps - 5) * 8)
-		saveSlotOff   = uint32((MaxOps - 6) * 8)
-		saveStepOff   = uint32((MaxOps - 7) * 8)
-		saveTblTOff   = uint32((MaxOps - 8) * 8)
-		saveTail8Off  = uint32((MaxOps - 9) * 8)
+		saveNullLoOff = uint32((MaxOps + 0) * 8)
+		saveNullHiOff = uint32((MaxOps + 1) * 8)
+		saveTailOff   = uint32((MaxOps + 2) * 8)
+		saveRowLenOff = uint32((MaxOps + 3) * 8)
+		savePackedOff = uint32((MaxOps + 4) * 8)
+		saveSlotOff   = uint32((MaxOps + 5) * 8)
+		saveStepOff   = uint32((MaxOps + 6) * 8)
+		saveTblTOff   = uint32((MaxOps + 7) * 8)
+		saveTail8Off  = uint32((MaxOps + 8) * 8)
 	)
 
 	// Optional NULL bitmap check before saving R10/R11.

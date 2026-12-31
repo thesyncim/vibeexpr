@@ -2,7 +2,7 @@ package exprjit
 
 // emitStrView16Cmp emits a composable OpStrView16Cmp node using ONLY caller-saved
 // scratch registers X3..X5 (temporarily saving/restoring null words X6..X7 in
-// reserved tail spill slots MaxOps-2 and MaxOps-1, and saving rowTail in MaxOps-3).
+// dedicated scratch spill slots beyond MaxOps, and saving rowTail in MaxOps+2).
 // Leaves X0 (argsPtr), X1 (rowIdx), X2 (rowCount), and X8..X15 untouched.
 //
 // Semantics match evalStrView16Node bit-for-bit:
@@ -15,7 +15,7 @@ package exprjit
 //     ADD X5, X5, #1
 //     CMP X5, X4
 //     B.LT innerHead
-func (a *a64Asm) emitStrView16Cmp(i int, n Node) error {
+func (a *a64Asm) emitStrView16Cmp(i int, n Node, storeVal func(uint32)) error {
 	c := uint32(n.Col)
 	t := uint32(n.Imm)
 	op := StrView16Op(n.Mask)
@@ -55,16 +55,16 @@ func (a *a64Asm) emitStrView16Cmp(i int, n Node) error {
 			a.movZ(a64TmpA, 1, 0)
 		}
 		a.patchB(doneNullCheck, a.pos())
-		a.spillStoreNode(i, a64TmpA)
+		storeVal(a64TmpA)
 		a.movZ(a64TmpA, 0, 0)
 		a.setNull(i, a64TmpA)
 		return nil
 	}
 
 	const (
-		saveNullLoOff = uint32((MaxOps - 2) * 8)
-		saveNullHiOff = uint32((MaxOps - 1) * 8)
-		saveTailOff   = uint32((MaxOps - 3) * 8)
+		saveNullLoOff = uint32((MaxOps + 0) * 8)
+		saveNullHiOff = uint32((MaxOps + 1) * 8)
+		saveTailOff   = uint32((MaxOps + 2) * 8)
 	)
 
 	// Optional NULL bitmap check before touching X6/X7.
@@ -107,7 +107,7 @@ func (a *a64Asm) emitStrView16Cmp(i int, n Node) error {
 		a.and(rd, rd, a64TmpC)
 	}
 	// Reload X3=rowLen, X4=rowPrefix, X5=rowTail using only X3..X5 (X6/X7 preserved as arena/tgt ptrs).
-	// Stash rowTail in spill[MaxOps-3] before arena loop.
+	// Stash rowTail in spill[MaxOps+2] before arena loop.
 	checkArenaOOB := func(oobJumps *[]int) {
 		// Precondition: X3=rowLen, X5=rowTail.
 		a.ldrOff(a64TmpB, a64Args, arenaLenOff)
@@ -134,15 +134,15 @@ func (a *a64Asm) emitStrView16Cmp(i int, n Node) error {
 	emitStoreResultAndDone := func() {
 		// Precondition: X3 = match (0 or 1).
 		a.ldrOff(a64TmpC, a64Args, offSpill)
-		a.strOff(a64TmpA, a64TmpC, uint32(i*8))
 		a.ldrOff(a64NullLo, a64TmpC, saveNullLoOff)
 		a.ldrOff(a64NullHi, a64TmpC, saveNullHiOff)
+		storeVal(a64TmpA)
 		a.movZ(a64TmpA, 0, 0)
 		a.setNull(i, a64TmpA)
 	}
 
 	loadDesc()
-	// Save rowLen in X6 (nullLo), rowPrefix in X4 (tmpB), and rowTail in spill[MaxOps-3] via X5 (tmpC).
+	// Save rowLen in X6 (nullLo), rowPrefix in X4 (tmpB), and rowTail in spill[MaxOps+2] via X5 (tmpC).
 	a.orr(a64NullLo, a64XZR, a64TmpA) // X6 = rowLen
 	a.orr(a64NullHi, a64XZR, a64TmpC) // X7 = rowTail (temp)
 	a.ldrOff(a64TmpC, a64Args, offSpill)
@@ -443,7 +443,7 @@ func (a *a64Asm) emitStrView16Cmp(i int, n Node) error {
 		a.orr(a64TmpA, a64XZR, a64NullLo)
 		a.ldrOff(a64TmpC, a64NullHi, saveTailOff)
 		checkArenaOOB(&oobJumps)
-		const saveX9Off = uint32((MaxOps - 4) * 8)
+		const saveX9Off = uint32((MaxOps + 3) * 8)
 		a.ldrOff(a64TmpC, a64Args, offSpill)
 		a.strOff(9, a64TmpC, saveX9Off)
 		a.ldrOff(a64TmpC, a64NullHi, saveTailOff)
@@ -540,7 +540,7 @@ func (a *a64Asm) emitStrView16Cmp(i int, n Node) error {
 		a.orr(a64TmpA, a64XZR, a64NullLo)
 		a.ldrOff(a64TmpC, a64NullHi, saveTailOff)
 		checkArenaOOB(&oobJumps)
-		const saveX9IPfxOff = uint32((MaxOps - 4) * 8)
+		const saveX9IPfxOff = uint32((MaxOps + 3) * 8)
 		a.ldrOff(a64TmpC, a64Args, offSpill)
 		a.strOff(9, a64TmpC, saveX9IPfxOff)
 		a.ldrOff(a64TmpC, a64NullHi, saveTailOff)
@@ -589,11 +589,11 @@ func (a *a64Asm) emitStrView16Cmp(i int, n Node) error {
 		goArena := a.pos()
 		a.bCond(a64CondHI, 0)
 
-		// Inline zero-loop contains check (rowLen <= 12). Save X9..X15 in spill tail via X5
+		// Inline zero-loop contains check (rowLen <= 12). Save X9..X15 in scratch spill slots via X5
 		// (preserving X8 which may hold MultiAggOutPtr).
 		a.ldrOff(a64TmpC, a64Args, offSpill)
 		for r := uint32(0); r < 7; r++ {
-			a.strOff(9+r, a64TmpC, uint32((MaxOps-4-int(r))*8))
+			a.strOff(9+r, a64TmpC, uint32((MaxOps+3+int(r))*8))
 		}
 		a.orr(a64TmpA, a64XZR, a64NullLo)         // X3 = rowLen
 		a.ldrOff(a64TmpC, a64NullHi, saveTailOff) // X5 = rowTail
@@ -606,7 +606,7 @@ func (a *a64Asm) emitStrView16Cmp(i int, n Node) error {
 		a.orr(a64TmpA, a64XZR, a64NullLo)
 		a.ldrOff(a64TmpC, a64Args, offSpill)
 		for r := uint32(0); r < 7; r++ {
-			a.ldrOff(9+r, a64TmpC, uint32((MaxOps-4-int(r))*8))
+			a.ldrOff(9+r, a64TmpC, uint32((MaxOps+3+int(r))*8))
 		}
 		doneNonNull = append(doneNonNull, a.pos())
 		a.b(0)
@@ -616,10 +616,10 @@ func (a *a64Asm) emitStrView16Cmp(i int, n Node) error {
 		a.orr(a64TmpA, a64XZR, a64NullLo)
 		a.ldrOff(a64TmpC, a64NullHi, saveTailOff)
 		checkArenaOOB(&oobJumps)
-		// Save X9..X14 in spill tail via X5 BEFORE entering arena loop (X8 preserved).
+		// Save X9..X14 in scratch spill slots via X5 BEFORE entering arena loop (X8 preserved).
 		a.ldrOff(a64TmpC, a64Args, offSpill)
 		for r := uint32(0); r < 6; r++ {
-			a.strOff(9+r, a64TmpC, uint32((MaxOps-4-int(r))*8))
+			a.strOff(9+r, a64TmpC, uint32((MaxOps+3+int(r))*8))
 		}
 		a.ldrOff(a64TmpC, a64NullHi, saveTailOff)
 		// Compute maxStart (X11), tgtLen (X12), bound (X4 = (maxStart+1)*tgtLen),
@@ -674,7 +674,7 @@ func (a *a64Asm) emitStrView16Cmp(i int, n Node) error {
 
 		a.ldrOff(a64TmpC, a64Args, offSpill)
 		for r := uint32(0); r < 6; r++ {
-			a.ldrOff(9+r, a64TmpC, uint32((MaxOps-4-int(r))*8))
+			a.ldrOff(9+r, a64TmpC, uint32((MaxOps+3+int(r))*8))
 		}
 		doneNonNull = append(doneNonNull, a.pos())
 		a.b(0)
@@ -704,7 +704,7 @@ func (a *a64Asm) emitStrView16Cmp(i int, n Node) error {
 	a.ldrOff(a64TmpC, a64Args, offSpill)
 	a.ldrOff(a64NullLo, a64TmpC, saveNullLoOff)
 	a.ldrOff(a64NullHi, a64TmpC, saveNullHiOff)
-	a.strOff(a64XZR, a64TmpC, uint32(i*8))
+	storeVal(a64XZR)
 	a.movZ(a64TmpA, 1, 0)
 	a.setNull(i, a64TmpA)
 	endFromOOB := a.pos()
@@ -712,8 +712,7 @@ func (a *a64Asm) emitStrView16Cmp(i int, n Node) error {
 
 	// NULL row path (X6/X7 untouched).
 	a.patchCBNZ(rowIsNull, a64TmpA, a.pos())
-	a.ldrOff(a64TmpC, a64Args, offSpill)
-	a.strOff(a64XZR, a64TmpC, uint32(i*8))
+	storeVal(a64XZR)
 	a.movZ(a64TmpA, 1, 0)
 	a.setNull(i, a64TmpA)
 
@@ -725,12 +724,12 @@ func (a *a64Asm) emitStrView16Cmp(i int, n Node) error {
 
 // emitStrViewHashProbe emits a composable OpStrViewHashProbe node on ARM64
 // using caller-saved scratch X3..X5 and temporarily saving/restoring X6, X7,
-// and X9..X13 in tail spill slots (MaxOps-8..MaxOps-1). Leaves X0, X1, X2, X8,
-// and X14..X15 untouched.
-func (a *a64Asm) emitStrViewHashProbe(i int, n Node) error {
+// and X9..X13 in dedicated scratch spill slots (MaxOps+0..MaxOps+8). Leaves X0,
+// X1, X2, X8, and X14..X15 untouched.
+func (a *a64Asm) emitStrViewHashProbe(i int, n Node, storeVal func(uint32)) error {
 	c := uint32(n.Col)
 	t := uint32(n.Imm)
-	if i >= MaxOps-9 || int(c) >= MaxStrViewCols || int(t) >= MaxStrProbeTables {
+	if int(c) >= MaxStrViewCols || int(t) >= MaxStrProbeTables {
 		return ErrInvalidIR
 	}
 
@@ -746,15 +745,15 @@ func (a *a64Asm) emitStrViewHashProbe(i int, n Node) error {
 	tblArenaLenOff := offStrProbeArenaLen + t*8
 
 	const (
-		saveNullHiOff = uint32((MaxOps - 1) * 8)
-		saveNullLoOff = uint32((MaxOps - 2) * 8)
-		saveTailOff   = uint32((MaxOps - 3) * 8)
-		saveX9Off     = uint32((MaxOps - 4) * 8)
-		saveX10Off    = uint32((MaxOps - 5) * 8)
-		saveX11Off    = uint32((MaxOps - 6) * 8)
-		saveX12Off    = uint32((MaxOps - 7) * 8)
-		saveX13Off    = uint32((MaxOps - 8) * 8)
-		saveTail8Off  = uint32((MaxOps - 9) * 8)
+		saveNullLoOff = uint32((MaxOps + 0) * 8)
+		saveNullHiOff = uint32((MaxOps + 1) * 8)
+		saveTailOff   = uint32((MaxOps + 2) * 8)
+		saveX9Off     = uint32((MaxOps + 3) * 8)
+		saveX10Off    = uint32((MaxOps + 4) * 8)
+		saveX11Off    = uint32((MaxOps + 5) * 8)
+		saveX12Off    = uint32((MaxOps + 6) * 8)
+		saveX13Off    = uint32((MaxOps + 7) * 8)
+		saveTail8Off  = uint32((MaxOps + 8) * 8)
 
 		rRowLen  uint32 = 9
 		rSlot    uint32 = 10
@@ -781,7 +780,7 @@ func (a *a64Asm) emitStrViewHashProbe(i int, n Node) error {
 	emptyTab := a.pos()
 	a.cbz(a64TmpB, 0)
 
-	// Save X6, X7, X9..X13 in reserved tail spill slots.
+	// Save X6, X7, X9..X13 in dedicated scratch spill slots.
 	a.ldrOff(a64TmpC, a64Args, offSpill)
 	a.strOff(a64NullLo, a64TmpC, saveNullLoOff)
 	a.strOff(a64NullHi, a64TmpC, saveNullHiOff)
@@ -971,8 +970,7 @@ func (a *a64Asm) emitStrViewHashProbe(i int, n Node) error {
 	missPos := a.pos()
 	a.patchCBZ(occEmpty, a64TmpA, missPos)
 	restoreRegs()
-	a.ldrOff(a64TmpC, a64Args, offSpill)
-	a.strOff(a64XZR, a64TmpC, uint32(i*8))
+	storeVal(a64XZR)
 	a.movZ(a64TmpA, 0, 0)
 	a.setNull(i, a64TmpA)
 	endMiss := a.pos()
@@ -986,8 +984,7 @@ func (a *a64Asm) emitStrViewHashProbe(i int, n Node) error {
 	}
 	restoreRegs()
 	a.movZ(a64TmpA, 1, 0)
-	a.ldrOff(a64TmpC, a64Args, offSpill)
-	a.strOff(a64TmpA, a64TmpC, uint32(i*8))
+	storeVal(a64TmpA)
 	a.movZ(a64TmpA, 0, 0)
 	a.setNull(i, a64TmpA)
 	endHit := a.pos()
@@ -999,8 +996,7 @@ func (a *a64Asm) emitStrViewHashProbe(i int, n Node) error {
 		a.patchBCond(br, a64CondHI, oobPos)
 	}
 	restoreRegs()
-	a.ldrOff(a64TmpC, a64Args, offSpill)
-	a.strOff(a64XZR, a64TmpC, uint32(i*8))
+	storeVal(a64XZR)
 	a.movZ(a64TmpA, 1, 0)
 	a.setNull(i, a64TmpA)
 	endOOB := a.pos()
@@ -1008,8 +1004,7 @@ func (a *a64Asm) emitStrViewHashProbe(i int, n Node) error {
 
 	// Empty table path (non-null false, registers untouched).
 	a.patchCBZ(emptyTab, a64TmpB, a.pos())
-	a.ldrOff(a64TmpC, a64Args, offSpill)
-	a.strOff(a64XZR, a64TmpC, uint32(i*8))
+	storeVal(a64XZR)
 	a.movZ(a64TmpA, 0, 0)
 	a.setNull(i, a64TmpA)
 	endEmpty := a.pos()
@@ -1017,8 +1012,7 @@ func (a *a64Asm) emitStrViewHashProbe(i int, n Node) error {
 
 	// NULL row path (registers untouched).
 	a.patchCBNZ(rowIsNull, a64TmpA, a.pos())
-	a.ldrOff(a64TmpC, a64Args, offSpill)
-	a.strOff(a64XZR, a64TmpC, uint32(i*8))
+	storeVal(a64XZR)
 	a.movZ(a64TmpA, 1, 0)
 	a.setNull(i, a64TmpA)
 

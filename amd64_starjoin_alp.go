@@ -9,7 +9,7 @@ import "math/bits"
 //	RDX = ProbeSlotCap[slot] (kept intact so rdxIsCap remains true across the loop)
 //	R10 = step counter (0 .. ProbeSlotCap[slot]-1)
 //	R11 = slot index = HashMix64(key) & (ProbeSlotCap[slot] - 1)
-//	RCX = search key (stashed in args.Spill[MaxOps-3], pure baseline x86-64)
+//	RCX = search key (stashed in args.Spill[MaxOps+2], pure baseline x86-64)
 //
 // Returns patch positions (emptyJmp, matchJmp, fullPos) for miss/hit/exhausted.
 // When cap == 0, jumps directly to fullPos without touching KeysPtr or OccPtr.
@@ -36,9 +36,9 @@ func (a *x64Asm) emitAMD64HashProbeSlotLoop(slot int) (emptyJmp, matchJmp, fullP
 	a.prefetchT0(x64R9, x64R11)
 
 	probeHead := len(a.b)
-	// Stash key in reserved spill slot MaxOps-3 (no AVX/XMM required) so RDX keeps cap.
+	// Stash key in dedicated scratch spill slot MaxOps+2 (no AVX/XMM required) so RDX keeps cap.
 	a.loadDisp32(x64R9, x64RDI, offSpill)
-	a.storeDisp32(x64R9, x64RCX, uint32((MaxOps-3)*8))
+	a.storeDisp32(x64R9, x64RCX, uint32((MaxOps+2)*8))
 
 	// Test occupancy bit: (ProbeSlotOccupied[slot][idx>>6] >> (idx & 63)) & 1.
 	a.loadDisp32(x64R9, x64RDI, occOff)
@@ -54,7 +54,7 @@ func (a *x64Asm) emitAMD64HashProbeSlotLoop(slot int) (emptyJmp, matchJmp, fullP
 
 	// Compare key against ProbeSlotKeys[slot][idx].
 	a.loadDisp32(x64R9, x64RDI, offSpill)
-	a.loadDisp32(x64RCX, x64R9, uint32((MaxOps-3)*8))
+	a.loadDisp32(x64RCX, x64R9, uint32((MaxOps+2)*8))
 	a.loadDisp32(x64R9, x64RDI, keysOff)
 	a.loadIdx8(x64RAX, x64R9, x64R11)
 	a.cmpRR(x64RAX, x64RCX)
@@ -80,14 +80,14 @@ func (a *x64Asm) emitAMD64HashProbeSlotLoop(slot int) (emptyJmp, matchJmp, fullP
 
 func (a *x64Asm) emitSaveR10R11() {
 	a.loadDisp32(x64R9, x64RDI, offSpill)
-	a.storeDisp32(x64R9, x64R10, uint32((MaxOps-2)*8))
-	a.storeDisp32(x64R9, x64R11, uint32((MaxOps-1)*8))
+	a.storeDisp32(x64R9, x64R10, uint32((MaxOps+0)*8))
+	a.storeDisp32(x64R9, x64R11, uint32((MaxOps+1)*8))
 }
 
 func (a *x64Asm) emitRestoreR10R11() {
 	a.loadDisp32(x64R9, x64RDI, offSpill)
-	a.loadDisp32(x64R10, x64R9, uint32((MaxOps-2)*8))
-	a.loadDisp32(x64R11, x64R9, uint32((MaxOps-1)*8))
+	a.loadDisp32(x64R10, x64R9, uint32((MaxOps+0)*8))
+	a.loadDisp32(x64R11, x64R9, uint32((MaxOps+1)*8))
 }
 
 // emitStarJoinOrALPNode emits AMD64 code for the Phase 0-B opcodes:

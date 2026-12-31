@@ -242,17 +242,18 @@ func (cp *CompiledProgram) VerifyAgainstOracle(vp *VerifiedProgram) error {
 			}
 		}
 		if vp.StrProbeSlotMask != 0 {
-			probeSrc := [][]byte{
+			probeEntries := [][]byte{
 				[]byte(""),
 				[]byte("paid"),
-				[]byte("abcdefghijkl"),
-				[]byte("abcdefghijklm"),
+				[]byte("eu-west-1"),
 				[]byte("eu_extended_region_value"),
 				[]byte("pending_long_status_label"),
+				[]byte("abcdefghijkl"),
+				[]byte("abcdefghijklm"),
 			}
 			for s := range MaxStrProbeTables {
 				if (vp.StrProbeSlotMask & (1 << uint8(s))) != 0 {
-					strProbeTables[s] = BuildStrProbeTable(probeSrc)
+					strProbeTables[s] = BuildStrProbeTable(probeEntries)
 				}
 			}
 		}
@@ -430,15 +431,29 @@ func (cp *CompiledProgram) VerifyAgainstOracle(vp *VerifiedProgram) error {
 	gotBuf := newScratch()
 	wantBuf := newScratch()
 
-	runCase := func(mode, rowCount, paramSet int, nulls [MaxCols][]uint64) error {
+	runCase := func(mode, rowCount, paramSet int, compBase int64, nulls [MaxCols][]uint64) error {
 		caseName := func() string {
 			if mode == 0 {
+				if compBase != 0 {
+					return fmt.Sprintf("nonull_n%d_p%d_cb%d", rowCount, paramSet, compBase)
+				}
 				return fmt.Sprintf("nonull_n%d_p%d", rowCount, paramSet)
+			}
+			if compBase != 0 {
+				return fmt.Sprintf("nullmode%d_n%d_p%d_cb%d", mode, rowCount, paramSet, compBase)
 			}
 			return fmt.Sprintf("nullmode%d_n%d_p%d", mode, rowCount, paramSet)
 		}
 		var paramsI64 [MaxParams]int64
 		var paramsF64 [MaxParams]float64
+		var compressedBase [MaxCols]int64
+		if compBase != 0 && vp.CompressedColMask != 0 {
+			for c := range p.NumCols {
+				if (vp.CompressedColMask & (uint32(1) << uint(c))) != 0 {
+					compressedBase[c] = compBase
+				}
+			}
+		}
 		for s := range MaxParams {
 			if paramSet == 0 {
 				paramsI64[s] = cornerVals[(s*3+2)%len(cornerVals)]
@@ -454,6 +469,7 @@ func (cp *CompiledProgram) VerifyAgainstOracle(vp *VerifiedProgram) error {
 				RowBase:           17,
 				ParamsI64:         paramsI64,
 				ParamsF64:         paramsF64,
+				CompressedBase:    compressedBase,
 				Bitset:            bitset,
 				BitsetBits:        bitsetBits,
 				Bitsets:           bitsets,
@@ -771,14 +787,24 @@ func (cp *CompiledProgram) VerifyAgainstOracle(vp *VerifiedProgram) error {
 	// Test every tail length with no nulls (hits SIMD / unrolled fast paths).
 	noNulls := buildNulls(0)
 	for _, n := range tailLens {
-		if err := runCase(0, n, 0, noNulls); err != nil {
+		if err := runCase(0, n, 0, 0, noNulls); err != nil {
 			return err
+		}
+	}
+	// If the program uses compressed columns, exercise non-zero positive and negative CompressedBase.
+	if vp.CompressedColMask != 0 {
+		for _, cb := range []int64{1000, -1000} {
+			for _, n := range []int{0, 1, 7, 17, 65} {
+				if err := runCase(0, n, 0, cb, noNulls); err != nil {
+					return err
+				}
+			}
 		}
 	}
 	// If the program uses runtime parameters, prove parameter slot loading with a second distinct param set.
 	if vp.ParamMask != 0 {
 		for _, n := range []int{0, 1, 7, 17, 65} {
-			if err := runCase(0, n, 1, noNulls); err != nil {
+			if err := runCase(0, n, 1, 0, noNulls); err != nil {
 				return err
 			}
 		}
@@ -787,11 +813,11 @@ func (cp *CompiledProgram) VerifyAgainstOracle(vp *VerifiedProgram) error {
 	for mode := 1; mode <= 3; mode++ {
 		ns := buildNulls(mode)
 		for _, n := range []int{17, 65} {
-			if err := runCase(mode, n, 0, ns); err != nil {
+			if err := runCase(mode, n, 0, 0, ns); err != nil {
 				return err
 			}
 			if vp.ParamMask != 0 && n == 65 {
-				if err := runCase(mode, n, 1, ns); err != nil {
+				if err := runCase(mode, n, 1, 0, ns); err != nil {
 					return err
 				}
 			}

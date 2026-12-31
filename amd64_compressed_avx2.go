@@ -934,10 +934,10 @@ func (vp *VerifiedProgram) emitAMD64HashProbeLoop(a *x64Asm, withPayload bool) (
 
 	probeHead := len(a.b)
 	// Test occupancy bit: (ProbeOccupied[slot>>6] >> (slot & 63)) & 1.
-	// Stash search key in reserved spill slot MaxOps-3 (baseline x86-64, no AVX/XMM needed)
+	// Stash search key in dedicated scratch spill slot MaxOps+2 (baseline x86-64, no AVX/XMM needed)
 	// so RDX remains untouched holding ProbeCap across the probe loop.
 	a.loadDisp32(x64R9, x64RDI, offSpill)
-	a.storeDisp32(x64R9, x64RCX, uint32((MaxOps-3)*8))
+	a.storeDisp32(x64R9, x64RCX, uint32((MaxOps+2)*8))
 	a.loadDisp32(x64R9, x64RDI, offProbeOccupiedPtr)
 	a.movRR(x64RAX, x64R11)
 	a.shrImm(x64RAX, 6)
@@ -950,7 +950,7 @@ func (vp *VerifiedProgram) emitAMD64HashProbeLoop(a *x64Asm, withPayload bool) (
 	emptyJmp = a.jccRel32(x64CondE)
 
 	a.loadDisp32(x64R9, x64RDI, offSpill)
-	a.loadDisp32(x64RCX, x64R9, uint32((MaxOps-3)*8))
+	a.loadDisp32(x64RCX, x64R9, uint32((MaxOps+2)*8))
 	a.loadDisp32(x64R9, x64RDI, offProbeKeysPtr)
 	a.loadIdx8(x64RAX, x64R9, x64R11)
 	a.cmpRR(x64RAX, x64RCX)

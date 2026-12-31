@@ -44,18 +44,26 @@ func (a *a64Scalar) emitNode(i int, n Node) error {
 			return ErrUnsupported
 		}
 	case OpStrView16Cmp:
-		if err := a.emitStrView16Cmp(i, n); err != nil {
-			return err
+		storeVal := func(r uint32) {
+			if a.loc[i] >= 0 {
+				a.orr(dst, a64XZR, r)
+			} else {
+				a.spill(a.loc[i], r)
+			}
 		}
-		if a.loc[i] >= 0 {
-			a.spillLoadNode(dst, i)
+		if err := a.emitStrView16Cmp(i, n, storeVal); err != nil {
+			return err
 		}
 	case OpStrViewHashProbe:
-		if err := a.emitStrViewHashProbe(i, n); err != nil {
-			return err
+		storeVal := func(r uint32) {
+			if a.loc[i] >= 0 {
+				a.orr(dst, a64XZR, r)
+			} else {
+				a.spill(a.loc[i], r)
+			}
 		}
-		if a.loc[i] >= 0 {
-			a.spillLoadNode(dst, i)
+		if err := a.emitStrViewHashProbe(i, n, storeVal); err != nil {
+			return err
 		}
 	default:
 		return ErrUnsupported
@@ -388,13 +396,13 @@ func (a *a64Scalar) emitNullOp(i int, n Node, dst uint32) {
 		a.spill(a.loc[i], dst)
 
 	case OpNullIf:
-		a.getNull(a64TmpA, int(n.A))
-		a.getNull(a64TmpB, int(n.B))
-		a.orr(a64TmpC, a64TmpA, a64TmpB)
 		ra := a.loadVal(int(n.A), a64TmpA)
 		rb := a.loadVal(int(n.B), a64TmpB)
 		a.cmp(ra, rb)
 		a.cset(a64TmpB, a64CondEQ)
+		a.getNull(a64TmpC, int(n.A))
+		a.bic(a64TmpB, a64TmpB, a64TmpC)
+		a.getNull(a64TmpC, int(n.B))
 		a.bic(a64TmpB, a64TmpB, a64TmpC)
 		a.cmp(a64TmpB, a64XZR)
 		a.csel(dst, a64XZR, ra, a64CondNE)
@@ -480,11 +488,10 @@ func (a *a64Scalar) emitHashProbe(i int, n Node, dst uint32) error {
 	// Load probe key into a64TmpA (preserves X4 = ProbeCap; spill load uses X5).
 	ra := a.loadVal(int(n.A), a64TmpA)
 
-	// Preserve X6 (nullLo) and X7 (nullHi) in reserved tail spill slots
-	// (a64Scalar uses at most MaxOps-8 spill slots).
+	// Preserve X6 (nullLo) and X7 (nullHi) in dedicated scratch spill slots.
 	const (
-		saveNullLoOff = uint32((MaxOps - 2) * 8)
-		saveNullHiOff = uint32((MaxOps - 1) * 8)
+		saveNullLoOff = uint32((MaxOps + 0) * 8)
+		saveNullHiOff = uint32((MaxOps + 1) * 8)
 	)
 	a.ldrOff(a64TmpC, a64Args, offSpill)
 	a.strOff(a64NullLo, a64TmpC, saveNullLoOff)

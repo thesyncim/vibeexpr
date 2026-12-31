@@ -500,11 +500,11 @@ func (a *x64Asm) emitIntScalarNode(i int, n Node) (bool, error) {
 		}
 	case OpHashProbeExists, OpHashProbeI64:
 		withPayload := n.Op == OpHashProbeI64
-		// Save scalar null words R10/R11 to reserved tail spill slots MaxOps-2/MaxOps-1
+		// Save scalar null words R10/R11 to dedicated scratch spill slots MaxOps+0/MaxOps+1
 		// because the bounded probe loop uses R10 as step counter and R11 as slot index.
 		a.loadDisp32(x64R9, x64RDI, offSpill)
-		a.storeDisp32(x64R9, x64R10, uint32((MaxOps-2)*8))
-		a.storeDisp32(x64R9, x64R11, uint32((MaxOps-1)*8))
+		a.storeDisp32(x64R9, x64R10, uint32((MaxOps+0)*8))
+		a.storeDisp32(x64R9, x64R11, uint32((MaxOps+1)*8))
 
 		// NULL input key propagates NULL immediately.
 		a.getNull(x64RAX, int(n.A))
@@ -519,8 +519,8 @@ func (a *x64Asm) emitIntScalarNode(i int, n Node) (bool, error) {
 		// Miss / table empty / full: restore R10/R11, store 0, set NULL iff OpHashProbeI64.
 		a.patchRel32(emptyJmp, fullPos)
 		a.loadDisp32(x64R9, x64RDI, offSpill)
-		a.loadDisp32(x64R10, x64R9, uint32((MaxOps-2)*8))
-		a.loadDisp32(x64R11, x64R9, uint32((MaxOps-1)*8))
+		a.loadDisp32(x64R10, x64R9, uint32((MaxOps+0)*8))
+		a.loadDisp32(x64R11, x64R9, uint32((MaxOps+1)*8))
 		a.xorRR(x64RAX, x64RAX)
 		a.storeNode(i, x64RAX)
 		if withPayload {
@@ -532,8 +532,8 @@ func (a *x64Asm) emitIntScalarNode(i int, n Node) (bool, error) {
 		// NULL key path: restore R10/R11, store 0, set NULL bit.
 		a.patchRel32(keyNullJmp, len(a.b))
 		a.loadDisp32(x64R9, x64RDI, offSpill)
-		a.loadDisp32(x64R10, x64R9, uint32((MaxOps-2)*8))
-		a.loadDisp32(x64R11, x64R9, uint32((MaxOps-1)*8))
+		a.loadDisp32(x64R10, x64R9, uint32((MaxOps+0)*8))
+		a.loadDisp32(x64R11, x64R9, uint32((MaxOps+1)*8))
 		a.xorRR(x64RAX, x64RAX)
 		a.storeNode(i, x64RAX)
 		a.movImm64(x64RAX, 1)
@@ -549,8 +549,8 @@ func (a *x64Asm) emitIntScalarNode(i int, n Node) (bool, error) {
 			a.movImm64(x64RAX, 1)
 		}
 		a.loadDisp32(x64R9, x64RDI, offSpill)
-		a.loadDisp32(x64R10, x64R9, uint32((MaxOps-2)*8))
-		a.loadDisp32(x64R11, x64R9, uint32((MaxOps-1)*8))
+		a.loadDisp32(x64R10, x64R9, uint32((MaxOps+0)*8))
+		a.loadDisp32(x64R11, x64R9, uint32((MaxOps+1)*8))
 		a.storeNode(i, x64RAX)
 
 		done := len(a.b)

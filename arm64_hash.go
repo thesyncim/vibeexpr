@@ -292,6 +292,13 @@ func (vp *VerifiedProgram) emitARM64HashGeneral() ([]uint32, []byte, error) {
 			return nil, nil, err
 		}
 	}
+	if vp.UsesStrView {
+		a.ldrOff(rCap, a64Args, offHashCap)
+		a.subImm(rMask, rCap, 1)
+		a.ldrOff(rKeys, a64Args, offHashKeysPtr)
+		a.ldrOff(rSums, a64Args, offHashSumsPtr)
+		a.ldrOff(rCnts, a64Args, offHashCountsPtr)
+	}
 
 	skipFiltNull, skipFiltFalse, skipValNull, skipGrpNull, skipGrpNull2 := -1, -1, -1, -1, -1
 	if p.FilterNode >= 0 {
