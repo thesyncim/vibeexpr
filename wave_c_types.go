@@ -220,8 +220,11 @@ func evalJSONBValue(col JSONBCol, row int, key []byte) (jsonb.Value, bool) {
 	if start < 0 || end < start || end > len(col.Data) {
 		return nil, false
 	}
-	doc := jsonb.Value(col.Data[start:end])
-	return doc.Get(key)
+	val, ok := jsonbLookupInline(col.Data[start:end], key)
+	if !ok {
+		return nil, false
+	}
+	return jsonb.Value(val), true
 }
 
 func evalJSONBGetI64(col JSONBCol, row int, key []byte) (int64, bool) {

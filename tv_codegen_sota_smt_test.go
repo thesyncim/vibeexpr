@@ -2,7 +2,9 @@ package exprjit
 
 import (
 	"fmt"
+	"math"
 	"os"
+	"runtime"
 	"testing"
 )
 
@@ -201,5 +203,95 @@ func TestAMD64VerifierRejectsUnemittedCondCodes(t *testing.T) {
 		if err == nil {
 			t.Errorf("%s: expected verifier rejection for unemitted condition code, got nil", tc.name)
 		}
+	}
+}
+
+func TestColRangesOracleSelfCheckStaysNative(t *testing.T) {
+	cache := NewCodeCache(0)
+	defer cache.Close()
+
+	cr := []ColRange{{Min: 0, Max: math.MaxInt16}, {Min: 0, Max: math.MaxInt16}}
+	pDiv := Program{
+		NumCols:      1,
+		ColRanges:    cr[:1],
+		ColRangeMask: 1,
+		Nodes: []Node{
+			ColRef(0),
+			{Op: OpDivConst, A: 0, B: -1, C: -1, Imm: 3},
+		},
+		FilterNode: -1,
+		ValueNode:  1,
+		GroupCol:   -1,
+		Sink:       SinkProjectI64,
+		FloatMode:  FloatStrict,
+	}
+	pMul := Program{
+		NumCols:      2,
+		ColRanges:    cr,
+		ColRangeMask: 3,
+		Nodes: []Node{
+			ColRef(0),
+			ColRef(1),
+			Binary(OpMul, 0, 1),
+		},
+		FilterNode: -1,
+		ValueNode:  2,
+		GroupCol:   -1,
+		Sink:       SinkSumI64,
+		FloatMode:  FloatStrict,
+	}
+
+	const n = 32
+	c0 := make([]int64, n)
+	c1 := make([]int64, n)
+	for i := range n {
+		c0[i] = int64(i * 1000)
+		c1[i] = int64((i*7 + 3) % 30000)
+	}
+
+	for _, tc := range []struct {
+		name string
+		prog *Program
+	}{
+		{"div_const_u32", &pDiv},
+		{"mul_u32", &pMul},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cp, err := cache.Compile(tc.prog)
+			if err != nil {
+				t.Fatalf("Compile: %v", err)
+			}
+			defer cp.Release()
+			if NativeJITSupported() && (runtime.GOARCH == "arm64" || runtime.GOARCH == "amd64") && !cp.IsNative() {
+				t.Fatalf("expected native compiled kernel for %s with ColRanges", tc.name)
+			}
+			outGot := make([]int64, n)
+			outWant := make([]int64, n)
+			var inGot, inWant EvalInput
+			inGot.RowCount, inWant.RowCount = n, n
+			inGot.Cols[0], inWant.Cols[0] = c0, c0
+			inGot.Cols[1], inWant.Cols[1] = c1, c1
+			if tc.prog.Sink == SinkProjectI64 {
+				inGot.OutI64, inWant.OutI64 = outGot, outWant
+			}
+			var rGot, rWant EvalResult
+			if err := cp.Eval(&inGot, &rGot); err != nil {
+				t.Fatalf("cp.Eval: %v", err)
+			}
+			if err := EvalInterpreted(tc.prog, &inWant, &rWant); err != nil {
+				t.Fatalf("EvalInterpreted: %v", err)
+			}
+			if tc.prog.Sink == SinkSumI64 {
+				if rGot.Sum != rWant.Sum {
+					t.Fatalf("sum mismatch: got=%d want=%d", rGot.Sum, rWant.Sum)
+				}
+			} else {
+				for i := range n {
+					if outGot[i] != outWant[i] {
+						t.Fatalf("row %d mismatch: got=%d want=%d", i, outGot[i], outWant[i])
+					}
+				}
+			}
+		})
 	}
 }

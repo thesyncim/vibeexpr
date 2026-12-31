@@ -194,7 +194,28 @@ func (a *oracleFastArena) populateData(vp *VerifiedProgram) {
 			}
 			continue
 		}
-		fillCyclicI64(a.cols[c][:], a.edges[:nEdges], (c*5)%nEdges)
+		if cr, hasCR := p.ColRangeAt(c); hasCR && cr.Min <= cr.Max {
+			var rangedBuf [24]int64
+			ranged := rangedBuf[:0]
+			ranged = append(ranged, cr.Min)
+			if cr.Min < cr.Max {
+				ranged = append(ranged, cr.Min+1)
+				if cr.Max-1 > cr.Min+1 {
+					ranged = append(ranged, cr.Max-1)
+				}
+				ranged = append(ranged, cr.Max)
+			}
+			mid := cr.Min + int64(uint64(cr.Max-cr.Min)>>1)
+			ranged = append(ranged, mid)
+			for _, cv := range oracleFastCornerVals {
+				if cv >= cr.Min && cv <= cr.Max && len(ranged) < len(rangedBuf) {
+					ranged = append(ranged, cv)
+				}
+			}
+			fillCyclicI64(a.cols[c][:], ranged, (c*5)%len(ranged))
+		} else {
+			fillCyclicI64(a.cols[c][:], a.edges[:nEdges], (c*5)%nEdges)
+		}
 		if directGrp && c == p.GroupCol {
 			oob := [5]int64{-1, int64(p.MaxGroups), int64(p.MaxGroups) + 1, math.MinInt64, math.MaxInt64}
 			for r := range oracleFastMaxRows {
@@ -207,6 +228,15 @@ func (a *oracleFastArena) populateData(vp *VerifiedProgram) {
 		} else if nInBases > 0 && !directGrp {
 			b := a.inBases[c%nInBases]
 			probes := [7]int64{b - 1, b, b + 1, b + 31, b + 62, b + 63, b + 64}
+			if cr, hasCR := p.ColRangeAt(c); hasCR && cr.Min <= cr.Max {
+				for i, v := range probes {
+					if v < cr.Min {
+						probes[i] = cr.Min
+					} else if v > cr.Max {
+						probes[i] = cr.Max
+					}
+				}
+			}
 			copy(a.cols[c][:len(probes)], probes[:])
 		}
 	}
