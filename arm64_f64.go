@@ -462,13 +462,13 @@ func (a *a64Asm) spillEmitIntNodeOpt(i int, n Node, checkNulls bool) (bool, erro
 	case OpCoalesce:
 		a.spillEmitCoalesce(i, n)
 	case OpNullIf:
-		a.getNull(a64TmpA, int(n.A))
-		a.getNull(a64TmpB, int(n.B))
-		a.orr(a64TmpC, a64TmpA, a64TmpB)
 		a.spillLoadNode(a64TmpA, int(n.A))
 		a.spillLoadNode(a64TmpB, int(n.B))
 		a.cmp(a64TmpA, a64TmpB)
 		a.cset(a64TmpB, a64CondEQ)
+		a.getNull(a64TmpC, int(n.A))
+		a.bic(a64TmpB, a64TmpB, a64TmpC)
+		a.getNull(a64TmpC, int(n.B))
 		a.bic(a64TmpB, a64TmpB, a64TmpC)
 		a.cmp(a64TmpB, a64XZR)
 		a.csel(a64TmpA, a64XZR, a64TmpA, a64CondNE)
@@ -568,11 +568,11 @@ func (a *a64Asm) spillEmitIntNodeOpt(i int, n Node, checkNulls bool) (bool, erro
 			return false, err
 		}
 	case OpStrView16Cmp:
-		if err := a.emitStrView16Cmp(i, n); err != nil {
+		if err := a.emitStrView16Cmp(i, n, func(r uint32) { a.spillStoreNode(i, r) }); err != nil {
 			return false, err
 		}
 	case OpStrViewHashProbe:
-		if err := a.emitStrViewHashProbe(i, n); err != nil {
+		if err := a.emitStrViewHashProbe(i, n, func(r uint32) { a.spillStoreNode(i, r) }); err != nil {
 			return false, err
 		}
 	default:

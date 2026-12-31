@@ -68,18 +68,47 @@ func TestOptNovelCompressedBounds(t *testing.T) {
 			name   string
 			col    Node
 			lo, hi int64
+			isFOR  bool
 		}{
 			{name: fmt.Sprintf("BitPacked/w=%d", w), col: ColRefBitPacked(0, w), lo: 0, hi: int64(maxU)},
 			{name: fmt.Sprintf("ZigZagW/w=%d", w), col: ColRefZigZagW(0, w), lo: -half, hi: half - 1},
-			{name: fmt.Sprintf("FOR/w=%d", w), col: ColRefFOR(0, w, forBase), lo: forBase, hi: forBase + int64(maxU)},
-			{name: fmt.Sprintf("FOR_MinInt64/w=%d", w), col: ColRefFOR(0, w, math.MinInt64), lo: math.MinInt64, hi: math.MinInt64 + int64(maxU)},
-			{name: fmt.Sprintf("FOR_NearMaxInt64/w=%d", w), col: ColRefFOR(0, w, math.MaxInt64-int64(maxU)), lo: math.MaxInt64 - int64(maxU), hi: math.MaxInt64},
+			{name: fmt.Sprintf("FOR/w=%d", w), col: ColRefFOR(0, w, forBase), lo: forBase, hi: forBase + int64(maxU), isFOR: true},
+			{name: fmt.Sprintf("FOR_MinInt64/w=%d", w), col: ColRefFOR(0, w, math.MinInt64), lo: math.MinInt64, hi: math.MinInt64 + int64(maxU), isFOR: true},
+			{name: fmt.Sprintf("FOR_NearMaxInt64/w=%d", w), col: ColRefFOR(0, w, math.MaxInt64-int64(maxU)), lo: math.MaxInt64 - int64(maxU), hi: math.MaxInt64, isFOR: true},
 		}
 
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				nonNull := []ColRange{{Min: math.MinInt64, Max: math.MaxInt64, HasNulls: false}}
 				nullable := []ColRange{{Min: math.MinInt64, Max: math.MaxInt64, HasNulls: true}}
+				if tc.isFOR {
+					// Without caller-provided bounds, OpColRefFOR must stay conservative
+					// because runtime CompressedBase is not known at compile time.
+					probeC := tc.lo
+					if probeC == math.MinInt64 {
+						probeC = tc.hi
+					}
+					p := Program{
+						NumCols:    1,
+						Nodes:      []Node{tc.col, ConstI64(probeC), Binary(OpGe, 0, 1)},
+						FilterNode: 2,
+						ValueNode:  -1,
+						GroupCol:   -1,
+						Sink:       SinkCount,
+					}
+					vp, err := VerifyIR(&p)
+					if err != nil {
+						t.Fatalf("VerifyIR: %v", err)
+					}
+					if _, st := vp.PartialEval(nonNull); st != BlockPartial {
+						t.Fatalf("unbounded FOR non-null status: got %v want BlockPartial", st)
+					}
+					if _, st := vp.PartialEval(nullable); st != BlockPartial {
+						t.Fatalf("unbounded FOR nullable status: got %v want BlockPartial", st)
+					}
+					nonNull = []ColRange{{Min: tc.lo, Max: tc.hi, HasNulls: false}}
+					nullable = []ColRange{{Min: tc.lo, Max: tc.hi, HasNulls: true}}
+				}
 
 				check := func(op Op, c int64, wantNonNull, wantNullable BlockStatus) {
 					p := Program{

@@ -31,12 +31,16 @@ const (
 var unifiedTimestampLayouts = [...]string{
 	time.RFC3339Nano,
 	time.RFC3339,
+	"2006-01-02T15:04:05.999999999-0700",
+	"2006-01-02T15:04:05-0700",
 	"2006-01-02T15:04:05.999999999-07",
 	"2006-01-02T15:04:05-07",
 	"2006-01-02T15:04:05.999999999",
 	"2006-01-02T15:04:05",
 	"2006-01-02 15:04:05.999999999Z07:00",
 	"2006-01-02 15:04:05Z07:00",
+	"2006-01-02 15:04:05.999999999-0700",
+	"2006-01-02 15:04:05-0700",
 	"2006-01-02 15:04:05.999999999-07",
 	"2006-01-02 15:04:05-07",
 	"2006-01-02 15:04:05.999999999",
@@ -141,7 +145,7 @@ func daysInGregorianMonth(year, month int) int {
 }
 
 func isValidCivilDateTime(year, month, day, hour, minute, second int) bool {
-	if year < 0 || year > 9999 || month < 1 || month > 12 || day < 1 || day > daysInGregorianMonth(year, month) {
+	if year < 1 || year > 9999 || month < 1 || month > 12 || day < 1 || day > daysInGregorianMonth(year, month) {
 		return false
 	}
 	return hour >= 0 && hour <= 23 && minute >= 0 && minute <= 59 && second >= 0 && second <= 59
@@ -198,11 +202,21 @@ func parseTimestampFast(s string, allowDateOnly bool) (time.Time, bool) {
 		return time.Time{}, false
 	}
 	second, ok := parseDigits2(s, 17)
-	if !ok || !isValidCivilDateTime(year, month, day, hour, minute, second) {
+	if !ok {
+		return time.Time{}, false
+	}
+	isEndOfDay := false
+	if hour == 24 && minute == 0 && second == 0 {
+		if !isValidCivilDateTime(year, month, day, 0, 0, 0) {
+			return time.Time{}, false
+		}
+		isEndOfDay = true
+	} else if !isValidCivilDateTime(year, month, day, hour, minute, second) {
 		return time.Time{}, false
 	}
 	pos := 19
 	nsec := 0
+	roundUp := false
 	if pos < n && s[pos] == '.' {
 		pos++
 		fracStart := pos
@@ -212,58 +226,91 @@ func parseTimestampFast(s string, allowDateOnly bool) (time.Time, bool) {
 			if d > 9 {
 				break
 			}
-			if pos-fracStart >= 9 {
+			idx := pos - fracStart
+			if isEndOfDay && d != 0 {
 				return time.Time{}, false
 			}
-			nsec += int(d) * mult
-			mult /= 10
+			if idx < 6 {
+				nsec += int(d) * mult
+				mult /= 10
+			} else if idx == 6 && d >= 5 {
+				roundUp = true
+			}
 			pos++
 		}
 		if pos == fracStart {
 			return time.Time{}, false
 		}
 	}
-	if pos == n {
-		return time.Date(year, time.Month(month), day, hour, minute, second, nsec, time.UTC), true
+	loc := time.UTC
+	if pos != n {
+		switch s[pos] {
+		case 'Z', 'z':
+			if pos+1 != n {
+				return time.Time{}, false
+			}
+		case '+', '-':
+			sign := 1
+			if s[pos] == '-' {
+				sign = -1
+			}
+			pos++
+			rem := n - pos
+			if rem != 2 && rem != 4 && rem != 5 {
+				return time.Time{}, false
+			}
+			offH, ok := parseDigits2(s, pos)
+			if !ok || offH > 23 {
+				return time.Time{}, false
+			}
+			offM := 0
+			if rem == 4 {
+				offM, ok = parseDigits2(s, pos+2)
+				if !ok || offM > 59 {
+					return time.Time{}, false
+				}
+			} else if rem == 5 {
+				if s[pos+2] != ':' {
+					return time.Time{}, false
+				}
+				offM, ok = parseDigits2(s, pos+3)
+				if !ok || offM > 59 {
+					return time.Time{}, false
+				}
+			}
+			offSec := sign * (offH*3600 + offM*60)
+			if offSec != 0 {
+				loc = time.FixedZone("", offSec)
+			}
+		default:
+			return time.Time{}, false
+		}
 	}
-	switch s[pos] {
-	case 'Z':
-		if pos+1 != n {
-			return time.Time{}, false
+	var t time.Time
+	if isEndOfDay {
+		t = time.Date(year, time.Month(month), day, 0, 0, 0, 0, loc).AddDate(0, 0, 1)
+	} else {
+		t = time.Date(year, time.Month(month), day, hour, minute, second, nsec, loc)
+		if roundUp {
+			t = t.Add(time.Microsecond)
 		}
-		return time.Date(year, time.Month(month), day, hour, minute, second, nsec, time.UTC), true
-	case '+', '-':
-		sign := 1
-		if s[pos] == '-' {
-			sign = -1
-		}
-		pos++
-		rem := n - pos
-		if rem != 2 && rem != 5 {
-			return time.Time{}, false
-		}
-		offH, ok := parseDigits2(s, pos)
-		if !ok || offH > 23 {
-			return time.Time{}, false
-		}
-		offM := 0
-		if rem == 5 {
-			if s[pos+2] != ':' {
-				return time.Time{}, false
-			}
-			offM, ok = parseDigits2(s, pos+3)
-			if !ok || offM > 59 {
-				return time.Time{}, false
-			}
-		}
-		offSec := sign * (offH*3600 + offM*60)
-		if offSec == 0 {
-			return time.Date(year, time.Month(month), day, hour, minute, second, nsec, time.UTC), true
-		}
-		return time.Date(year, time.Month(month), day, hour, minute, second, nsec, time.FixedZone("", offSec)), true
-	default:
+	}
+	if t.Year() < 1 || t.Year() > 9999 {
 		return time.Time{}, false
 	}
+	return t, true
+}
+
+func finalizeParsedTimestamp(t time.Time) (time.Time, bool) {
+	if rem := t.Nanosecond() % 1000; rem >= 500 {
+		t = t.Add(time.Duration(1000 - rem))
+	} else if rem > 0 {
+		t = t.Add(-time.Duration(rem))
+	}
+	if t.Year() < 1 || t.Year() > 9999 {
+		return time.Time{}, false
+	}
+	return t, true
 }
 
 // ParseTimestamp parses s using unified SQL timestamp layouts (RFC3339,
@@ -279,7 +326,7 @@ func ParseTimestamp(s string) (time.Time, bool) {
 	}
 	for i := range unifiedTimestampLayouts {
 		if t, err := time.Parse(unifiedTimestampLayouts[i], trimmed); err == nil {
-			return t, true
+			return finalizeParsedTimestamp(t)
 		}
 	}
 	return time.Time{}, false
@@ -308,7 +355,7 @@ func ParseTimestampWithTime(s string) (time.Time, bool) {
 	}
 	for i := 0; i < len(unifiedTimestampLayouts)-1; i++ {
 		if t, err := time.Parse(unifiedTimestampLayouts[i], trimmed); err == nil {
-			return t, true
+			return finalizeParsedTimestamp(t)
 		}
 	}
 	return time.Time{}, false
@@ -555,6 +602,9 @@ func ParseTimestampForArith(s string) (t time.Time, hasTime bool, ok bool) {
 		return t, true, true
 	}
 	if t, err := time.Parse("2006-01-02", s); err == nil {
+		if t.Year() < 1 || t.Year() > 9999 {
+			return time.Time{}, false, false
+		}
 		return t, false, true
 	}
 	return time.Time{}, false, false
@@ -582,7 +632,13 @@ func AppendTimestampIntervalArith(
 	}
 	res := AddPGInterval(ts, years, months, days, dur)
 	if !hasTime && dur == 0 {
+		if res.Year() < 1 || res.Year() > 9999 {
+			return dst, false
+		}
 		return AppendISODate(dst, res), true
+	}
+	if utc := res.UTC(); utc.Year() < 1 || utc.Year() > 9999 {
+		return dst, false
 	}
 	return AppendCanonicalTimestamptzUTC(dst, res), true
 }

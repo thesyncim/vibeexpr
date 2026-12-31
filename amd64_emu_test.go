@@ -62,7 +62,7 @@ const (
 
 type emuMem struct {
 	args     [batchArgsSize]byte
-	spill    [MaxOps]int64
+	spill    [MaxOps + spillScratchSlots]int64
 	aggSlots [MaxAggs]multiAggSlot
 	in       *EvalInput
 	p        *Program
@@ -72,7 +72,7 @@ func (m *emuMem) readU64(addr uint64) (uint64, error) {
 	switch {
 	case addr >= emuArgsBase && addr+8 <= emuArgsBase+batchArgsSize:
 		return binary.LittleEndian.Uint64(m.args[addr-emuArgsBase:]), nil
-	case addr >= emuSpillBase && addr+8 <= emuSpillBase+MaxOps*8:
+	case addr >= emuSpillBase && addr+8 <= emuSpillBase+(MaxOps+spillScratchSlots)*8:
 		return uint64(m.spill[(addr-emuSpillBase)/8]), nil
 	case addr >= emuGSumBase && addr < emuGSumBase+uint64(len(m.in.GroupSums))*8:
 		return uint64(m.in.GroupSums[(addr-emuGSumBase)/8]), nil
@@ -326,7 +326,7 @@ func (m *emuMem) writeU64(addr, val uint64) error {
 	case addr >= emuArgsBase+offOutCount && addr+8 <= emuArgsBase+batchArgsSize:
 		binary.LittleEndian.PutUint64(m.args[addr-emuArgsBase:], val)
 		return nil
-	case addr >= emuSpillBase && addr+8 <= emuSpillBase+MaxOps*8:
+	case addr >= emuSpillBase && addr+8 <= emuSpillBase+(MaxOps+spillScratchSlots)*8:
 		m.spill[(addr-emuSpillBase)/8] = int64(val)
 		return nil
 	case addr >= emuGSumBase && addr < emuGSumBase+uint64(len(m.in.GroupSums))*8:

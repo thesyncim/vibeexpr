@@ -1601,7 +1601,7 @@ func evalNativeCore(entry *execEntry, vp *VerifiedProgram, in *EvalInput, res *E
 	p := &vp.Program
 
 	var args batchArgs
-	var spill [MaxOps]int64
+	var spill [MaxOps + spillScratchSlots]int64
 	var aggSlots [MaxAggs]multiAggSlot
 	args.OutCount = res.Count
 	if p.Sink == SinkSumF64 || p.Sink == SinkMinMaxSumCountF64 {
