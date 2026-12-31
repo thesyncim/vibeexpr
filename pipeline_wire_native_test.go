@@ -206,7 +206,7 @@ func runARM64WireEmu(words []uint32, m *wireEmuMem) error {
 	if err := VerifyARM64WireCode(words); err != nil {
 		return err
 	}
-	var regs [16]uint64
+	var regs [32]uint64
 	regs[0] = m.argsBase
 	var flagN, flagZ, flagC, flagV bool
 
@@ -220,7 +220,7 @@ func runARM64WireEmu(words []uint32, m *wireEmuMem) error {
 		if r == 31 {
 			return nil
 		}
-		if r >= 16 {
+		if !isAllowedARM64GPR(r) {
 			return fmt.Errorf("ARM64 emu forbidden write X%d", r)
 		}
 		regs[r] = v
@@ -307,6 +307,15 @@ func runARM64WireEmu(words []uint32, m *wireEmuMem) error {
 			if err := setReg(rd, getReg(rn)-getReg(rm)); err != nil {
 				return err
 			}
+		case (w & 0xFFE0FC00) == 0x9B007C00: // MUL reg
+			if err := setReg(rd, getReg(rn)*getReg(rm)); err != nil {
+				return err
+			}
+		case (w & 0xFFE0FC00) == 0x9BC07C00: // UMULH reg
+			hi, _ := bits.Mul64(getReg(rn), getReg(rm))
+			if err := setReg(rd, hi); err != nil {
+				return err
+			}
 		case (w & 0xFFE0FC00) == 0x8A000000: // AND reg
 			if err := setReg(rd, getReg(rn)&getReg(rm)); err != nil {
 				return err
@@ -351,6 +360,9 @@ func runARM64WireEmu(words []uint32, m *wireEmuMem) error {
 			if err := setReg(rd, v); err != nil {
 				return err
 			}
+		case (w & 0xFFC00000) == 0xF1000000: // CMP Xn, #imm12
+			imm := uint64((w >> 10) & 0xFFF)
+			setFlagsSub(getReg(rn), imm)
 		case (w & 0xFFE0FC00) == 0xEB000000: // CMP reg
 			setFlagsSub(getReg(rn), getReg(rm))
 		case (w & 0xFFC00000) == 0xF9400000: // LDR X [Xn, #uimm*8]
@@ -401,6 +413,30 @@ func runARM64WireEmu(words []uint32, m *wireEmuMem) error {
 			}
 		case (w & 0xFFE0FC00) == 0xB8207800: // STR Wt, [Xn, Xm, LSL #2]
 			if err := m.writeU32(getReg(rn)+(getReg(rm)<<2), uint32(getReg(rd))); err != nil {
+				return err
+			}
+		case (w & 0xFFE0FC00) == 0xF8206800: // STR Xt, [Xn, Xm]
+			if err := m.writeU64(getReg(rn)+getReg(rm), getReg(rd)); err != nil {
+				return err
+			}
+		case (w & 0xFFE00C00) == 0x38000000: // STURB
+			imm9 := uint64((w >> 12) & 0x1FF)
+			if err := m.writeU8(getReg(rn)+imm9, byte(getReg(rd))); err != nil {
+				return err
+			}
+		case (w & 0xFFE00C00) == 0x78000000: // STURH
+			imm9 := uint64((w >> 12) & 0x1FF)
+			if err := m.writeU16(getReg(rn)+imm9, uint16(getReg(rd))); err != nil {
+				return err
+			}
+		case (w & 0xFFE00C00) == 0xB8000000: // STURW
+			imm9 := uint64((w >> 12) & 0x1FF)
+			if err := m.writeU32(getReg(rn)+imm9, uint32(getReg(rd))); err != nil {
+				return err
+			}
+		case (w & 0xFFE00C00) == 0xF8000000: // STURX
+			imm9 := uint64((w >> 12) & 0x1FF)
+			if err := m.writeU64(getReg(rn)+imm9, getReg(rd)); err != nil {
 				return err
 			}
 		case (w & 0xFC000000) == 0x14000000: // B
@@ -602,6 +638,10 @@ func runAMD64WireEmu(code []byte, m *wireEmuMem) error {
 			setFlagsSub(regs[rm], regs[reg])
 		case 0x85: // TEST rm, reg
 			setFlagsLogic(regs[rm] & regs[reg])
+		case 0xF7: // MUL r64 (RDX:RAX = RAX * rm)
+			hi, lo := bits.Mul64(regs[x64RAX], regs[rm])
+			regs[x64RAX], regs[x64RDX] = lo, hi
+			flagC, flagO = hi != 0, hi != 0
 		case 0x83: // ADD rm, imm8
 			imm := uint64(int64(int8(code[pos])))
 			pos++
@@ -630,7 +670,15 @@ func runAMD64WireEmu(code []byte, m *wireEmuMem) error {
 			case 7:
 				regs[rm] = uint64(int64(regs[rm]) >> sh)
 			}
-		case 0x88: // MOV byte [base+idx], rs8
+		case 0x88: // MOV byte [base+idx], rs8 or [base+disp32], rs8
+			if mod == 2 {
+				disp := uint64(binary.LittleEndian.Uint32(code[pos : pos+4]))
+				pos += 4
+				if err := m.writeU8(regs[rm]+disp, byte(regs[reg])); err != nil {
+					return err
+				}
+				break
+			}
 			sib := code[pos]
 			pos++
 			base := (rexB << 3) | (sib & 7)
@@ -654,6 +702,10 @@ func runAMD64WireEmu(code []byte, m *wireEmuMem) error {
 						return err
 					}
 					regs[reg] = v
+				} else if (b0 & 0x08) == 0 {
+					if err := m.writeU32(regs[rm]+disp, uint32(regs[reg])); err != nil {
+						return err
+					}
 				} else {
 					if err := m.writeU64(regs[rm]+disp, regs[reg]); err != nil {
 						return err
@@ -681,7 +733,11 @@ func runAMD64WireEmu(code []byte, m *wireEmuMem) error {
 						regs[reg] = v
 					}
 				} else {
-					if err := m.writeU32(addr, uint32(regs[reg])); err != nil {
+					if scale == 3 {
+						if err := m.writeU64(addr, regs[reg]); err != nil {
+							return err
+						}
+					} else if err := m.writeU32(addr, uint32(regs[reg])); err != nil {
 						return err
 					}
 				}

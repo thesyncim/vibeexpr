@@ -519,6 +519,9 @@ type optimizer struct {
 
 func (p *Program) optimizeCore(ranges []ColRange, dstNodes []Node) (Program, BlockStatus) {
 	if !p.canOptimize() {
+		if p.canCSEOnly() {
+			return p.cseOnlyCore(dstNodes), BlockPartial
+		}
 		return p.copyInto(dstNodes), BlockPartial
 	}
 	var o optimizer
@@ -534,6 +537,45 @@ func (p *Program) optimizeCore(ranges []ColRange, dstNodes []Node) (Program, Blo
 	}
 	out, status := o.roots(*p)
 	return o.compact(out, dstNodes), status
+}
+
+func (p *Program) canCSEOnly() bool {
+	if len(p.Nodes) == 0 || len(p.Nodes) > MaxOps {
+		return false
+	}
+	for i := range p.Nodes {
+		op := p.Nodes[i].Op
+		if op <= OpInvalid || op >= opMax {
+			return false
+		}
+	}
+	return true
+}
+
+// cseOnlyCore runs exact hash-consed CSE + dead-code elimination without algebraic
+// folding so special-semantics ops (bitset/prefix/hash/NullIf/IsDistinctFrom)
+// remain strictly untouched while duplicate pure DAG nodes are still coalesced.
+func (p *Program) cseOnlyCore(dstNodes []Node) Program {
+	var o optimizer
+	for i := range o.cseSlots {
+		o.cseSlots[i] = -1
+	}
+	for i, n := range p.Nodes {
+		rn := n.remapped(&o.remap)
+		idx := o.insertWork(rn, opMeta[rn.Op].RetType, nsMaybe, fullRange(), false, 0, false)
+		if idx < 0 {
+			return p.copyInto(dstNodes)
+		}
+		o.remap[i] = idx
+	}
+	out := *p
+	if out.FilterNode >= 0 {
+		out.FilterNode = int(o.remap[out.FilterNode])
+	}
+	if out.ValueNode >= 0 {
+		out.ValueNode = int(o.remap[out.ValueNode])
+	}
+	return o.compact(out, dstNodes)
 }
 
 func (p *Program) copyInto(dst []Node) Program {

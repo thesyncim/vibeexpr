@@ -72,7 +72,9 @@ func EmitAMD64WireBinary(specs []WireColSpec) ([]byte, error) {
 	a.movRR(x64R11, x64RSI)
 	a.patchRel32(haveRow, len(a.b))
 
-	// Pass 1: compute exact rowBytes in RDX (7 + sum(4 if NULL else fixedWidth)).
+	// Pass 1: compute exact rowBytes in RDX (7 + sum(4 if NULL else fixedWidth))
+	// and cache per-column null bits in callee-saved RBX so Pass 2 never reloads ColNulls.
+	a.xorRR(x64RBX, x64RBX)
 	a.movImm64(x64RDX, 7)
 	for i, s := range specs {
 		colBytes := uint8(12)
@@ -93,6 +95,8 @@ func EmitAMD64WireBinary(specs []WireColSpec) ([]byte, error) {
 		a.andRR(x64RAX, x64R9)
 		a.testRR(x64RAX, x64RAX)
 		notNullB := a.jccRel32(x64CondE)
+		a.movImm64(x64RCX, int64(uint64(1)<<uint(i)))
+		a.orRR(x64RBX, x64RCX)
 		a.addImm8(x64RDX, 4)
 		doneSz := a.jmpRel32()
 		notNullPos := len(a.b)
@@ -145,16 +149,10 @@ func EmitAMD64WireBinary(specs []WireColSpec) ([]byte, error) {
 	a.addImm8(x64R10, 2)
 
 	for i, s := range specs {
-		a.loadDisp32(x64R9, x64RDI, offWireColNullsPtrs+uint32(i)*8)
-		a.testRR(x64R9, x64R9)
-		emitValA := a.jccRel32(x64CondE)
-		a.movRR(x64RAX, x64R11)
-		a.shrImm(x64RAX, 3)
-		a.loadZXByteIdx(x64RAX, x64R9, x64RAX)
-		a.movRR(x64RCX, x64R11)
-		a.movImm64(x64R9, 7)
-		a.andRR(x64RCX, x64R9)
-		a.shrCL(x64RAX)
+		a.movRR(x64RAX, x64RBX)
+		if i > 0 {
+			a.shrImm(x64RAX, uint8(i))
+		}
 		a.movImm64(x64R9, 1)
 		a.andRR(x64RAX, x64R9)
 		a.testRR(x64RAX, x64RAX)
@@ -169,7 +167,6 @@ func EmitAMD64WireBinary(specs []WireColSpec) ([]byte, error) {
 		nextCol := a.jmpRel32()
 
 		emitValPos := len(a.b)
-		a.patchRel32(emitValA, emitValPos)
 		a.patchRel32(emitValB, emitValPos)
 
 		a.loadDisp32(x64R9, x64RDI, offWireColPtrs+uint32(i)*8)
@@ -258,15 +255,20 @@ func VerifyAMD64WireCode(code []byte) error {
 		xwAddImm
 		xwAddRR
 		xwSubRR
+		xwMulRDX
+		xwTestRDX
 		xwALU
 		xwCmpRR
 		xwLoadArgs
 		xwStoreArgs
+		xwStoreOutBDisp
+		xwStoreOutWDisp
 		xwLoadZXByteSIB
 		xwLoadDWordSIB
 		xwLoadIdx8SIB
 		xwStoreBSIB
 		xwStoreWSIB
+		xwStoreQSIB
 		xwJMP
 		xwJcc
 	)
@@ -292,6 +294,9 @@ func VerifyAMD64WireCode(code []byte) error {
 
 	var insts []xwInst
 	prevLoopInc1 := -1
+	prevLoopInc2 := -1
+	prevLoopCopyR9 := -1
+	prevLoopAdd1R9 := -1
 	var validLoopCmps []int
 
 	pos := 0
@@ -462,11 +467,24 @@ func VerifyAMD64WireCode(code []byte) error {
 			if rm == x64RSI && reg == x64R8 && prevLoopInc1 == start-4 {
 				validLoopCmps = append(validLoopCmps, start)
 			}
+			if rm == x64R9 && reg == x64R8 && prevLoopAdd1R9 == start-4 && prevLoopCopyR9 == start-7 && prevLoopInc2 == start-11 {
+				validLoopCmps = append(validLoopCmps, start)
+			}
 		case 0x85: // TEST rm, reg
 			if mod != 3 || !x64AllowedReg(reg) || !x64AllowedReg(rm) {
 				return fmt.Errorf("%w: pc=%d invalid TEST", ErrVerifyRejected, start)
 			}
-			inst.kind = xwOther
+			if rm == x64RDX && reg == x64RDX {
+				inst.kind = xwTestRDX
+			} else {
+				inst.kind = xwOther
+			}
+		case 0xF7: // MUL r64 (REX.W F7 /4)
+			if mod != 3 || ((m>>3)&7) != 4 || !x64AllowedReg(rm) {
+				return fmt.Errorf("%w: pc=%d invalid 0xF7 op", ErrVerifyRejected, start)
+			}
+			inst.kind = xwMulRDX
+			inst.src = rm
 		case 0x83: // ADD rm, imm8
 			if mod != 3 || ((m>>3)&7) != 0 || !x64AllowedReg(rm) || rm == x64RDI || pos >= len(code)-1 {
 				return fmt.Errorf("%w: pc=%d invalid 0x83 op", ErrVerifyRejected, start)
@@ -475,6 +493,12 @@ func VerifyAMD64WireCode(code []byte) error {
 			pos++
 			if rm == x64RSI && imm == 1 {
 				prevLoopInc1 = start
+			}
+			if rm == x64RSI && imm == 2 {
+				prevLoopInc2 = start
+			}
+			if rm == x64R9 && imm == 1 {
+				prevLoopAdd1R9 = start
 			}
 			inst.kind = xwAddImm
 			inst.dst = rm
@@ -491,7 +515,17 @@ func VerifyAMD64WireCode(code []byte) error {
 			}
 			inst.kind = xwALU
 			inst.dst = rm
-		case 0x88: // MOV byte ptr [base + idx*1], rs8
+		case 0x88: // MOV byte ptr [base + idx*1], rs8 or [base + disp32], rs8
+			if mod == 2 {
+				if !x64AllowedReg(reg) || !x64AllowedReg(rm) || pos+4 > len(code)-1 {
+					return fmt.Errorf("%w: pc=%d invalid MOV byte disp32", ErrVerifyRejected, start)
+				}
+				disp := binary.LittleEndian.Uint32(code[pos : pos+4])
+				pos += 4
+				inst.kind = xwStoreOutBDisp
+				inst.dst, inst.src, inst.disp = rm, reg, disp
+				break
+			}
 			if mod != 0 || (m&7) != 4 || pos >= len(code)-1 {
 				return fmt.Errorf("%w: pc=%d invalid MOV byte", ErrVerifyRejected, start)
 			}
@@ -523,6 +557,9 @@ func VerifyAMD64WireCode(code []byte) error {
 					if rm == x64RDI {
 						return fmt.Errorf("%w: pc=%d MOV writes immutable RDI", ErrVerifyRejected, start)
 					}
+					if rm == x64R9 && reg == x64RSI {
+						prevLoopCopyR9 = start
+					}
 					inst.kind = xwMovRR
 					inst.dst, inst.src = rm, reg
 				}
@@ -539,7 +576,11 @@ func VerifyAMD64WireCode(code []byte) error {
 					inst.kind = xwLoadArgs
 					inst.dst, inst.src, inst.disp = reg, rm, disp
 				} else {
-					inst.kind = xwStoreArgs
+					if (b0 & 0x08) == 0 {
+						inst.kind = xwStoreOutWDisp
+					} else {
+						inst.kind = xwStoreArgs
+					}
 					inst.dst, inst.src, inst.disp = rm, reg, disp
 				}
 			} else if mod == 0 && (m&7) == 4 {
@@ -565,10 +606,14 @@ func VerifyAMD64WireCode(code []byte) error {
 					}
 					inst.dst, inst.src, inst.idx = reg, base, idx
 				} else {
-					if scale != 2 {
+					if scale != 2 && scale != 3 {
 						return fmt.Errorf("%w: pc=%d forbidden SIB store scale=%d", ErrVerifyRejected, start, scale)
 					}
-					inst.kind = xwStoreWSIB
+					if scale == 3 {
+						inst.kind = xwStoreQSIB
+					} else {
+						inst.kind = xwStoreWSIB
+					}
 					inst.dst, inst.src, inst.idx = base, reg, idx
 				}
 			} else {
@@ -600,7 +645,7 @@ func VerifyAMD64WireCode(code []byte) error {
 					break
 				}
 			}
-			if backCount > 1 || !ins.isJL || !isValidCmp {
+			if backCount > 2 || !ins.isJL || !isValidCmp {
 				return fmt.Errorf("%w: pc=%d unguarded or excessive backward branch", ErrVerifyRejected, ins.pc)
 			}
 		}
@@ -610,6 +655,8 @@ func VerifyAMD64WireCode(code []byte) error {
 	type xwState struct {
 		regs          [16]wireProv
 		lastCmp       uint8 // 0=none, 1=posLeCap, 2=rowLeRem
+		lastTestRDX   bool
+		mulHiZero     bool
 		posLeCap      bool
 		boundsChecked bool
 	}
@@ -624,6 +671,14 @@ func VerifyAMD64WireCode(code []byte) error {
 		}
 		if dst.lastCmp != src.lastCmp {
 			dst.lastCmp = 0
+			changed = true
+		}
+		if dst.lastTestRDX && !src.lastTestRDX {
+			dst.lastTestRDX = false
+			changed = true
+		}
+		if dst.mulHiZero && !src.mulHiZero {
+			dst.mulHiZero = false
 			changed = true
 		}
 		if dst.posLeCap && !src.posLeCap {
@@ -675,15 +730,41 @@ func VerifyAMD64WireCode(code []byte) error {
 			ins := insts[i]
 			st := states[i]
 			prevCmp := st.lastCmp
+			prevTestRDX := st.lastTestRDX
 			st.lastCmp = 0
+			st.lastTestRDX = false
 
 			switch ins.kind {
 			case xwJMP:
 				if propagateOff(ins.target, st) {
 					changed = true
 				}
+			case xwTestRDX:
+				st.lastTestRDX = true
+				if propagateOff(ins.next, st) {
+					changed = true
+				}
+			case xwMulRDX:
+				if st.regs[x64RAX] == wProvOutPos || st.regs[x64RDX] == wProvOutPos {
+					st.posLeCap = false
+					st.boundsChecked = false
+				}
+				st.regs[x64RDX] = wProvNone
+				if !isWirePtrProv(st.regs[x64RAX]) && st.regs[x64RAX] != wProvConflict &&
+					!isWirePtrProv(st.regs[ins.src]) && st.regs[ins.src] != wProvConflict {
+					st.regs[x64RAX] = wProvOutTotal
+				} else {
+					st.regs[x64RAX] = wProvNone
+				}
+				st.mulHiZero = false
+				if propagateOff(ins.next, st) {
+					changed = true
+				}
 			case xwJcc:
 				fallSt := st
+				if ins.cond == x64CondNE && prevTestRDX {
+					fallSt.mulHiZero = true
+				}
 				if ins.cond == 0x7 { // JA (unsigned >)
 					if prevCmp == 1 {
 						fallSt.posLeCap = true
@@ -724,7 +805,7 @@ func VerifyAMD64WireCode(code []byte) error {
 					st.regs[ins.dst] = wProvNone
 					st.posLeCap = false
 					st.boundsChecked = false
-				case wProvNone, wProvOutCap, wProvOutRem:
+				case wProvNone, wProvOutCap, wProvOutRem, wProvOutTotal:
 					st.regs[ins.dst] = wProvNone
 				default:
 					st.regs[ins.dst] = wProvConflict
@@ -800,7 +881,7 @@ func VerifyAMD64WireCode(code []byte) error {
 				if propagateOff(ins.next, st) {
 					changed = true
 				}
-			case xwOther, xwStoreArgs, xwStoreBSIB, xwStoreWSIB:
+			case xwOther, xwStoreArgs, xwStoreOutBDisp, xwStoreOutWDisp, xwStoreBSIB, xwStoreWSIB, xwStoreQSIB:
 				if propagateOff(ins.next, st) {
 					changed = true
 				}
@@ -814,9 +895,9 @@ func VerifyAMD64WireCode(code []byte) error {
 	// Verify every memory access and bounds-check dominance.
 	for i := 0; i < n; i++ {
 		ins := insts[i]
-		isMem := ins.kind == xwLoadArgs || ins.kind == xwStoreArgs ||
+		isMem := ins.kind == xwLoadArgs || ins.kind == xwStoreArgs || ins.kind == xwStoreOutBDisp || ins.kind == xwStoreOutWDisp ||
 			ins.kind == xwLoadZXByteSIB || ins.kind == xwLoadDWordSIB || ins.kind == xwLoadIdx8SIB ||
-			ins.kind == xwStoreBSIB || ins.kind == xwStoreWSIB
+			ins.kind == xwStoreBSIB || ins.kind == xwStoreWSIB || ins.kind == xwStoreQSIB
 		if !isMem {
 			continue
 		}
@@ -830,11 +911,30 @@ func VerifyAMD64WireCode(code []byte) error {
 				return fmt.Errorf("%w: pc=%d forbidden load [R%d+%d] (prov=%d)", ErrVerifyRejected, ins.pc, ins.src, ins.disp, st.regs[ins.src])
 			}
 		case xwStoreArgs:
+			if st.regs[ins.dst] == wProvOutElem {
+				if isWirePtrProv(st.regs[ins.src]) || st.regs[ins.src] == wProvConflict {
+					return fmt.Errorf("%w: pc=%d output store disp leaks pointer R%d", ErrVerifyRejected, ins.pc, ins.src)
+				}
+				if !st.boundsChecked {
+					return fmt.Errorf("%w: pc=%d output store disp missing dominating bounds check", ErrVerifyRejected, ins.pc)
+				}
+				break
+			}
 			if st.regs[ins.dst] != wProvArgs || !isWireArgsWriteOff(ins.disp) {
 				return fmt.Errorf("%w: pc=%d forbidden store [R%d+%d] (prov=%d)", ErrVerifyRejected, ins.pc, ins.dst, ins.disp, st.regs[ins.dst])
 			}
 			if isWirePtrProv(st.regs[ins.src]) || st.regs[ins.src] == wProvConflict {
 				return fmt.Errorf("%w: pc=%d store leaks pointer R%d", ErrVerifyRejected, ins.pc, ins.src)
+			}
+		case xwStoreOutBDisp, xwStoreOutWDisp:
+			if st.regs[ins.dst] != wProvOutElem {
+				return fmt.Errorf("%w: pc=%d output disp store forbidden base R%d (prov=%d)", ErrVerifyRejected, ins.pc, ins.dst, st.regs[ins.dst])
+			}
+			if isWirePtrProv(st.regs[ins.src]) || st.regs[ins.src] == wProvConflict {
+				return fmt.Errorf("%w: pc=%d output disp store leaks pointer R%d", ErrVerifyRejected, ins.pc, ins.src)
+			}
+			if !st.boundsChecked {
+				return fmt.Errorf("%w: pc=%d output disp store missing dominating bounds check", ErrVerifyRejected, ins.pc)
 			}
 		case xwLoadZXByteSIB:
 			if st.regs[ins.src] != wProvNullPtr || isWirePtrProv(st.regs[ins.idx]) || st.regs[ins.idx] == wProvConflict {
@@ -848,7 +948,7 @@ func VerifyAMD64WireCode(code []byte) error {
 			if st.regs[ins.src] != wProvColPtr || isWirePtrProv(st.regs[ins.idx]) || st.regs[ins.idx] == wProvConflict {
 				return fmt.Errorf("%w: pc=%d forbidden qword load [R%d+R%d*8] (prov=%d)", ErrVerifyRejected, ins.pc, ins.src, ins.idx, st.regs[ins.src])
 			}
-		case xwStoreBSIB, xwStoreWSIB:
+		case xwStoreBSIB, xwStoreWSIB, xwStoreQSIB:
 			if st.regs[ins.dst] != wProvOutElem || isWirePtrProv(st.regs[ins.idx]) || st.regs[ins.idx] == wProvConflict {
 				return fmt.Errorf("%w: pc=%d output store forbidden base R%d (prov=%d)", ErrVerifyRejected, ins.pc, ins.dst, st.regs[ins.dst])
 			}

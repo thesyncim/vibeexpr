@@ -646,7 +646,7 @@ func TestStencilBankNonMatching(t *testing.T) {
 		{Nodes: []Node{ColRef(0), ConstI64(1), Binary(OpGe, 0, 1), ColRef(1), ConstI64(2), Binary(OpLt, 3, 4), Binary(OpAnd, 2, 5)}, NumCols: 2, FilterNode: 6, ValueNode: -1, Sink: SinkCount},
 		{Nodes: []Node{ColRef(0), ConstI64(1), Binary(OpGt, 0, 1), ColRef(1), ConstI64(2), Binary(OpLt, 3, 4), Binary(OpAnd, 2, 5)}, NumCols: 2, FilterNode: 6, ValueNode: -1, Sink: SinkSumI64},
 		{Nodes: []Node{F64ColRef(0), F64Const(1), Binary(OpF64Ne, 0, 1)}, NumCols: 1, FilterNode: 2, ValueNode: -1, Sink: SinkCount},
-		{Nodes: []Node{F64ColRef(0), F64Const(1), Binary(OpF64Gt, 0, 1), F64ColRef(1)}, NumCols: 2, FilterNode: 2, ValueNode: 3, Sink: SinkSumF64, FloatMode: FloatFast},
+		{Nodes: []Node{F64ColRef(0), F64Const(1), Binary(OpF64Gt, 0, 1), F64ColRef(1)}, NumCols: 2, FilterNode: 2, ValueNode: 3, Sink: SinkSumF64, FloatMode: FloatReproducible},
 		{Nodes: []Node{ColRef(0), ConstI64(1), Binary(OpGt, 0, 1)}, NumCols: 2, FilterNode: 2, ValueNode: -1, Sink: SinkCount, HasGroupCol2: true},
 		{Nodes: []Node{ColRef(0), ConstI64(1), Binary(OpGt, 0, 1)}, NumCols: 1, FilterNode: 2, ValueNode: -1, Sink: SinkCount, Aggs: []AggSpec{{Op: AggCount, ValueNode: -1}}},
 		{Nodes: []Node{ColRefBitPacked(0, 8), ConstI64(1), Binary(OpGt, 0, 1)}, NumCols: 1, FilterNode: 2, ValueNode: -1, Sink: SinkCount},

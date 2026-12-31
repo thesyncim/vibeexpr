@@ -28,7 +28,8 @@ const (
 		stencilNullKindCount*stencilConjSinkCount +
 		stencilBitsetKindCount*stencilConjSinkCount +
 		stencilArithKindCount*stencilArithSinkCount +
-		stencilF64CmpOpCount*stencilF64SinkCount
+		stencilF64CmpOpCount*stencilF64SinkCount +
+		stencilF64CmpOpCount // FloatFast F64Cmp + SumF64
 )
 
 var (
@@ -118,6 +119,7 @@ type StencilBank struct {
 	i64BitsetConj [stencilBitsetKindCount][stencilConjSinkCount]*CompiledProgram
 	i64ArithCmp   [stencilArithKindCount][stencilArithSinkCount]*CompiledProgram
 	f64Cmp        [stencilF64CmpOpCount][stencilF64SinkCount]*CompiledProgram
+	f64CmpFast    [stencilF64CmpOpCount]*CompiledProgram
 
 	all         [TotalStencilBankCount]*CompiledProgram
 	count       int
@@ -208,6 +210,10 @@ func NewStencilBank(cache *CodeCache) (*StencilBank, error) {
 			idx++
 		}
 	}
+	for oi := range stencilF64CmpOpCount {
+		b.f64CmpFast[oi] = handles[idx]
+		idx++
+	}
 	for _, h := range handles {
 		if h != nil && h.IsNative() {
 			b.nativeCount++
@@ -256,6 +262,11 @@ func buildStencilPrograms() []*Program {
 		for _, sink := range stencilF64Sinks {
 			progs = append(progs, makeF64CmpStencil(op, sink))
 		}
+	}
+	for _, op := range stencilF64CmpOps {
+		pf := makeF64CmpStencil(op, SinkSumF64)
+		pf.FloatMode = FloatFast
+		progs = append(progs, pf)
 	}
 	return progs
 }
@@ -631,7 +642,7 @@ func (b *StencilBank) matchInternal(p *Program) (cp *CompiledProgram, paramsI64 
 		if si < 0 || !matchValueNode(p, needVal, OpF64ColRef, 1) {
 			return nil, paramsI64, paramsF64, false, false
 		}
-		if needVal && (p.NumCols < 2 || p.FloatMode != FloatStrict) {
+		if needVal && p.NumCols < 2 {
 			return nil, paramsI64, paramsF64, false, false
 		}
 		oi, val, lit, matched := matchF64CmpCol0(nodes, p.FilterNode, flt)
@@ -640,6 +651,12 @@ func (b *StencilBank) matchInternal(p *Program) (cp *CompiledProgram, paramsI64 
 		}
 		if lit {
 			paramsF64[0] = val
+		}
+		if needVal && p.FloatMode == FloatFast {
+			return b.f64CmpFast[oi], paramsI64, paramsF64, lit, true
+		}
+		if needVal && p.FloatMode != FloatStrict {
+			return nil, paramsI64, paramsF64, false, false
 		}
 		return b.f64Cmp[oi][si], paramsI64, paramsF64, lit, true
 
