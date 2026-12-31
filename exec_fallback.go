@@ -2,22 +2,32 @@
 
 package exprjit
 
+import "sync/atomic"
+
 // NativeJITSupported reports whether native execution is compiled in on this platform.
 func NativeJITSupported() bool { return false }
 
 // CompiledProgram is an executable handle (runs 4x-unrolled pure-Go fallback or EvalInterpreted).
 type CompiledProgram struct {
-	vp *VerifiedProgram
+	vp       *VerifiedProgram
+	released atomic.Bool
 }
 
 // CodeCache retains compiled expression programs (no executable pages here).
-type CodeCache struct{}
+type CodeCache struct {
+	closed atomic.Bool
+}
 
 // NewCodeCache creates a fallback code cache that runs pure-Go evaluation.
 func NewCodeCache(_ int) *CodeCache { return &CodeCache{} }
 
-// Close releases cached executable memory (no-op on fallback builds).
-func (c *CodeCache) Close() error { return nil }
+// Close marks the cache closed so subsequent compile/eval calls return ErrCacheClosed.
+func (c *CodeCache) Close() error {
+	if c != nil {
+		c.closed.Store(true)
+	}
+	return nil
+}
 
 // EntryCount returns the number of cached native entries (0 on fallback builds).
 func (c *CodeCache) EntryCount() int { return 0 }
@@ -27,6 +37,9 @@ func (c *CodeCache) UsedBytes() int { return 0 }
 
 // CompileBatch verifies each program and returns pure-Go fallback handles.
 func (c *CodeCache) CompileBatch(progs ...*Program) ([]*CompiledProgram, error) {
+	if c == nil || c.closed.Load() {
+		return nil, ErrCacheClosed
+	}
 	out := make([]*CompiledProgram, len(progs))
 	for i, p := range progs {
 		cp, err := c.Compile(p)
@@ -60,6 +73,9 @@ func carveOffHeapHashTable(_ []byte, _, _ int) (
 
 // Compile verifies p and returns a pure-Go fallback handle.
 func (c *CodeCache) Compile(p *Program) (*CompiledProgram, error) {
+	if c == nil || c.closed.Load() {
+		return nil, ErrCacheClosed
+	}
 	vp, err := VerifyIR(p)
 	if err != nil {
 		return nil, err
@@ -68,6 +84,9 @@ func (c *CodeCache) Compile(p *Program) (*CompiledProgram, error) {
 }
 
 func (c *CodeCache) compileVerified(vp *VerifiedProgram) (*CompiledProgram, error) {
+	if c == nil || c.closed.Load() {
+		return nil, ErrCacheClosed
+	}
 	if vp == nil {
 		return nil, ErrInvalidIR
 	}
@@ -76,6 +95,9 @@ func (c *CodeCache) compileVerified(vp *VerifiedProgram) (*CompiledProgram, erro
 
 // Eval executes p using the fast pure-Go fallback path with 0 B/op warm.
 func (c *CodeCache) Eval(p *Program, in *EvalInput, res *EvalResult) error {
+	if c == nil || c.closed.Load() {
+		return ErrCacheClosed
+	}
 	if p == nil || res == nil {
 		return ErrBounds
 	}
@@ -96,6 +118,9 @@ func (c *CodeCache) Eval(p *Program, in *EvalInput, res *EvalResult) error {
 
 // EvalVerified executes vp using the fast pure-Go fallback path with 0 B/op warm.
 func (c *CodeCache) EvalVerified(vp *VerifiedProgram, in *EvalInput, res *EvalResult) error {
+	if c == nil || c.closed.Load() {
+		return ErrCacheClosed
+	}
 	if vp == nil || res == nil {
 		return ErrBounds
 	}
@@ -138,6 +163,10 @@ func (cp *CompiledProgram) Eval(in *EvalInput, res *EvalResult) error {
 	if cp == nil || cp.vp == nil || res == nil {
 		return ErrBounds
 	}
+	if cp.released.Load() {
+		recordExecUseAfterClose()
+		return ErrCacheClosed
+	}
 	if err := cp.vp.CheckBounds(in); err != nil {
 		return err
 	}
@@ -157,11 +186,22 @@ func (cp *CompiledProgram) Eval(in *EvalInput, res *EvalResult) error {
 // IsNative reports whether cp executes verified native machine code.
 func (cp *CompiledProgram) IsNative() bool { return false }
 
-// Release is a no-op on fallback builds.
-func (cp *CompiledProgram) Release() {}
+func (cp *CompiledProgram) cloneFallback() *CompiledProgram {
+	return &CompiledProgram{vp: cp.vp}
+}
+
+// Release marks cp released so subsequent Eval calls return ErrCacheClosed.
+func (cp *CompiledProgram) Release() {
+	if cp != nil {
+		cp.released.Store(true)
+	}
+}
 
 // CompiledPacked wraps EvalPackedFallback on non-JIT targets.
-type CompiledPacked struct{ q PackedQuery }
+type CompiledPacked struct {
+	q        PackedQuery
+	released atomic.Bool
+}
 
 // CompilePacked validates q and returns a zero-alloc pure-Go packed handle.
 func CompilePacked(q PackedQuery) (*CompiledPacked, error) {
@@ -174,19 +214,30 @@ func CompilePacked(q PackedQuery) (*CompiledPacked, error) {
 // IsNative reports false on fallback builds.
 func (cp *CompiledPacked) IsNative() bool { return false }
 
-// Release is a no-op on fallback builds.
-func (cp *CompiledPacked) Release() {}
+// Release marks cp released so subsequent Eval calls return ErrCacheClosed.
+func (cp *CompiledPacked) Release() {
+	if cp != nil {
+		cp.released.Store(true)
+	}
+}
 
 // Eval evaluates q directly over compressed uint8/uint16 bytes.
 func (cp *CompiledPacked) Eval(col PackedCol, rowCount, rowBase int, outIndices []uint32, res *EvalResult) error {
 	if cp == nil {
 		return ErrBounds
 	}
+	if cp.released.Load() {
+		recordExecUseAfterClose()
+		return ErrCacheClosed
+	}
 	return EvalPackedFallback(cp.q, col, rowCount, rowBase, outIndices, res)
 }
 
 // CompiledInt128 wraps EvalInt128Fallback on non-JIT targets.
-type CompiledInt128 struct{ q Int128Query }
+type CompiledInt128 struct {
+	q        Int128Query
+	released atomic.Bool
+}
 
 // CompileInt128 validates q and returns a zero-alloc pure-Go 128-bit handle.
 func CompileInt128(q Int128Query) (*CompiledInt128, error) {
@@ -199,19 +250,30 @@ func CompileInt128(q Int128Query) (*CompiledInt128, error) {
 // IsNative reports false on fallback builds.
 func (cp *CompiledInt128) IsNative() bool { return false }
 
-// Release is a no-op on fallback builds.
-func (cp *CompiledInt128) Release() {}
+// Release marks cp released so subsequent Eval calls return ErrCacheClosed.
+func (cp *CompiledInt128) Release() {
+	if cp != nil {
+		cp.released.Store(true)
+	}
+}
 
 // Eval evaluates q over 128-bit values.
 func (cp *CompiledInt128) Eval(in *Int128Input, res *Int128Result) error {
 	if cp == nil {
 		return ErrBounds
 	}
+	if cp.released.Load() {
+		recordExecUseAfterClose()
+		return ErrCacheClosed
+	}
 	return EvalInt128Fallback(cp.q, in, res)
 }
 
 // CompiledStrView16 wraps EvalStrView16Fallback on non-JIT targets.
-type CompiledStrView16 struct{ q StrView16Query }
+type CompiledStrView16 struct {
+	q        StrView16Query
+	released atomic.Bool
+}
 
 // CompileStrView16 validates q and returns a zero-alloc pure-Go German-string handle.
 func CompileStrView16(q StrView16Query) (*CompiledStrView16, error) {
@@ -224,13 +286,21 @@ func CompileStrView16(q StrView16Query) (*CompiledStrView16, error) {
 // IsNative reports false on fallback builds.
 func (cp *CompiledStrView16) IsNative() bool { return false }
 
-// Release is a no-op on fallback builds.
-func (cp *CompiledStrView16) Release() {}
+// Release marks cp released so subsequent Eval calls return ErrCacheClosed.
+func (cp *CompiledStrView16) Release() {
+	if cp != nil {
+		cp.released.Store(true)
+	}
+}
 
 // Eval evaluates q over 16-byte German-style string views.
 func (cp *CompiledStrView16) Eval(in *StrView16Input, res *EvalResult) error {
 	if cp == nil {
 		return ErrBounds
+	}
+	if cp.released.Load() {
+		recordExecUseAfterClose()
+		return ErrCacheClosed
 	}
 	return EvalStrView16Fallback(cp.q, in, res)
 }

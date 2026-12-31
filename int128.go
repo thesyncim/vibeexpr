@@ -384,7 +384,7 @@ func EvalInt128Fallback(q Int128Query, in *Int128Input, res *Int128Result) error
 	if in.RowCount == 0 {
 		return nil
 	}
-	if q.Sink == SinkFilterIndices && res.Count+uint64(in.RowCount) > uint64(len(in.OutIndices)) {
+	if q.Sink == SinkFilterIndices && (uint64(in.RowCount) > uint64(len(in.OutIndices)) || res.Count > uint64(len(in.OutIndices))-uint64(in.RowCount)) {
 		return ErrBounds
 	}
 

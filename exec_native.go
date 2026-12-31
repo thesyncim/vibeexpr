@@ -57,6 +57,10 @@ type CompiledProgram struct {
 	released atomic.Bool
 }
 
+func (cp *CompiledProgram) cloneFallback() *CompiledProgram {
+	return &CompiledProgram{vp: cp.vp, info: cp.info}
+}
+
 // Release drops this handle's reference to the backing executable mapping.
 // Safe to call multiple times; a runtime.AddCleanup hook also guards against omitted calls.
 func (cp *CompiledProgram) Release() {
@@ -209,6 +213,9 @@ func (s *codeCacheShard) insertLocked(key uint64, e *execEntry) {
 			return
 		}
 		if sl.key == key && sl.entry.origVP != nil && e != nil && e.origVP != nil && sl.entry.origVP.Program.Equal(&e.origVP.Program) {
+			if sl.entry != e {
+				sl.entry.dropRef()
+			}
 			s.entries[i].entry = e
 			return
 		}
@@ -578,9 +585,13 @@ func (c *CodeCache) compileVerified(vp *VerifiedProgram) (*CompiledProgram, erro
 	return cp, nil
 }
 
+func isSpecializedFallback(vp *VerifiedProgram) bool {
+	return vp.Program.Sink == SinkTopKF64 || vp.Program.Sink == SinkTopKI64 || vp.Program.Sink == SinkRadixPartition ||
+		vp.FSSTColMask != 0 || vp.JSONBColMask != 0 || vp.RLEColMask != 0 || vp.ByteSliceColMask != 0
+}
+
 func (c *CodeCache) buildEntry(vp *VerifiedProgram) (*execEntry, *CompiledProgram, error) {
-	if vp.Program.Sink == SinkTopKF64 || vp.Program.Sink == SinkTopKI64 || vp.Program.Sink == SinkRadixPartition ||
-		vp.FSSTColMask != 0 || vp.JSONBColMask != 0 || vp.RLEColMask != 0 || vp.ByteSliceColMask != 0 {
+	if isSpecializedFallback(vp) {
 		info := baseCompileInfo(vp)
 		info.SIMDRejectReason = "specialized Wave C / TopK kernel (use dedicated native executor or interpreter)"
 		return nil, &CompiledProgram{vp: vp, info: info}, nil
@@ -1242,9 +1253,9 @@ func (c *CodeCache) CompileBatch(progs ...*Program) ([]*CompiledProgram, error) 
 			}
 			return nil, err
 		}
-		if vp.Program.Sink == SinkTopKF64 {
+		if isSpecializedFallback(vp) {
 			info := baseCompileInfo(vp)
-			info.SIMDRejectReason = "TopKF64 uses specialized pure-Go heap kernel"
+			info.SIMDRejectReason = "specialized Wave C / TopK kernel (use dedicated native executor or interpreter)"
 			out[i] = &CompiledProgram{vp: vp, info: info}
 			continue
 		}
@@ -1859,7 +1870,7 @@ func evalNativeCore(entry *execEntry, vp *VerifiedProgram, in *EvalInput, res *E
 	noNullPtr := entry.codeNoNullPtr
 	// Branchless SinkFilterIndices writes outIndices[outCount] before incrementing;
 	// fail safe to interpreter when res.Count + RowCount exceeds len(OutIndices).
-	if p.Sink == SinkFilterIndices && int(res.Count)+in.RowCount > len(in.OutIndices) {
+	if p.Sink == SinkFilterIndices && (uint64(in.RowCount) > uint64(len(in.OutIndices)) || res.Count > uint64(len(in.OutIndices))-uint64(in.RowCount)) {
 		return EvalInterpreted(p, in, res)
 	}
 	allowNoNull := noNullPtr != 0

@@ -652,12 +652,17 @@ func compileWireBinaryNative(specs []WireColSpec) (func(in *WireBinaryInput) (in
 	}
 	slab := &execSlab{mem: mem, used: used}
 	slab.refs.Store(1)
+	var closeMu sync.RWMutex
+	var closed bool
 	specCopy := append([]WireColSpec(nil), specs...)
 	emitFn := func(in *WireBinaryInput) (int, error) {
 		if in == nil || in.RowCount < 0 {
 			return 0, ErrBounds
 		}
 		if in.RowCount == 0 {
+			if len(in.SelIndices) > 0 {
+				return 0, ErrBounds
+			}
 			return 0, nil
 		}
 		var wa wireArgs
@@ -677,8 +682,16 @@ func compileWireBinaryNative(specs []WireColSpec) (func(in *WireBinaryInput) (in
 				target = noNullPtr
 			}
 		}
+		closeMu.RLock()
+		if closed {
+			closeMu.RUnlock()
+			recordExecUseAfterClose()
+			return 0, ErrCacheClosed
+		}
+		slab.refs.Add(1)
+		closeMu.RUnlock()
 		callJITCode(target, unsafe.Pointer(&wa))
-		runtime.KeepAlive(slab)
+		slab.dropRef()
 		runtime.KeepAlive(in)
 		runtime.KeepAlive(&wa)
 		if wa.OOBFlag != 0 {
@@ -687,6 +700,13 @@ func compileWireBinaryNative(specs []WireColSpec) (func(in *WireBinaryInput) (in
 		return int(wa.OutPos), nil
 	}
 	closeFn := func() error {
+		closeMu.Lock()
+		if closed {
+			closeMu.Unlock()
+			return nil
+		}
+		closed = true
+		closeMu.Unlock()
 		slab.dropRef()
 		return nil
 	}
@@ -850,7 +870,7 @@ func (cp *CompiledInt128) Eval(in *Int128Input, res *Int128Result) error {
 	if in.RowCount == 0 {
 		return nil
 	}
-	if cp.q.Sink == SinkFilterIndices && int(res.Count)+in.RowCount > len(in.OutIndices) {
+	if cp.q.Sink == SinkFilterIndices && (uint64(in.RowCount) > uint64(len(in.OutIndices)) || res.Count > uint64(len(in.OutIndices))-uint64(in.RowCount)) {
 		return EvalInt128Fallback(cp.q, in, res)
 	}
 	if cp.q.Sink == SinkFilterBitmask {
@@ -981,7 +1001,7 @@ func (cp *CompiledStrView16) Eval(in *StrView16Input, res *EvalResult) error {
 	if in.RowCount == 0 {
 		return nil
 	}
-	if cp.q.Sink == SinkFilterIndices && int(res.Count)+in.RowCount > len(in.OutIndices) {
+	if cp.q.Sink == SinkFilterIndices && (uint64(in.RowCount) > uint64(len(in.OutIndices)) || res.Count > uint64(len(in.OutIndices))-uint64(in.RowCount)) {
 		return EvalStrView16Fallback(cp.q, in, res)
 	}
 	var args strView16Args

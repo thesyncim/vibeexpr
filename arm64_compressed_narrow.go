@@ -123,25 +123,18 @@ func (vp *VerifiedProgram) emitARM64CompressedNEONNarrow32() ([]uint32, []byte, 
 		vNode[i] = nextV
 		nextV++
 	}
+	var colLoV [MaxCols]uint32
 	var vColHi [MaxCols]uint32
 	for c := range p.NumCols {
 		if colWidth[c] == 0 {
 			continue
 		}
-		if nextV >= 20 {
-			return nil, nil, fmt.Errorf("%w: narrow compressed NEON exceeds 20 V regs for col hi half", ErrUnsupported)
+		if nextV+2 > 20 {
+			return nil, nil, fmt.Errorf("%w: narrow compressed NEON exceeds 20 V regs for col halves", ErrUnsupported)
 		}
-		vColHi[c] = nextV
-		nextV++
-	}
-	// Remember first node index for each column (holds lo half).
-	var colLoV [MaxCols]uint32
-	var colHasLo [MaxCols]bool
-	for i, n := range nodes {
-		if (n.Op == OpColRefBitPacked || n.Op == OpColRefZigZagW) && !colHasLo[n.Col] {
-			colLoV[n.Col] = vNode[i]
-			colHasLo[n.Col] = true
-		}
+		colLoV[c] = nextV
+		vColHi[c] = nextV + 1
+		nextV += 2
 	}
 
 	var a a64Scalar
