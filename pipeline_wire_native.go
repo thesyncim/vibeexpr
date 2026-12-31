@@ -4,6 +4,8 @@ import (
 	"encoding/binary"
 	"fmt"
 	"math"
+	"sync"
+	"sync/atomic"
 )
 
 // WireColSpec describes one projected column emitted in PostgreSQL v3 binary
@@ -60,9 +62,11 @@ var compileWireBinaryHook func(specs []WireColSpec) (emit func(in *WireBinaryInp
 // installed via compileWireBinaryHook) or EvalWireBinaryFallback.
 type CompiledWireBinary struct {
 	plan       WireBinaryPlan
+	mu         sync.RWMutex
 	nativeEmit func(in *WireBinaryInput) (int, error)
 	closeFn    func() error
 	isNative   bool
+	closed     atomic.Bool
 }
 
 func validateWireBinarySpecs(specs []WireColSpec) (WireBinaryPlan, error) {
@@ -141,19 +145,40 @@ func (c *CompiledWireBinary) Plan() WireBinaryPlan {
 
 // IsNative reports whether c executes verified native machine code.
 func (c *CompiledWireBinary) IsNative() bool {
-	return c != nil && c.isNative
+	if c == nil || c.closed.Load() {
+		return false
+	}
+	c.mu.RLock()
+	native := c.isNative
+	c.mu.RUnlock()
+	return native
 }
 
 // Emit writes PGv3 binary DataRow ('D') frames for in into in.Out and returns
-// the exact number of bytes written. Returns ErrBounds if in.Out is too small
-// or any input slice / selection index / arena descriptor is out of bounds.
+// the exact number of bytes written. Returns ErrCacheClosed once c has been
+// closed, or ErrBounds if in.Out is too small or any input slice / selection
+// index / arena descriptor is out of bounds.
 func (c *CompiledWireBinary) Emit(in *WireBinaryInput) (int, error) {
 	if c == nil {
 		return 0, ErrBounds
 	}
-	if c.nativeEmit != nil {
-		return c.nativeEmit(in)
+	if c.closed.Load() {
+		recordExecUseAfterClose()
+		return 0, ErrCacheClosed
 	}
+	c.mu.RLock()
+	if c.closed.Load() {
+		c.mu.RUnlock()
+		recordExecUseAfterClose()
+		return 0, ErrCacheClosed
+	}
+	emitFn := c.nativeEmit
+	if emitFn != nil {
+		n, err := emitFn(in)
+		c.mu.RUnlock()
+		return n, err
+	}
+	c.mu.RUnlock()
 	return EvalWireBinaryFallback(c.plan.specs, in)
 }
 
@@ -163,10 +188,16 @@ func (c *CompiledWireBinary) Close() error {
 	if c == nil {
 		return nil
 	}
+	c.mu.Lock()
+	if !c.closed.CompareAndSwap(false, true) {
+		c.mu.Unlock()
+		return nil
+	}
 	fn := c.closeFn
 	c.closeFn = nil
 	c.nativeEmit = nil
 	c.isNative = false
+	c.mu.Unlock()
 	if fn != nil {
 		return fn()
 	}

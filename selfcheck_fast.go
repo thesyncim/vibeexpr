@@ -1258,7 +1258,7 @@ func CompileBatchFast(cache *CodeCache, progs []*Program) ([]*CompiledProgram, e
 		}
 		base := uniqueCPs[uIdx]
 		if !NativeJITSupported() || !base.IsNative() {
-			out[i] = base
+			out[i] = base.cloneFallback()
 			continue
 		}
 		dup, err := cache.Compile(progs[i])
