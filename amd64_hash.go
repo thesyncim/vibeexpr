@@ -843,10 +843,29 @@ func VerifyAMD64HashCode(code []byte) error {
 			continue
 		}
 		if op == 0x0F {
-			if pos+2 > len(code)-1 {
+			if pos >= len(code)-1 {
 				return fmt.Errorf("%w: pc=%d truncated 0F", ErrVerifyRejected, start)
 			}
 			op2 := code[pos]
+			// BSWAP rd (0F C8..CF)
+			if op2 >= 0xC8 && op2 <= 0xCF {
+				rd := (rexB << 3) | (op2 - 0xC8)
+				if !x64AllowedReg(rd) || rd == x64RDI {
+					return fmt.Errorf("%w: pc=%d forbidden BSWAP R%d", ErrVerifyRejected, start, rd)
+				}
+				pos++
+				if rd == x64RDX {
+					rdxIsCap = false
+					rdxIsProbeCap = false
+					rdxIsStrViewLen = false
+					rdxIsStrViewBound = false
+				}
+				insts = append(insts, x64Inst{pc: start, next: pos, kind: x64KindClobberReg, dst: rd, clobMask: 1 << rd})
+				continue
+			}
+			if pos+2 > len(code)-1 {
+				return fmt.Errorf("%w: pc=%d truncated 0F", ErrVerifyRejected, start)
+			}
 			mod := code[pos+1] >> 6
 			reg := (rexR << 3) | ((code[pos+1] >> 3) & 7)
 			rm := (rexB << 3) | (code[pos+1] & 7)

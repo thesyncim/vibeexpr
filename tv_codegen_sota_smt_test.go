@@ -5,6 +5,7 @@ import (
 	"math"
 	"os"
 	"runtime"
+	"strings"
 	"testing"
 )
 
@@ -293,5 +294,58 @@ func TestColRangesOracleSelfCheckStaysNative(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestTVSOTA_StrViewHashProbeTail8FastRejectAndBE64(t *testing.T) {
+	z3 := findZ3SIMD(t)
+	// 1. LE64 load + REV64/BSWAP64 == BE64 byte gather for ALL 2^64 byte tuples.
+	qBE := `(set-logic QF_BV)
+(declare-const b0 (_ BitVec 8)) (declare-const b1 (_ BitVec 8))
+(declare-const b2 (_ BitVec 8)) (declare-const b3 (_ BitVec 8))
+(declare-const b4 (_ BitVec 8)) (declare-const b5 (_ BitVec 8))
+(declare-const b6 (_ BitVec 8)) (declare-const b7 (_ BitVec 8))
+(define-fun le64 () (_ BitVec 64) (concat b7 (concat b6 (concat b5 (concat b4 (concat b3 (concat b2 (concat b1 b0))))))))
+(define-fun rev64 ((x (_ BitVec 64))) (_ BitVec 64)
+  (concat ((_ extract 7 0) x)
+  (concat ((_ extract 15 8) x)
+  (concat ((_ extract 23 16) x)
+  (concat ((_ extract 31 24) x)
+  (concat ((_ extract 39 32) x)
+  (concat ((_ extract 47 40) x)
+  (concat ((_ extract 55 48) x)
+          ((_ extract 63 56) x)))))))))
+(define-fun be64 () (_ BitVec 64) (concat b0 (concat b1 (concat b2 (concat b3 (concat b4 (concat b5 (concat b6 b7))))))))
+(assert (distinct (rev64 le64) be64))
+(check-sat)
+`
+	if out := runZ3(t, z3, qBE); out != "unsat" {
+		t.Fatalf("REV64/BSWAP64 vs BE64 expected unsat, got %q", out)
+	}
+
+	// 2. Exact equality equivalence for boundary lengths L=13 and L=16:
+	//    prefix[0..3] == && tail[L-8..L-1] == && middle[4..L-9] ==  <=>  full[0..L-1] ==
+	for _, L := range []int{13, 16} {
+		var sb strings.Builder
+		sb.WriteString("(set-logic QF_BV)\n")
+		for k := range L {
+			fmt.Fprintf(&sb, "(declare-const a%d (_ BitVec 8)) (declare-const b%d (_ BitVec 8))\n", k, k)
+		}
+		eqAll := func(lo, hi int) string {
+			var parts []string
+			for k := lo; k < hi; k++ {
+				parts = append(parts, fmt.Sprintf("(= a%d b%d)", k, k))
+			}
+			if len(parts) == 0 {
+				return "true"
+			}
+			return "(and " + strings.Join(parts, " ") + ")"
+		}
+		fmt.Fprintf(&sb, "(define-fun fullEq () Bool %s)\n", eqAll(0, L))
+		fmt.Fprintf(&sb, "(define-fun fastEq () Bool (and %s %s %s))\n", eqAll(0, 4), eqAll(L-8, L), eqAll(4, L-8))
+		sb.WriteString("(assert (distinct fullEq fastEq))\n(check-sat)\n")
+		if out := runZ3(t, z3, sb.String()); out != "unsat" {
+			t.Fatalf("L=%d prefix+tail8+middle equivalence expected unsat, got %q", L, out)
+		}
 	}
 }

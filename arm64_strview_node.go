@@ -730,7 +730,7 @@ func (a *a64Asm) emitStrView16Cmp(i int, n Node) error {
 func (a *a64Asm) emitStrViewHashProbe(i int, n Node) error {
 	c := uint32(n.Col)
 	t := uint32(n.Imm)
-	if int(c) >= MaxStrViewCols || int(t) >= MaxStrProbeTables {
+	if i >= MaxOps-9 || int(c) >= MaxStrViewCols || int(t) >= MaxStrProbeTables {
 		return ErrInvalidIR
 	}
 
@@ -754,6 +754,7 @@ func (a *a64Asm) emitStrViewHashProbe(i int, n Node) error {
 		saveX11Off    = uint32((MaxOps - 6) * 8)
 		saveX12Off    = uint32((MaxOps - 7) * 8)
 		saveX13Off    = uint32((MaxOps - 8) * 8)
+		saveTail8Off  = uint32((MaxOps - 9) * 8)
 
 		rRowLen  uint32 = 9
 		rSlot    uint32 = 10
@@ -841,15 +842,12 @@ func (a *a64Asm) emitStrViewHashProbe(i int, n Node) error {
 	a.subImm(a64TmpA, a64TmpA, 8)
 	a.ldrOff(a64NullLo, a64Args, arenaPtrOff)
 	a.add(a64NullLo, a64NullLo, a64TmpA)
-	a.movZ(a64NullHi, 0, 0)
-	for k := uint32(0); k < 8; k++ {
-		a.movZ(a64TmpB, k, 0)
-		a.ldrbIdx(a64TmpB, a64NullLo, a64TmpB)
-		if k > 0 {
-			a.lslImm(a64NullHi, a64NullHi, 8)
-		}
-		a.orr(a64NullHi, a64NullHi, a64TmpB)
-	}
+	// Load last 8 bytes in little-endian (1 LDR), save for O(1) collision
+	// fast-reject, then REV64 to big-endian for canonical strViewHash64.
+	a.ldrOff(a64NullHi, a64NullLo, 0)
+	a.ldrOff(a64TmpC, a64Args, offSpill)
+	a.strOff(a64NullHi, a64TmpC, saveTail8Off)
+	a.rev64(a64NullHi, a64NullHi)
 	a.emitSplitMix64Regs(a64TmpA, a64NullHi, a64TmpB, a64TmpC, -1, -1)
 	a.eor(a64TmpA, rPacked, a64TmpA)
 	a.emitSplitMix64Regs(a64TmpA, a64TmpA, a64TmpB, a64TmpC, -1, -1)
@@ -912,6 +910,21 @@ func (a *a64Asm) emitStrViewHashProbe(i int, n Node) error {
 	missSlot = append(missSlot, a.pos())
 	a.bCond(a64CondHI, 0)
 
+	// Fast-reject collisions on last 8 bytes (e.g. UUIDs, URLs, prefixed keys)
+	// before scanning the common prefix body.
+	a.add(a64TmpA, rTblTail, rRowLen)
+	a.subImm(a64TmpA, a64TmpA, 8)
+	a.ldrOff(a64NullHi, a64Args, tblArenaOff)
+	a.add(a64NullHi, a64NullHi, a64TmpA)
+	a.ldrOff(a64TmpA, a64NullHi, 0)
+	a.ldrOff(a64TmpC, a64Args, offSpill)
+	a.ldrOff(a64TmpB, a64TmpC, saveTail8Off)
+	a.cmp(a64TmpA, a64TmpB)
+	missSlot = append(missSlot, a.pos())
+	a.bCond(a64CondNE, 0)
+
+	// Middle-byte compare over [4 .. rRowLen - 9] (prefix [0..3] and tail [L-8..L-1]
+	// already verified equal).
 	a.ldrOff(a64TmpC, a64Args, offSpill)
 	a.ldrOff(a64TmpA, a64TmpC, saveTailOff)
 	a.ldrOff(a64NullLo, a64Args, arenaPtrOff)
@@ -921,7 +934,8 @@ func (a *a64Asm) emitStrViewHashProbe(i int, n Node) error {
 	a.movZ(a64TmpC, 4, 0)
 
 	innerHead := a.pos()
-	a.cmp(a64TmpC, rRowLen)
+	a.subImm(a64TmpA, rRowLen, 8)
+	a.cmp(a64TmpC, a64TmpA)
 	hitJumps = append(hitJumps, a.pos())
 	a.bCond(a64CondHS, 0)
 	a.ldrbIdx(a64TmpA, a64NullLo, a64TmpC)

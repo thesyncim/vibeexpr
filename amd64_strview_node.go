@@ -659,7 +659,7 @@ func (a *x64Asm) emitStrView16Cmp(i int, n Node) error {
 func (a *x64Asm) emitStrViewHashProbe(i int, n Node) error {
 	c := uint32(n.Col)
 	t := uint32(n.Imm)
-	if int(c) >= MaxStrViewCols || int(t) >= MaxStrProbeTables {
+	if i >= MaxOps-9 || int(c) >= MaxStrViewCols || int(t) >= MaxStrProbeTables {
 		return ErrInvalidIR
 	}
 
@@ -683,6 +683,7 @@ func (a *x64Asm) emitStrViewHashProbe(i int, n Node) error {
 		saveSlotOff   = uint32((MaxOps - 6) * 8)
 		saveStepOff   = uint32((MaxOps - 7) * 8)
 		saveTblTOff   = uint32((MaxOps - 8) * 8)
+		saveTail8Off  = uint32((MaxOps - 9) * 8)
 	)
 
 	// Optional NULL bitmap check before saving R10/R11.
@@ -759,15 +760,12 @@ func (a *x64Asm) emitStrViewHashProbe(i int, n Node) error {
 	a.subRR(x64RDX, x64RAX)
 	a.loadDisp32(x64R9, x64RDI, arenaPtrOff)
 	a.addRR(x64R9, x64RDX)
-	a.xorRR(x64R11, x64R11)
-	for k := uint64(0); k < 8; k++ {
-		a.movImm64(x64RDX, int64(k))
-		a.loadZXByteSIB(x64RAX, x64R9, x64RDX)
-		if k > 0 {
-			a.shlImm(x64R11, 8)
-		}
-		a.orRR(x64R11, x64RAX)
-	}
+	// Load last 8 bytes in little-endian (1 MOV), save for O(1) collision
+	// fast-reject, then BSWAP64 to big-endian for canonical strViewHash64.
+	a.loadDisp32(x64R11, x64R9, 0)
+	a.loadDisp32(x64R9, x64RDI, offSpill)
+	a.storeDisp32(x64R9, x64R11, saveTail8Off)
+	a.bswap64(x64R11)
 	a.movRR(x64RAX, x64R11)
 	a.emitSplitMix64(x64RAX, x64RCX)
 	a.loadDisp32(x64R9, x64RDI, offSpill)
@@ -839,10 +837,27 @@ func (a *x64Asm) emitStrViewHashProbe(i int, n Node) error {
 	a.cmpRR(x64RCX, x64RAX)
 	missSlot = append(missSlot, a.jccRel32(x64CondA))
 
+	// Fast-reject collisions on last 8 bytes (e.g. UUIDs, URLs, prefixed keys)
+	// before scanning the common prefix body.
+	a.addRR(x64RDX, x64RCX)
+	a.movImm64(x64RAX, 8)
+	a.subRR(x64RDX, x64RAX)
+	a.loadDisp32(x64R9, x64RDI, tblArenaOff)
+	a.addRR(x64R9, x64RDX)
+	a.loadDisp32(x64RAX, x64R9, 0)
+	a.loadDisp32(x64R9, x64RDI, offSpill)
+	a.loadDisp32(x64RCX, x64R9, saveTail8Off)
+	a.cmpRR(x64RAX, x64RCX)
+	missSlot = append(missSlot, a.jccRel32(x64CondNE))
+
+	// Middle-byte compare over [4 .. rowLen - 9] (prefix [0..3] and tail [L-8..L-1]
+	// already verified equal).
 	a.movImm64(x64R10, 4)
 	innerHead := len(a.b)
 	a.loadDisp32(x64R9, x64RDI, offSpill)
 	a.loadDisp32(x64RAX, x64R9, saveRowLenOff)
+	a.movImm64(x64RCX, 8)
+	a.subRR(x64RAX, x64RCX)
 	a.cmpRR(x64R10, x64RAX)
 	hitJumps = append(hitJumps, a.jccRel32(x64CondAE))
 

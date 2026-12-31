@@ -203,6 +203,7 @@ func (cp *CompiledProgram) VerifyAgainstOracle(vp *VerifiedProgram) error {
 	var strViewArenas [MaxStrViewCols][]byte
 	var strViewNulls [MaxStrViewCols][]uint64
 	var strViewTargets [MaxStrViewCols][]byte
+	var strProbeTables [MaxStrProbeTables]StrProbeTable
 	if vp.UsesStrView {
 		samples := []string{
 			"",
@@ -238,6 +239,21 @@ func (cp *CompiledProgram) VerifyAgainstOracle(vp *VerifiedProgram) error {
 			}
 			if (vp.StrViewTargetMask & (1 << uint8(s))) != 0 {
 				strViewTargets[s] = targetVals[s%len(targetVals)]
+			}
+		}
+		if vp.StrProbeSlotMask != 0 {
+			probeSrc := [][]byte{
+				[]byte(""),
+				[]byte("paid"),
+				[]byte("abcdefghijkl"),
+				[]byte("abcdefghijklm"),
+				[]byte("eu_extended_region_value"),
+				[]byte("pending_long_status_label"),
+			}
+			for s := range MaxStrProbeTables {
+				if (vp.StrProbeSlotMask & (1 << uint8(s))) != 0 {
+					strProbeTables[s] = BuildStrProbeTable(probeSrc)
+				}
 			}
 		}
 	}
@@ -453,6 +469,7 @@ func (cp *CompiledProgram) VerifyAgainstOracle(vp *VerifiedProgram) error {
 				ALPScale:          alpScale,
 				StrViewArenas:     strViewArenas,
 				StrViewTargets:    strViewTargets,
+				StrProbeTables:    strProbeTables,
 			}
 			if vp.UsesStrView && rowCount > 0 {
 				nw := (rowCount + 63) >> 6

@@ -250,6 +250,20 @@ func (m *emuMem) readU64(addr uint64) (uint64, error) {
 			return 0, fmt.Errorf("OOB strview null read s=%d off=%d", s, off)
 		}
 		return m.in.StrViewNulls[s][off/8], nil
+	case addr >= emuSVArenaBase && addr < emuSVArenaBase+MaxStrViewCols*emuStride:
+		s := (addr - emuSVArenaBase) / emuStride
+		off := (addr - emuSVArenaBase) % emuStride
+		if int(s) >= MaxStrViewCols || int(off)+8 > len(m.in.StrViewArenas[s]) {
+			return 0, fmt.Errorf("OOB strview arena read64 s=%d off=%d", s, off)
+		}
+		return binary.LittleEndian.Uint64(m.in.StrViewArenas[s][off:]), nil
+	case addr >= emuSPArenaBase && addr < emuSPArenaBase+MaxStrProbeTables*emuStride:
+		s := (addr - emuSPArenaBase) / emuStride
+		off := (addr - emuSPArenaBase) % emuStride
+		if int(s) >= MaxStrProbeTables || int(off)+8 > len(m.in.StrProbeTables[s].Arena) {
+			return 0, fmt.Errorf("OOB strprobe arena read64 s=%d off=%d", s, off)
+		}
+		return binary.LittleEndian.Uint64(m.in.StrProbeTables[s].Arena[off:]), nil
 	case addr >= emuCompressLUTBase && addr+8 <= emuCompressLUTBase+256:
 		off := int(addr - emuCompressLUTBase)
 		row, col := off/16, off%16
