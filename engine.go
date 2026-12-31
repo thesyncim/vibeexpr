@@ -2,6 +2,7 @@ package exprjit
 
 import (
 	"encoding/binary"
+	"math"
 	"sync"
 	"sync/atomic"
 
@@ -70,6 +71,33 @@ func (e *Engine) Eval(p *Program, in *EvalInput, res *EvalResult) error {
 	return e.exec.Eval(p, in, res)
 }
 
+// EvalWithTier executes p and returns the tier that served the evaluation:
+// InstantTierStencil (0), InstantTierL1 (1), or InstantTierCompile (2).
+func (e *Engine) EvalWithTier(p *Program, in *EvalInput, res *EvalResult) (uint8, error) {
+	if e == nil || e.closed.Load() {
+		return InstantTierCompile, ErrCacheClosed
+	}
+	return e.exec.EvalWithTier(p, in, res)
+}
+
+// MatchesStencil reports whether p matches a pre-verified Tier-0 stencil
+// without compiling or mutating cache state.
+func (e *Engine) MatchesStencil(p *Program) bool {
+	if e == nil || p == nil || e.exec == nil || e.closed.Load() {
+		return false
+	}
+	_, _, _, ok := e.exec.StencilBank().Match(p)
+	return ok
+}
+
+// Cache returns the Engine's shared W^X CodeCache, or nil.
+func (e *Engine) Cache() *CodeCache {
+	if e == nil {
+		return nil
+	}
+	return e.cache
+}
+
 // Compile verifies, optimizes, compiles, and caches p, returning a ref-counted
 // CompiledProgram handle. Callers must call cp.Release() when finished.
 func (e *Engine) Compile(p *Program) (*CompiledProgram, error) {
@@ -107,13 +135,14 @@ func wireSpecsEqual(a, b []WireColSpec) bool {
 
 // CompileWire returns a cached, verified PGv3 binary DataRow encoder for specs.
 // Repeated calls with identical schemas reuse the sealed native encoder with
-// zero syscalls. Returned encoders are owned by Engine and closed by Engine.Close.
+// zero syscalls and 0 allocs/op. Returned encoders are owned by Engine and
+// closed by Engine.Close.
 func (e *Engine) CompileWire(specs []WireColSpec) (*CompiledWireBinary, error) {
 	if e == nil || e.closed.Load() {
 		return nil, ErrCacheClosed
 	}
-	if _, err := validateWireBinarySpecs(specs); err != nil {
-		return nil, err
+	if len(specs) == 0 || len(specs) > math.MaxUint16 {
+		return nil, ErrInvalidIR
 	}
 	fp := wireSpecsFingerprint(specs)
 
@@ -127,6 +156,10 @@ func (e *Engine) CompileWire(specs []WireColSpec) (*CompiledWireBinary, error) {
 		}
 	}
 	e.wireMu.RUnlock()
+
+	if _, err := validateWireBinarySpecs(specs); err != nil {
+		return nil, err
+	}
 
 	e.wireMu.Lock()
 	defer e.wireMu.Unlock()

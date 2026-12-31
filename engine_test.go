@@ -72,6 +72,22 @@ func TestEngineFacadeAndBuilder(t *testing.T) {
 	if w1 != w2 {
 		t.Fatalf("expected CompileWire to return cached encoder instance")
 	}
+	if allocs := testing.AllocsPerRun(50, func() {
+		enc, err := eng.CompileWire(specs)
+		if err != nil || enc != w1 {
+			t.Fatalf("warm CompileWire: enc=%v err=%v", enc, err)
+		}
+	}); allocs != 0 {
+		t.Fatalf("warm Engine.CompileWire allocated %v allocs/op, want 0", allocs)
+	}
+	if eng.Cache() == nil {
+		t.Fatal("expected non-nil Engine.Cache()")
+	}
+	var tierRes EvalResult
+	if _, err := eng.EvalWithTier(&prog, &in, &tierRes); err != nil || tierRes != want {
+		t.Fatalf("Engine.EvalWithTier mismatch: %+v err=%v", tierRes, err)
+	}
+	_ = eng.MatchesStencil(&prog)
 	wi := WireBinaryInput{RowCount: rows, Out: make([]byte, rows*64)}
 	wi.Cols[0], wi.F64Cols[1] = cols[0][:rows], f64[1][:rows]
 	wiWant := wi
@@ -86,7 +102,7 @@ func TestEngineFacadeAndBuilder(t *testing.T) {
 	}
 
 	st := eng.Stats()
-	if st.WireCached != 1 || st.WireMisses != 1 || st.WireHits != 1 || st.Expr.TotalEvals == 0 {
+	if st.WireCached != 1 || st.WireMisses != 1 || st.WireHits < 50 || st.Expr.TotalEvals == 0 {
 		t.Fatalf("unexpected EngineStats: %+v", st)
 	}
 
