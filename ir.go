@@ -1440,18 +1440,45 @@ func strViewHash64(v StringView16, arena []byte) (uint64, bool) {
 // (load factor <= 0.5) over strs matching OpStrViewHashProbe bit-for-bit.
 // Duplicate entries are deduplicated. Empty input returns a zero StrProbeTable.
 func BuildStrProbeTable(strs [][]byte) StrProbeTable {
-	if len(strs) == 0 {
-		return StrProbeTable{}
-	}
-	want := len(strs) * 2
+	var tbl StrProbeTable
+	BuildStrProbeTableInto(&tbl, strs)
+	return tbl
+}
+
+func resetStrProbeTable(dst *StrProbeTable, count int) (keys []StringView16, occupied []uint64, mask uint64) {
+	want := count * 2
 	capPow2 := 1
 	for capPow2 < want {
 		capPow2 <<= 1
 	}
-	mask := uint64(capPow2 - 1)
-	keys := make([]StringView16, capPow2)
-	occupied := make([]uint64, (capPow2+63)>>6)
-	var arena []byte
+	if cap(dst.Keys) < capPow2 {
+		dst.Keys = make([]StringView16, capPow2)
+	}
+	keys = dst.Keys[:capPow2]
+	occWords := (capPow2 + 63) >> 6
+	if cap(dst.Occupied) < occWords {
+		dst.Occupied = make([]uint64, occWords)
+	}
+	occupied = dst.Occupied[:occWords]
+	clear(occupied)
+	dst.Arena = dst.Arena[:0]
+	dst.Keys = keys
+	dst.Occupied = occupied
+	return keys, occupied, uint64(capPow2 - 1)
+}
+
+// BuildStrProbeTableInto rebuilds dst as a read-only power-of-2 open-addressed
+// hash table (load factor <= 0.5) matching BuildStrProbeTable bit-for-bit while
+// reusing dst.Keys, dst.Arena, and dst.Occupied capacities (0 allocs/op warm).
+func BuildStrProbeTableInto(dst *StrProbeTable, strs [][]byte) {
+	if len(strs) == 0 {
+		dst.Keys = dst.Keys[:0]
+		dst.Arena = dst.Arena[:0]
+		dst.Occupied = dst.Occupied[:0]
+		return
+	}
+	keys, occupied, mask := resetStrProbeTable(dst, len(strs))
+	arena := dst.Arena
 	for _, s := range strs {
 		var sv StringView16
 		sv.Len = uint32(len(s))
@@ -1489,11 +1516,58 @@ func BuildStrProbeTable(strs [][]byte) StrProbeTable {
 			slot = (slot + 1) & mask
 		}
 	}
-	return StrProbeTable{
-		Keys:     keys,
-		Arena:    arena,
-		Occupied: occupied,
+	dst.Arena = arena
+}
+
+// BuildStrProbeTableStringsInto rebuilds dst from string slices with zero heap
+// allocations once dst has sufficient capacity, matching BuildStrProbeTable bit-for-bit.
+func BuildStrProbeTableStringsInto(dst *StrProbeTable, strs []string) {
+	if len(strs) == 0 {
+		dst.Keys = dst.Keys[:0]
+		dst.Arena = dst.Arena[:0]
+		dst.Occupied = dst.Occupied[:0]
+		return
 	}
+	keys, occupied, mask := resetStrProbeTable(dst, len(strs))
+	arena := dst.Arena
+	for _, s := range strs {
+		var sv StringView16
+		sv.Len = uint32(len(s))
+		pfx, tail := encodeStringView16PrefixTailString(s)
+		sv.Prefix = pfx
+		if len(s) <= StringView16MaxInline {
+			sv.Tail = tail
+		} else {
+			sv.Tail = uint64(len(arena))
+			arena = append(arena, s...)
+		}
+		h, ok := strViewHash64(sv, arena)
+		if !ok {
+			continue
+		}
+		slot := h & mask
+		for {
+			w := slot >> 6
+			bit := uint64(1) << (slot & 63)
+			if (occupied[w] & bit) == 0 {
+				occupied[w] |= bit
+				keys[slot] = sv
+				break
+			}
+			cur := keys[slot]
+			if cur.Len == sv.Len && cur.Prefix == sv.Prefix {
+				if sv.Len <= StringView16MaxInline {
+					if cur.Tail == sv.Tail {
+						break
+					}
+				} else if string(arena[cur.Tail:cur.Tail+uint64(cur.Len)]) == s {
+					break
+				}
+			}
+			slot = (slot + 1) & mask
+		}
+	}
+	dst.Arena = arena
 }
 
 // BuildBlockedBloom builds a cache-line-aligned blocked Bloom filter (8 uint32 words

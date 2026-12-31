@@ -6,6 +6,7 @@ import (
 	"errors"
 	"math"
 	"math/rand"
+	"reflect"
 	"testing"
 )
 
@@ -1179,4 +1180,54 @@ func TestStrView16AMD64VerifierRejectsAdversarial(t *testing.T) {
 	a.patchRel32(j, len(a.b))
 	a.emit(0xC3)
 	mustReject("unreachable_mem", a.b)
+}
+
+func TestBuildStrProbeTableIntoParityAndZeroAlloc(t *testing.T) {
+	strs := []string{
+		"", "a", "paid", "123456789012", // inline <= 12 B
+		"1234567890123",                        // 13 B arena
+		"550e8400-e29b-41d4-a716-446655440000", // 36 B UUID
+		"paid",                                 // duplicate inline
+		"550e8400-e29b-41d4-a716-446655440000", // duplicate arena
+		"shipped_express_international_priority",
+	}
+	bs := make([][]byte, len(strs))
+	for i, s := range strs {
+		bs[i] = []byte(s)
+	}
+	want := BuildStrProbeTable(bs)
+
+	var gotB, gotS StrProbeTable
+	BuildStrProbeTableInto(&gotB, bs)
+	BuildStrProbeTableStringsInto(&gotS, strs)
+	if !reflect.DeepEqual(gotB, want) {
+		t.Fatalf("BuildStrProbeTableInto mismatch:\ngot:  %+v\nwant: %+v", gotB, want)
+	}
+	if !reflect.DeepEqual(gotS, want) {
+		t.Fatalf("BuildStrProbeTableStringsInto mismatch:\ngot:  %+v\nwant: %+v", gotS, want)
+	}
+
+	// Empty input resets lengths without nil-ing capacity.
+	BuildStrProbeTableInto(&gotB, nil)
+	BuildStrProbeTableStringsInto(&gotS, nil)
+	if len(gotB.Keys) != 0 || len(gotB.Arena) != 0 || len(gotB.Occupied) != 0 {
+		t.Fatalf("BuildStrProbeTableInto(nil) not empty: %+v", gotB)
+	}
+	if len(gotS.Keys) != 0 || len(gotS.Arena) != 0 || len(gotS.Occupied) != 0 {
+		t.Fatalf("BuildStrProbeTableStringsInto(nil) not empty: %+v", gotS)
+	}
+
+	// Warm rebuild must allocate 0 B/op.
+	BuildStrProbeTableInto(&gotB, bs)
+	BuildStrProbeTableStringsInto(&gotS, strs)
+	if allocs := testing.AllocsPerRun(100, func() {
+		BuildStrProbeTableInto(&gotB, bs)
+	}); allocs != 0 {
+		t.Fatalf("BuildStrProbeTableInto warm allocs = %.2f, want 0", allocs)
+	}
+	if allocs := testing.AllocsPerRun(100, func() {
+		BuildStrProbeTableStringsInto(&gotS, strs)
+	}); allocs != 0 {
+		t.Fatalf("BuildStrProbeTableStringsInto warm allocs = %.2f, want 0", allocs)
+	}
 }
