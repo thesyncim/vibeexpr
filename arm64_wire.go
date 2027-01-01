@@ -38,7 +38,8 @@ const (
 	wireArgsSize         = offWireColAuxLens + MaxCols*8   // 1344
 )
 
-// ARM64 wire register discipline (caller-saved X0..X15 only; X0 immutable):
+// ARM64 wire register discipline (caller-saved X0..X15 and callee-saved
+// X19..X26 preserved by the callJITCode trampoline; X0 immutable):
 //
 //	X0  = argsPtr (*wireArgs, immutable)
 //	X1  = loopIdx (0..loopCount-1, strictly incremented by 1)
@@ -251,6 +252,15 @@ func EmitARM64WireBinary(specs []WireColSpec) ([]uint32, []byte, error) {
 	const w64NullMask uint32 = 19
 	a.movZ(w64NullMask, 0, 0)
 	a.movZ(w64RowBytes, 7, 0)
+	emitAddRowBytesGuarded := func(need uint32) {
+		a.movZ(w64TmpB, 0xFFFF, 0)
+		a.movK(w64TmpB, 0xFFFF, 1)
+		a.sub(w64TmpB, w64TmpB, w64RowBytes)
+		a.cmpImm(w64TmpB, need)
+		oobBranches = append(oobBranches, a.pos())
+		a.bCond(a64CondCC, 0)
+		a.addImm(w64RowBytes, w64RowBytes, need)
+	}
 	for i, s := range specs {
 		colBytes := uint32(12)
 		switch s.Kind {
@@ -278,7 +288,7 @@ func EmitARM64WireBinary(specs []WireColSpec) ([]uint32, []byte, error) {
 			a.lslv(w64TmpB, w64TmpB, w64TmpA)
 		}
 		a.orr(w64NullMask, w64NullMask, w64TmpB)
-		a.addImm(w64RowBytes, w64RowBytes, 4)
+		emitAddRowBytesGuarded(4)
 		doneSz := a.pos()
 		a.b(0)
 		notNullPos := a.pos()
@@ -286,7 +296,7 @@ func EmitARM64WireBinary(specs []WireColSpec) ([]uint32, []byte, error) {
 		a.patchCBZ(notNullB, w64TmpA, notNullPos)
 		switch s.Kind {
 		case WireColUUID16, WireColUUID16Biased:
-			a.addImm(w64RowBytes, w64RowBytes, 20)
+			emitAddRowBytesGuarded(20)
 		case WireColInt64Text:
 			a.ldrOff(w64Ptr, w64Args, offWireColPtrs+uint32(i)*8)
 			a.ldrIdx8(w64TmpA, w64Ptr, w64Row)
@@ -346,7 +356,7 @@ func EmitARM64WireBinary(specs []WireColSpec) ([]uint32, []byte, error) {
 			a.bCond(a64CondHI, 0)
 			a.patchBCond(inlineSz, a64CondLS, a.pos())
 		default:
-			a.addImm(w64RowBytes, w64RowBytes, colBytes)
+			emitAddRowBytesGuarded(colBytes)
 		}
 		a.patchB(doneSz, a.pos())
 	}
@@ -784,7 +794,7 @@ func isWirePtrProv(p wireProv) bool {
 // DataRow encoder stream before mapping executable pages.
 //
 // Enforces:
-//   - Only caller-saved X0..X15 written; X0 (argsPtr) immutable.
+//   - Only X0..X15 and callee-saved X19..X26 (via trampoline) written; X0 (argsPtr) immutable.
 //   - X1 written only by prologue MOVZ X1, #0 or loop tail ADD X1, X1, #1.
 //   - At most one backward branch, strictly guarded by ADD X1, X1, #1; CMP X1, X2; B.LT.
 //   - Forward-only non-loop branches with in-bounds targets; single final RET.

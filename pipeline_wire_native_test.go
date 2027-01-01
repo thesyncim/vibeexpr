@@ -1409,22 +1409,22 @@ func TestWireAMD64VerifierNegative(t *testing.T) {
 		}()},
 		{"missing_bounds_check", func() []byte {
 			cp := append([]byte(nil), good...)
-			// Overwrite the second JA (0x0F 0x87 rel32) after SUB RAX, R10; CMP RDX, RAX with a harmless MOV RAX, RAX.
-			jaCount := 0
+			// Overwrite the last JA (0x0F 0x87 rel32) — the rowBytes <= OutCap - OutPos
+			// check after SUB RAX, R10; CMP RDX, RAX — with harmless MOV RAX, RAX.
+			lastJA := -1
 			for i := 0; i < len(cp)-6; i++ {
 				if cp[i] == 0x0F && cp[i+1] == 0x87 {
-					jaCount++
-					if jaCount == 2 {
-						// Replace 6-byte Jcc with two 3-byte `mov rax, rax` (0x48 0x89 0xC0).
-						cp[i] = 0x48
-						cp[i+1] = 0x89
-						cp[i+2] = 0xC0
-						cp[i+3] = 0x48
-						cp[i+4] = 0x89
-						cp[i+5] = 0xC0
-						break
-					}
+					lastJA = i
 				}
+			}
+			if lastJA >= 0 {
+				// Replace 6-byte Jcc with two 3-byte `mov rax, rax` (0x48 0x89 0xC0).
+				cp[lastJA] = 0x48
+				cp[lastJA+1] = 0x89
+				cp[lastJA+2] = 0xC0
+				cp[lastJA+3] = 0x48
+				cp[lastJA+4] = 0x89
+				cp[lastJA+5] = 0xC0
 			}
 			return cp
 		}()},
@@ -2363,4 +2363,409 @@ func BenchmarkWireTimestampBoolTextNoNull(b *testing.B) {
 			}
 		}
 	})
+}
+
+func TestWirePartialErrBoundsParity(t *testing.T) {
+	eng, err := NewEngine(EngineOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+
+	bias := uint64(1) << 63
+	var arena StringArena
+	s0 := arena.AppendString("short-0")
+	s1 := arena.AppendString("longer-out-of-line-payload-0001")
+	s2 := arena.AppendString("tail-2")
+
+	nullableSpecs := []WireColSpec{
+		{Kind: WireColInt64Text, ColIdx: 0},
+		{Kind: WireColBoolText, ColIdx: 1},
+		{Kind: WireColTimestamp64, ColIdx: 2},
+		{Kind: WireColStrView16, ColIdx: 3},
+	}
+	fixedSpecs := []WireColSpec{
+		{Kind: WireColInt64, ColIdx: 0},
+		{Kind: WireColBoolText, ColIdx: 1},
+		{Kind: WireColTimestamp64, ColIdx: 2},
+		{Kind: WireColUUID16Biased, ColIdx: 4},
+	}
+
+	makeInput := func(withNulls bool, sel []uint32) WireBinaryInput {
+		var in WireBinaryInput
+		in.RowCount = 3
+		in.Cols[0] = []int64{42, -99999, 7}
+		in.Cols[1] = []int64{1, 0, 1}
+		in.Cols[2] = []int64{1_700_000_000_000_000, 1_700_000_000_000_001, 1_700_000_000_000_002}
+		in.StrCols[3] = []StringView16{s0, s1, s2}
+		in.StrArenas[3] = arena.Bytes()
+		in.Cols[4] = []int64{int64(uint64(1) ^ bias), int64(uint64(2) ^ bias), int64(uint64(3) ^ bias)}
+		in.UUIDLoCols[4] = []int64{int64(uint64(10) ^ bias), int64(uint64(20) ^ bias), int64(uint64(30) ^ bias)}
+		if withNulls {
+			in.ColNulls[1] = []uint64{0b010} // row 1 col 1 is NULL
+		}
+		in.SelIndices = sel
+		return in
+	}
+
+	for _, tc := range []struct {
+		name      string
+		specs     []WireColSpec
+		withNulls bool
+		sel       []uint32
+		selOOB    bool
+	}{
+		{"nullable_short_out", nullableSpecs, true, nil, false},
+		{"nonull_short_out", fixedSpecs, false, nil, false},
+		{"nonull_sel_oob", fixedSpecs, false, []uint32{0, 99}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cw, err := eng.CompileWire(tc.specs)
+			if err != nil {
+				t.Fatalf("CompileWire: %v", err)
+			}
+			// Compute exact row0 length via fallback on RowCount=1.
+			row0In := makeInput(tc.withNulls, []uint32{0})
+			row0In.Out = make([]byte, 256)
+			row0Len, err := EvalWireBinaryFallback(tc.specs, &row0In)
+			if err != nil {
+				t.Fatalf("row0 fallback: %v", err)
+			}
+			wantRow0 := append([]byte(nil), row0In.Out[:row0Len]...)
+
+			outCap := row0Len + 1
+			if tc.selOOB {
+				outCap = 256
+			}
+			fbIn := makeInput(tc.withNulls, tc.sel)
+			fbIn.Out = make([]byte, outCap)
+			nFb, errFb := EvalWireBinaryFallback(tc.specs, &fbIn)
+			if !errors.Is(errFb, ErrBounds) || nFb != row0Len || !bytes.Equal(fbIn.Out[:nFb], wantRow0) {
+				t.Fatalf("fallback: n=%d want=%d err=%v", nFb, row0Len, errFb)
+			}
+
+			natIn := makeInput(tc.withNulls, tc.sel)
+			natIn.Out = make([]byte, outCap)
+			nNat, errNat := cw.Emit(&natIn)
+			if !errors.Is(errNat, ErrBounds) || nNat != row0Len || !bytes.Equal(natIn.Out[:nNat], wantRow0) {
+				t.Fatalf("native: n=%d want=%d err=%v", nNat, row0Len, errNat)
+			}
+
+			if tc.withNulls {
+				armCode, _, err := EmitARM64WireBinary(tc.specs)
+				if err != nil {
+					t.Fatalf("EmitARM64WireBinary: %v", err)
+				}
+				amdCode, err := EmitAMD64WireBinary(tc.specs)
+				if err != nil {
+					t.Fatalf("EmitAMD64WireBinary: %v", err)
+				}
+				emuA := makeInput(true, tc.sel)
+				emuA.Out = make([]byte, outCap)
+				mA := newWireEmuMem(tc.specs, &emuA)
+				if err := runARM64WireEmu(armCode, mA); err != nil || mA.oobFlag() != 1 || mA.outPos() != uint64(row0Len) || !bytes.Equal(mA.out[:mA.outPos()], wantRow0) {
+					t.Fatalf("ARM64 emu: err=%v oob=%d pos=%d want=%d", err, mA.oobFlag(), mA.outPos(), row0Len)
+				}
+				emuX := makeInput(true, tc.sel)
+				emuX.Out = make([]byte, outCap)
+				mX := newWireEmuMem(tc.specs, &emuX)
+				if err := runAMD64WireEmu(amdCode, mX); err != nil || mX.oobFlag() != 1 || mX.outPos() != uint64(row0Len) || !bytes.Equal(mX.out[:mX.outPos()], wantRow0) {
+					t.Fatalf("AMD64 emu: err=%v oob=%d pos=%d want=%d", err, mX.oobFlag(), mX.outPos(), row0Len)
+				}
+			}
+		})
+	}
+
+	// Pass 1 32-bit rowBytes overflow guard after a near-4GiB StrView16 column.
+	for _, tc := range []struct {
+		name  string
+		spec1 WireColSpec
+		null1 bool
+	}{
+		{"strview_then_null", WireColSpec{Kind: WireColInt64, ColIdx: 1}, true},
+		{"strview_then_int64", WireColSpec{Kind: WireColInt64, ColIdx: 1}, false},
+		{"strview_then_uuid16", WireColSpec{Kind: WireColUUID16, ColIdx: 1}, false},
+	} {
+		t.Run("rowbytes_overflow_"+tc.name, func(t *testing.T) {
+			specs := []WireColSpec{{Kind: WireColStrView16, ColIdx: 0}, tc.spec1}
+			var in WireBinaryInput
+			in.RowCount = 1
+			in.StrCols[0] = []StringView16{{Len: 0xFFFFFFF4, Tail: 0}} // 7 + 4 + 0xFFFFFFF4 == 0xFFFFFFFF
+			in.Cols[1] = []int64{1}
+			in.UUIDLoCols[1] = []int64{2}
+			if tc.null1 {
+				in.ColNulls[1] = []uint64{1}
+			}
+			in.Out = make([]byte, 64)
+
+			armCode, _, err := EmitARM64WireBinary(specs)
+			if err != nil {
+				t.Fatalf("EmitARM64WireBinary: %v", err)
+			}
+			amdCode, err := EmitAMD64WireBinary(specs)
+			if err != nil {
+				t.Fatalf("EmitAMD64WireBinary: %v", err)
+			}
+			// Set synthetic 64-bit OutCap and ArenaLen descriptors so only the
+			// per-column rowBytes <= 0xFFFFFFFF guard stops Pass 2.
+			patchDesc := func(m *wireEmuMem) {
+				binary.LittleEndian.PutUint64(m.args[offWireOutCap:], 0x2_0000_0000)
+				binary.LittleEndian.PutUint64(m.args[offWireColAuxPtrs:], m.auxBase)
+				binary.LittleEndian.PutUint64(m.args[offWireColAuxLens:], 0xFFFF_FFFF)
+			}
+			mA := newWireEmuMem(specs, &in)
+			patchDesc(mA)
+			if err := runARM64WireEmu(armCode, mA); err != nil || mA.oobFlag() != 1 || mA.outPos() != 0 {
+				t.Fatalf("ARM64 overflow guard: err=%v oob=%d pos=%d", err, mA.oobFlag(), mA.outPos())
+			}
+			mX := newWireEmuMem(specs, &in)
+			patchDesc(mX)
+			if err := runAMD64WireEmu(amdCode, mX); err != nil || mX.oobFlag() != 1 || mX.outPos() != 0 {
+				t.Fatalf("AMD64 overflow guard: err=%v oob=%d pos=%d", err, mX.oobFlag(), mX.outPos())
+			}
+		})
+	}
+}
+
+func TestWireStrView16OverlapParity(t *testing.T) {
+	specs := []WireColSpec{
+		{Kind: WireColInt64, ColIdx: 0},
+		{Kind: WireColStrView16, ColIdx: 1},
+	}
+	eng, err := NewEngine(EngineOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+	cw, err := eng.CompileWire(specs)
+	if err != nil {
+		t.Fatalf("CompileWire: %v", err)
+	}
+
+	payload := []byte("overlapping-arena-payload-0123456789abcdefghijklmnopqrstuvwxyz")
+	rowCount := 4
+	cols0 := []int64{1, 2, 3, 4}
+	strCol := make([]StringView16, rowCount)
+	for i := range rowCount {
+		p, _ := encodeStringView16PrefixTail(payload)
+		strCol[i] = StringView16{Prefix: p, Len: uint32(len(payload)), Tail: 0}
+	}
+
+	for _, perCol := range []bool{false, true} {
+		name := "shared_arena"
+		if perCol {
+			name = "per_col_arena"
+		}
+		t.Run(name, func(t *testing.T) {
+			// Place source payload at offset 0 of a shared backing buffer and
+			// overlap Out starting at offset 8 (inside the live source range).
+			backingFb := make([]byte, 1024)
+			copy(backingFb[0:], payload)
+			var inFb WireBinaryInput
+			inFb.RowCount = rowCount
+			inFb.Cols[0] = cols0
+			inFb.StrCols[1] = strCol
+			if perCol {
+				inFb.StrArenas[1] = backingFb[:len(payload)]
+			} else {
+				inFb.Arena = backingFb[:len(payload)]
+			}
+			inFb.Out = backingFb[8:]
+			nFb, err := EvalWireBinaryFallback(specs, &inFb)
+			if err != nil {
+				t.Fatalf("fallback overlap: %v", err)
+			}
+			want := append([]byte(nil), inFb.Out[:nFb]...)
+
+			backingNat := make([]byte, 1024)
+			copy(backingNat[0:], payload)
+			var inNat WireBinaryInput
+			inNat.RowCount = rowCount
+			inNat.Cols[0] = cols0
+			inNat.StrCols[1] = strCol
+			if perCol {
+				inNat.StrArenas[1] = backingNat[:len(payload)]
+			} else {
+				inNat.Arena = backingNat[:len(payload)]
+			}
+			inNat.Out = backingNat[8:]
+			nNat, err := cw.Emit(&inNat)
+			if err != nil {
+				t.Fatalf("native overlap: %v", err)
+			}
+			if nNat != nFb || !bytes.Equal(inNat.Out[:nNat], want) {
+				t.Fatalf("overlap mismatch: got n=%d want n=%d", nNat, nFb)
+			}
+		})
+	}
+
+	// Non-overlapping fast path must remain 0 allocs/op.
+	var arena StringArena
+	var fastIn WireBinaryInput
+	fastIn.RowCount = rowCount
+	fastIn.Cols[0] = cols0
+	fastIn.StrCols[1] = make([]StringView16, rowCount)
+	for i := range rowCount {
+		fastIn.StrCols[1][i] = arena.Append(payload)
+	}
+	fastIn.StrArenas[1] = arena.Bytes()
+	fastIn.Out = make([]byte, 1024)
+	allocs := testing.AllocsPerRun(50, func() {
+		if _, err := cw.Emit(&fastIn); err != nil {
+			t.Fatalf("warm Emit: %v", err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("non-overlapping native allocs = %.2f, want 0", allocs)
+	}
+}
+
+func TestValidateWireColsUnsupportedPR14Kinds(t *testing.T) {
+	var cols PipelineCols
+	cols.RowCount = 1
+	for _, kind := range []PipelineWireColKind{
+		WireColInt64Text,
+		WireColBoolText,
+		WireColTimestamp64,
+	} {
+		err := cols.validateWireCols([]PipelineWireCol{{Kind: kind, ColIdx: 0}})
+		if !errors.Is(err, ErrUnsupported) {
+			t.Fatalf("validateWireCols(kind=%d): got %v, want ErrUnsupported", kind, err)
+		}
+	}
+}
+
+func TestWireMaxCols32VerifierAndEmuParity(t *testing.T) {
+	const bias = uint64(1) << 63
+	kinds := [6]PipelineWireColKind{
+		WireColInt64,
+		WireColInt64Text,
+		WireColBoolText,
+		WireColTimestamp64,
+		WireColStrView16,
+		WireColUUID16Biased,
+	}
+	specs := make([]WireColSpec, MaxCols)
+	for i := range MaxCols {
+		specs[i] = WireColSpec{Kind: kinds[i%len(kinds)], ColIdx: i}
+	}
+
+	armCode, _, err := EmitARM64WireBinary(specs)
+	if err != nil {
+		t.Fatalf("EmitARM64WireBinary(MaxCols=%d): %v", MaxCols, err)
+	}
+	if err := VerifyARM64WireCode(armCode); err != nil {
+		t.Fatalf("VerifyARM64WireCode(MaxCols=%d): %v", MaxCols, err)
+	}
+	amdCode, err := EmitAMD64WireBinary(specs)
+	if err != nil {
+		t.Fatalf("EmitAMD64WireBinary(MaxCols=%d): %v", MaxCols, err)
+	}
+	if err := VerifyAMD64WireCode(amdCode); err != nil {
+		t.Fatalf("VerifyAMD64WireCode(MaxCols=%d): %v", MaxCols, err)
+	}
+
+	const rows = 5
+	var arena StringArena
+	var base WireBinaryInput
+	base.RowCount = rows
+	for i := range MaxCols {
+		switch specs[i].Kind {
+		case WireColInt64:
+			col := make([]int64, rows)
+			for r := range rows {
+				col[r] = int64((i+1)*100 + r)
+			}
+			base.Cols[i] = col
+		case WireColInt64Text:
+			col := make([]int64, rows)
+			for r := range rows {
+				v := int64((i+1)*1000 + r*17)
+				if r%2 == 1 {
+					v = -v
+				}
+				col[r] = v
+			}
+			base.Cols[i] = col
+		case WireColBoolText:
+			col := make([]int64, rows)
+			for r := range rows {
+				col[r] = int64((i + r) & 1)
+			}
+			base.Cols[i] = col
+		case WireColTimestamp64:
+			col := make([]int64, rows)
+			for r := range rows {
+				col[r] = 1_750_000_000_000_000 + int64(i*1000+r)
+			}
+			base.Cols[i] = col
+		case WireColStrView16:
+			col := make([]StringView16, rows)
+			for r := range rows {
+				if r%2 == 0 {
+					col[r] = arena.AppendString(fmt.Sprintf("c%02dr%d", i, r))
+				} else {
+					col[r] = arena.AppendString(fmt.Sprintf("col-%02d-row-%d-out-of-line-value", i, r))
+				}
+			}
+			base.StrCols[i] = col
+		case WireColUUID16Biased:
+			hi := make([]int64, rows)
+			lo := make([]int64, rows)
+			for r := range rows {
+				hi[r] = int64(uint64(i+1) ^ bias)
+				lo[r] = int64(uint64(r+100) ^ bias)
+			}
+			base.Cols[i] = hi
+			base.UUIDLoCols[i] = lo
+		}
+	}
+	base.Arena = arena.Bytes()
+
+	eng, err := NewEngine(EngineOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = eng.Close() }()
+	cw, err := eng.CompileWire(specs)
+	if err != nil {
+		t.Fatalf("CompileWire(MaxCols=%d): %v", MaxCols, err)
+	}
+
+	for _, withNulls := range []bool{false, true} {
+		in := base
+		if withNulls {
+			for i := range MaxCols {
+				if i%3 == 0 || i == MaxCols-1 {
+					in.ColNulls[i] = []uint64{uint64(1) << uint(i%rows)}
+				}
+			}
+		}
+		in.Out = make([]byte, 8192)
+		nFb, err := EvalWireBinaryFallback(specs, &in)
+		if err != nil {
+			t.Fatalf("fallback null=%v: %v", withNulls, err)
+		}
+		want := append([]byte(nil), in.Out[:nFb]...)
+
+		clear(in.Out)
+		nNat, err := cw.Emit(&in)
+		if err != nil || nNat != len(want) || !bytes.Equal(in.Out[:nNat], want) {
+			t.Fatalf("native null=%v: n=%d want=%d err=%v", withNulls, nNat, len(want), err)
+		}
+
+		inA := in
+		inA.Out = make([]byte, len(want))
+		mA := newWireEmuMem(specs, &inA)
+		if err := runARM64WireEmu(armCode, mA); err != nil || mA.oobFlag() != 0 || !bytes.Equal(mA.out[:mA.outPos()], want) {
+			t.Fatalf("ARM64 emu null=%v: err=%v oob=%d pos=%d want=%d", withNulls, err, mA.oobFlag(), mA.outPos(), len(want))
+		}
+
+		inX := in
+		inX.Out = make([]byte, len(want))
+		mX := newWireEmuMem(specs, &inX)
+		if err := runAMD64WireEmu(amdCode, mX); err != nil || mX.oobFlag() != 0 || !bytes.Equal(mX.out[:mX.outPos()], want) {
+			t.Fatalf("AMD64 emu null=%v: err=%v oob=%d pos=%d want=%d", withNulls, err, mX.oobFlag(), mX.outPos(), len(want))
+		}
+	}
 }

@@ -1531,6 +1531,30 @@ func init() {
 	compileWireBinaryHook = compileWireBinaryNative
 }
 
+func byteRangesOverlap(aPtr, aLen, bPtr, bLen uintptr) bool {
+	if aLen == 0 || bLen == 0 {
+		return false
+	}
+	if aPtr < bPtr {
+		return bPtr-aPtr < aLen
+	}
+	return aPtr-bPtr < bLen
+}
+
+func wireArgsStrArenaOverlapsOut(specCopy []WireColSpec, wa *wireArgs) bool {
+	if wa.OutCap == 0 {
+		return false
+	}
+	for i := range specCopy {
+		if specCopy[i].Kind == WireColStrView16 && wa.ColAuxLens[i] > 0 {
+			if byteRangesOverlap(wa.OutPtr, uintptr(wa.OutCap), wa.ColAuxPtrs[i], uintptr(wa.ColAuxLens[i])) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func prepareWireBinaryArgs(specCopy []WireColSpec, in *WireBinaryInput, wa *wireArgs) error {
 	needWords := (in.RowCount + 63) >> 6
 	wa.RowCount = uint64(in.RowCount)

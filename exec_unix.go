@@ -655,6 +655,13 @@ func compileWireBinaryNative(specs []WireColSpec) (func(in *WireBinaryInput) (in
 	var closeMu sync.RWMutex
 	var closed bool
 	specCopy := append([]WireColSpec(nil), specs...)
+	hasStrView16 := false
+	for _, sp := range specCopy {
+		if sp.Kind == WireColStrView16 {
+			hasStrView16 = true
+			break
+		}
+	}
 	emitFn := func(in *WireBinaryInput) (int, error) {
 		if in == nil || in.RowCount < 0 {
 			return 0, ErrBounds
@@ -668,6 +675,16 @@ func compileWireBinaryNative(specs []WireColSpec) (func(in *WireBinaryInput) (in
 		var wa wireArgs
 		if err := prepareWireBinaryArgs(specCopy, in, &wa); err != nil {
 			return 0, err
+		}
+		if hasStrView16 && wireArgsStrArenaOverlapsOut(specCopy, &wa) {
+			closeMu.RLock()
+			if closed {
+				closeMu.RUnlock()
+				recordExecUseAfterClose()
+				return 0, ErrCacheClosed
+			}
+			closeMu.RUnlock()
+			return EvalWireBinaryFallback(specCopy, in)
 		}
 		target := ptr
 		if noNullPtr != 0 {
@@ -695,7 +712,10 @@ func compileWireBinaryNative(specs []WireColSpec) (func(in *WireBinaryInput) (in
 		runtime.KeepAlive(in)
 		runtime.KeepAlive(&wa)
 		if wa.OOBFlag != 0 {
-			return 0, ErrBounds
+			if target == noNullPtr {
+				return EvalWireBinaryFallback(specCopy, in)
+			}
+			return int(wa.OutPos), ErrBounds
 		}
 		return int(wa.OutPos), nil
 	}

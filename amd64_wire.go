@@ -5,7 +5,8 @@ import (
 	"fmt"
 )
 
-// AMD64 wire register discipline (caller-saved only: RAX, RCX, RDX, RSI, RDI, R8..R11):
+// AMD64 wire register discipline (caller-saved RAX, RCX, RDX, RSI, RDI, R8..R11
+// plus callee-saved RBX, R12, R13, R15 preserved by the callJITCode trampoline):
 //
 //	RDI = argsPtr (*wireArgs, immutable)
 //	RSI = loopIdx (0..loopCount-1, strictly incremented by 1)
@@ -14,8 +15,10 @@ import (
 //	R10 = outPos (Pass 1 & bounds check) / outCursor (Pass 2)
 //	R11 = rowIdx (SelIndices[RSI] if SelCount > 0, else RSI)
 //	RAX, RCX, RDX = scratch (RDX holds rowBytes across Pass 1 -> bounds check)
+//	RBX = cached per-column null mask (Pass 1 -> Pass 2)
+//	R12, R13, R15 = scratch for variable-width columns (Int64Text / StrView16)
 //
-// Forbidden: RBX(3), RSP(4), RBP(5), R12, R13, R14(g), R15(zero).
+// Forbidden: RSP(4), RBP(5), R14(g).
 
 // emitAMD64CountDigitsU64 sets rLen = decimal digit count (1..19) of unsigned
 // magnitude rVal (assumed <= 2^63 < 10^19) using a balanced binary tree (at
@@ -105,6 +108,14 @@ func EmitAMD64WireBinary(specs []WireColSpec) ([]byte, error) {
 	// and cache per-column null bits in callee-saved RBX so Pass 2 never reloads ColNulls.
 	a.xorRR(x64RBX, x64RBX)
 	a.movImm64(x64RDX, 7)
+	emitAddRowBytesGuarded := func(need uint8) {
+		a.movImm64(x64RCX, int64(need))
+		a.movImm64(x64R9, 0xFFFFFFFF)
+		a.subRR(x64R9, x64RDX)
+		a.cmpRR(x64RCX, x64R9)
+		oobJumps = append(oobJumps, a.jccRel32(x64CondA))
+		a.addImm8(x64RDX, need)
+	}
 	for i, s := range specs {
 		colBytes := uint8(12)
 		switch s.Kind {
@@ -131,14 +142,14 @@ func EmitAMD64WireBinary(specs []WireColSpec) ([]byte, error) {
 		notNullB := a.jccRel32(x64CondE)
 		a.movImm64(x64RCX, int64(uint64(1)<<uint(i)))
 		a.orRR(x64RBX, x64RCX)
-		a.addImm8(x64RDX, 4)
+		emitAddRowBytesGuarded(4)
 		doneSz := a.jmpRel32()
 		notNullPos := len(a.b)
 		a.patchRel32(notNullA, notNullPos)
 		a.patchRel32(notNullB, notNullPos)
 		switch s.Kind {
 		case WireColUUID16, WireColUUID16Biased:
-			a.addImm8(x64RDX, 20)
+			emitAddRowBytesGuarded(20)
 		case WireColInt64Text:
 			a.loadDisp32(x64R9, x64RDI, offWireColPtrs+uint32(i)*8)
 			a.loadIdx8(x64R12, x64R9, x64R11)
@@ -196,7 +207,7 @@ func EmitAMD64WireBinary(specs []WireColSpec) ([]byte, error) {
 			oobJumps = append(oobJumps, a.jccRel32(x64CondA))
 			a.patchRel32(inlineSz, len(a.b))
 		default:
-			a.addImm8(x64RDX, colBytes)
+			emitAddRowBytesGuarded(colBytes)
 		}
 		a.patchRel32(doneSz, len(a.b))
 	}
@@ -617,7 +628,7 @@ func EmitAMD64WireBinary(specs []WireColSpec) ([]byte, error) {
 // DataRow encoder stream before mapping executable pages.
 //
 // Enforces:
-//   - Strict caller-saved GPR allowlist (no RBX, RSP, RBP, R12, R13, R14/g, R15).
+//   - Permitted GPR allowlist via callee-save-preserving trampoline (no RSP, RBP, R14/g).
 //   - Immutable argsPtr (RDI).
 //   - Exact instruction-boundary CFG target validation for every branch.
 //   - At most one backward branch, strictly guarded by ADD RSI, 1; CMP RSI, R8; JL.
