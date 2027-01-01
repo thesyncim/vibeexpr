@@ -304,17 +304,32 @@ func EvalWireBinaryFallback(specs []WireColSpec, in *WireBinaryInput) (written i
 			c := sc.ColIdx
 			nulls := in.ColNulls[c]
 			if len(nulls) > 0 && (nulls[wordIdx]&bitMask) != 0 {
+				if rowBytes > uint64(math.MaxUint32)-4 {
+					return pos, ErrBounds
+				}
 				rowBytes += 4
 				continue
 			}
 			switch sc.Kind {
 			case WireColInt64, WireColFloat64, WireColTimestamp64:
+				if rowBytes > uint64(math.MaxUint32)-12 {
+					return pos, ErrBounds
+				}
 				rowBytes += 12
 			case WireColInt4:
+				if rowBytes > uint64(math.MaxUint32)-8 {
+					return pos, ErrBounds
+				}
 				rowBytes += 8
 			case WireColInt2:
+				if rowBytes > uint64(math.MaxUint32)-6 {
+					return pos, ErrBounds
+				}
 				rowBytes += 6
 			case WireColBool, WireColBoolText:
+				if rowBytes > uint64(math.MaxUint32)-5 {
+					return pos, ErrBounds
+				}
 				rowBytes += 5
 			case WireColInt64Text:
 				s := fastconv.AppendInt64(numBuf[:0], in.Cols[c][r])
@@ -324,6 +339,9 @@ func EvalWireBinaryFallback(specs []WireColSpec, in *WireBinaryInput) (written i
 				}
 				rowBytes += need
 			case WireColUUID16, WireColUUID16Biased:
+				if rowBytes > uint64(math.MaxUint32)-20 {
+					return pos, ErrBounds
+				}
 				rowBytes += 20
 			case WireColStrView16:
 				v := in.StrCols[c][r]

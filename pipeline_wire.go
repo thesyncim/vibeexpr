@@ -206,7 +206,8 @@ func (cols *PipelineCols) validateWireCols(wireCols []PipelineWireCol) error {
 			if len(cols.BytesCols[c]) < rowCount {
 				return ErrBounds
 			}
-		case WireColStrView16, WireColUUID16, WireColUUID16Biased:
+		case WireColStrView16, WireColUUID16, WireColUUID16Biased,
+			WireColInt64Text, WireColBoolText, WireColTimestamp64:
 			return ErrUnsupported
 		default:
 			return ErrInvalidIR

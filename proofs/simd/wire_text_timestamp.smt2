@@ -133,7 +133,7 @@
 ; matches exact byte extraction across all 64-bit Unix microsecond timestamps.
 (push)
 (declare-const ts (_ BitVec 64))
-(define-fun pgEpoch () (_ BitVec 64) #x00035d01b3210000) ; 946684800000000
+(define-fun pgEpoch () (_ BitVec 64) #x00035d013b37e000) ; 946684800000000
 (define-fun pg () (_ BitVec 64) (bvsub ts pgEpoch))
 (assert (distinct
           (bswap64 pg)
