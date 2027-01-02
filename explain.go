@@ -128,6 +128,78 @@ func (ci CompileInfo) Format() string {
 	return b.String()
 }
 
+// CompileStats reports PostgreSQL-style JIT compilation timing and backend
+// telemetry for a single compile operation (suitable for EXPLAIN ANALYZE JIT:
+// blocks). On warm cache hits, GenNS and EmitNS are 0 and CacheHit is true.
+// On cold cache-miss compiles, GenNS measures IR verification and optimization
+// and EmitNS measures machine-code emission, static verification, W^X mapping,
+// and oracle self-check.
+type CompileStats struct {
+	GenNS     int64
+	EmitNS    int64
+	CacheHit  bool
+	Backend   string
+	Funcs     int
+	CodeBytes int
+}
+
+func (s CompileStats) asHit() CompileStats {
+	s.GenNS = 0
+	s.EmitNS = 0
+	s.CacheHit = true
+	return s
+}
+
+func compileStatsBackend(info CompileInfo) string {
+	if !info.Native {
+		return "scalar"
+	}
+	k := info.PrimaryKernel
+	if info.HasFastKernel && info.FastKernel != KernelInterpreted {
+		k = info.FastKernel
+	}
+	switch k {
+	case KernelARM64NEON, KernelARM64NEONNullable, KernelARM64F64NEON:
+		return "arm64-neon"
+	case KernelAMD64AVX512:
+		return "amd64-avx512"
+	case KernelAMD64AVX2, KernelAMD64AVX2Nullable, KernelAMD64F64AVX2:
+		return "amd64-avx2"
+	case KernelARM64Scalar, KernelARM64NoNull, KernelARM64F64Scalar,
+		KernelAMD64Scalar, KernelAMD64NoNull, KernelAMD64F64Scalar:
+		return "scalar"
+	case KernelARM64Hash, KernelARM64MultiAgg, KernelAMD64Hash, KernelAMD64MultiAgg:
+		return k.String()
+	default:
+		return "scalar"
+	}
+}
+
+func compileStatsFromInfo(info CompileInfo, genNS, emitNS int64, cacheHit bool) CompileStats {
+	if cacheHit {
+		genNS = 0
+		emitNS = 0
+	}
+	funcs := 0
+	codeBytes := 0
+	if info.Native {
+		funcs = 1
+		codeBytes = info.CodeBytes
+		if info.HasFastKernel && info.NoNullCodeBytes > 0 {
+			funcs = 2
+			codeBytes += info.NoNullCodeBytes
+		}
+	}
+	return CompileStats{
+		GenNS:     genNS,
+		EmitNS:    emitNS,
+		CacheHit:  cacheHit,
+		Backend:   compileStatsBackend(info),
+		Funcs:     funcs,
+		CodeBytes: codeBytes,
+	}
+}
+
 func baseCompileInfo(vp *VerifiedProgram) CompileInfo {
 	if vp == nil {
 		return CompileInfo{Arch: runtime.GOARCH, CPU: HostCPUFeatures(), PrimaryKernel: KernelInterpreted}

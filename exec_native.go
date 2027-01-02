@@ -8,6 +8,7 @@ import (
 	"runtime"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unsafe"
 
 	"github.com/thesyncim/vibemem/memlife"
@@ -37,6 +38,7 @@ type execEntry struct {
 	codePtr       uintptr
 	codeNoNullPtr uintptr
 	info          CompileInfo
+	stats         CompileStats
 	refs          atomic.Int64
 	accessed      atomic.Uint32 // CLOCK second-chance bit (0/1)
 }
@@ -53,12 +55,17 @@ type CompiledProgram struct {
 	entry    *execEntry
 	vp       *VerifiedProgram
 	info     CompileInfo
+	stats    CompileStats
 	cleanup  runtime.Cleanup
 	released atomic.Bool
 }
 
 func (cp *CompiledProgram) cloneFallback() *CompiledProgram {
-	return &CompiledProgram{vp: cp.vp, info: cp.info}
+	return &CompiledProgram{vp: cp.vp, info: cp.info, stats: cp.stats}
+}
+
+func (cp *CompiledProgram) cloneFallbackHit() *CompiledProgram {
+	return &CompiledProgram{vp: cp.vp, info: cp.info, stats: cp.stats.asHit()}
 }
 
 // Release drops this handle's reference to the backing executable mapping.
@@ -70,15 +77,29 @@ func (cp *CompiledProgram) Release() {
 	}
 }
 
-func (e *execEntry) newHandleOwned() *CompiledProgram {
-	cp := &CompiledProgram{entry: e, vp: e.vp, info: e.info}
+func (e *execEntry) newHandleOwned(stats CompileStats) *CompiledProgram {
+	cp := &CompiledProgram{entry: e, vp: e.vp, info: e.info, stats: stats}
 	cp.cleanup = runtime.AddCleanup(cp, (*execEntry).dropRef, e)
 	return cp
 }
 
 func (e *execEntry) newHandle() *CompiledProgram {
 	e.refs.Add(1)
-	return e.newHandleOwned()
+	return e.newHandleOwned(e.stats)
+}
+
+func (e *execEntry) newHandleHit() *CompiledProgram {
+	e.refs.Add(1)
+	return e.newHandleOwned(e.stats.asHit())
+}
+
+// CompileStats returns JIT compilation timing and backend telemetry for cp.
+// On warm cache hits, GenNS and EmitNS are 0 and CacheHit is true.
+func (cp *CompiledProgram) CompileStats() CompileStats {
+	if cp == nil {
+		return CompileStats{Backend: "scalar"}
+	}
+	return cp.stats
 }
 
 // IsNative reports whether cp executes verified native machine code.
@@ -443,18 +464,31 @@ func (c *CodeCache) Compile(p *Program) (*CompiledProgram, error) {
 		}
 		if e := sh.lookupLocked(fp, p); e != nil {
 			e.accessed.Store(1)
-			cp := e.newHandle()
+			cp := e.newHandleHit()
 			sh.mu.RUnlock()
 			return cp, nil
 		}
 		sh.mu.RUnlock()
 	}
 
+	t0 := time.Now()
 	vp, err := verifyCold(p)
+	verifyNS := time.Since(t0).Nanoseconds()
 	if err != nil {
 		return nil, err
 	}
-	return c.compileVerified(vp)
+	return c.compileVerifiedTimed(vp, verifyNS)
+}
+
+// CompileWithStats compiles p and returns PostgreSQL-style JIT timing and
+// backend telemetry alongside the handle. On warm cache hits, GenNS and
+// EmitNS are 0, CacheHit is true, and no clock syscall is performed.
+func (c *CodeCache) CompileWithStats(p *Program) (*CompiledProgram, CompileStats, error) {
+	cp, err := c.Compile(p)
+	if err != nil {
+		return nil, CompileStats{}, err
+	}
+	return cp, cp.CompileStats(), nil
 }
 
 func (s *codeCacheShard) evictForLocked(needed, maxByte int) {
@@ -485,6 +519,10 @@ func (s *codeCacheShard) evictForLocked(needed, maxByte int) {
 }
 
 func (c *CodeCache) compileVerified(vp *VerifiedProgram) (*CompiledProgram, error) {
+	return c.compileVerifiedTimed(vp, 0)
+}
+
+func (c *CodeCache) compileVerifiedTimed(vp *VerifiedProgram, verifyNS int64) (*CompiledProgram, error) {
 	if vp == nil {
 		return nil, ErrInvalidIR
 	}
@@ -498,7 +536,7 @@ func (c *CodeCache) compileVerified(vp *VerifiedProgram) (*CompiledProgram, erro
 	}
 	if e := sh.lookupLocked(fp, &vp.Program); e != nil {
 		e.accessed.Store(1)
-		cp := e.newHandle()
+		cp := e.newHandleHit()
 		sh.mu.Unlock()
 		return cp, nil
 	}
@@ -515,16 +553,16 @@ func (c *CodeCache) compileVerified(vp *VerifiedProgram) (*CompiledProgram, erro
 		}
 		if w.entry != nil {
 			w.entry.accessed.Store(1)
-			return w.entry.newHandleOwned(), nil
+			return w.entry.newHandleOwned(w.entry.stats.asHit()), nil
 		}
-		return w.cp, nil
+		return w.cp.cloneFallbackHit(), nil
 	}
 	w := compileWaitPool.Get()
 	w.prog = vp.Program
 	sh.addInflightLocked(fp, w)
 	sh.mu.Unlock()
 
-	entry, fallbackCP, err := c.buildEntry(vp)
+	entry, fallbackCP, err := c.buildEntry(vp, verifyNS)
 
 	finishWait := func() {
 		if w.waiters == 0 {
@@ -558,7 +596,7 @@ func (c *CodeCache) compileVerified(vp *VerifiedProgram) (*CompiledProgram, erro
 	if existing := sh.lookupLocked(fp, &vp.Program); existing != nil {
 		entry.dropRef()
 		existing.accessed.Store(1)
-		cp := existing.newHandle()
+		cp := existing.newHandleHit()
 		if w.waiters > 0 {
 			existing.refs.Add(w.waiters)
 		}
@@ -590,15 +628,16 @@ func isSpecializedFallback(vp *VerifiedProgram) bool {
 		vp.FSSTColMask != 0 || vp.JSONBColMask != 0 || vp.RLEColMask != 0 || vp.ByteSliceColMask != 0
 }
 
-func (c *CodeCache) buildEntry(vp *VerifiedProgram) (*execEntry, *CompiledProgram, error) {
+func (c *CodeCache) buildEntry(vp *VerifiedProgram, verifyNS int64) (*execEntry, *CompiledProgram, error) {
 	if isSpecializedFallback(vp) {
 		info := baseCompileInfo(vp)
 		info.SIMDRejectReason = "specialized Wave C / TopK kernel (use dedicated native executor or interpreter)"
-		return nil, &CompiledProgram{vp: vp, info: info}, nil
+		return nil, &CompiledProgram{vp: vp, info: info, stats: compileStatsFromInfo(info, verifyNS, 0, false)}, nil
 	}
 
 	// The input is already verified. Only re-verify when the optimizer actually
 	// transforms the program, retaining the original for the oracle and cache key.
+	tOpt := time.Now()
 	s := AcquireCompileScratch()
 	optP, _ := vp.Program.optimizeCore(nil, s.OptNodes[:0])
 	optVP := vp
@@ -610,15 +649,18 @@ func (c *CodeCache) buildEntry(vp *VerifiedProgram) (*execEntry, *CompiledProgra
 		}
 	}
 	ReleaseCompileScratch(s)
+	genNS := verifyNS + time.Since(tOpt).Nanoseconds()
 
+	tEmit := time.Now()
 	raw, noNullRaw, info, err := optVP.emitAndVerifyHost()
 	if err != nil {
+		emitNS := time.Since(tEmit).Nanoseconds()
 		if err == ErrUnsupported {
 			// Unsupported ISA / CPU feature / backend path: fail safe to verified interpreter.
 			info.Native = false
 			info.PrimaryKernel = KernelInterpreted
 			info.ParamCount = vp.ParamCount
-			return nil, &CompiledProgram{vp: vp, info: info}, nil
+			return nil, &CompiledProgram{vp: vp, info: info, stats: compileStatsFromInfo(info, genNS, emitNS, false)}, nil
 		}
 		// Verifier failures are hard security errors, never silently ignored.
 		return nil, nil, err
@@ -627,21 +669,25 @@ func (c *CodeCache) buildEntry(vp *VerifiedProgram) (*execEntry, *CompiledProgra
 
 	probeEntry := &execEntry{vp: optVP, origVP: vp, info: info}
 	if err := probeEntry.mapCode(raw, noNullRaw, c.pageSize); err != nil {
+		emitNS := time.Since(tEmit).Nanoseconds()
 		// The OS denied an executable mapping. Keep the verified interpreter.
 		fb := baseCompileInfo(vp)
 		fb.SIMDRejectReason = "executable mmap denied; using interpreter"
-		return nil, &CompiledProgram{vp: vp, info: fb}, nil
+		return nil, &CompiledProgram{vp: vp, info: fb, stats: compileStatsFromInfo(fb, genNS, emitNS, false)}, nil
 	}
 	probeEntry.refs.Store(1)
 	probe := &CompiledProgram{entry: probeEntry, vp: optVP, info: info}
 	// Self-check optimized native machine code directly against the UNOPTIMIZED oracle vp.
 	if err := probe.VerifyAgainstOracleFast(vp); err != nil {
+		emitNS := time.Since(tEmit).Nanoseconds()
 		// Fail closed to pure-Go interpreter if oracle self-check detects any mismatch.
 		probeEntry.dropRef()
 		fb := baseCompileInfo(vp)
 		fb.SIMDRejectReason = "oracle self-check mismatch; failed closed to interpreter"
-		return nil, &CompiledProgram{vp: vp, info: fb}, nil
+		return nil, &CompiledProgram{vp: vp, info: fb, stats: compileStatsFromInfo(fb, genNS, emitNS, false)}, nil
 	}
+	emitNS := time.Since(tEmit).Nanoseconds()
+	probeEntry.stats = compileStatsFromInfo(info, genNS, emitNS, false)
 	return probeEntry, nil, nil
 }
 
@@ -1208,11 +1254,13 @@ func (c *CodeCache) CompileBatch(progs ...*Program) ([]*CompiledProgram, error) 
 	}
 	out := make([]*CompiledProgram, len(progs))
 	type pendingItem struct {
-		idx   int
-		fp    uint64
-		vp    *VerifiedProgram
-		optVP *VerifiedProgram
-		info  CompileInfo
+		idx    int
+		fp     uint64
+		vp     *VerifiedProgram
+		optVP  *VerifiedProgram
+		info   CompileInfo
+		genNS  int64
+		emitNS int64
 	}
 	var pending []pendingItem
 	var codeItems []batchCodeItem
@@ -1238,12 +1286,13 @@ func (c *CodeCache) CompileBatch(progs ...*Program) ([]*CompiledProgram, error) 
 		}
 		if e := sh.lookupLocked(fp, p); e != nil {
 			e.accessed.Store(1)
-			out[i] = e.newHandle()
+			out[i] = e.newHandleHit()
 			sh.mu.RUnlock()
 			continue
 		}
 		sh.mu.RUnlock()
 
+		tGen := time.Now()
 		vp, err := verifyCold(p)
 		if err != nil {
 			for _, h := range out {
@@ -1254,9 +1303,10 @@ func (c *CodeCache) CompileBatch(progs ...*Program) ([]*CompiledProgram, error) 
 			return nil, err
 		}
 		if isSpecializedFallback(vp) {
+			genNS := time.Since(tGen).Nanoseconds()
 			info := baseCompileInfo(vp)
 			info.SIMDRejectReason = "specialized Wave C / TopK kernel (use dedicated native executor or interpreter)"
-			out[i] = &CompiledProgram{vp: vp, info: info}
+			out[i] = &CompiledProgram{vp: vp, info: info, stats: compileStatsFromInfo(info, genNS, 0, false)}
 			continue
 		}
 		s := AcquireCompileScratch()
@@ -1268,10 +1318,17 @@ func (c *CodeCache) CompileBatch(progs ...*Program) ([]*CompiledProgram, error) 
 			}
 		}
 		ReleaseCompileScratch(s)
+		genNS := time.Since(tGen).Nanoseconds()
+
+		tEmit := time.Now()
 		raw, noNullRaw, info, err := optVP.emitAndVerifyHost()
+		emitNS := time.Since(tEmit).Nanoseconds()
 		if err != nil {
 			if err == ErrUnsupported {
-				out[i] = &CompiledProgram{vp: vp, info: info}
+				info.Native = false
+				info.PrimaryKernel = KernelInterpreted
+				info.ParamCount = vp.ParamCount
+				out[i] = &CompiledProgram{vp: vp, info: info, stats: compileStatsFromInfo(info, genNS, emitNS, false)}
 				continue
 			}
 			for _, h := range out {
@@ -1282,7 +1339,7 @@ func (c *CodeCache) CompileBatch(progs ...*Program) ([]*CompiledProgram, error) 
 			return nil, err
 		}
 		info.ParamCount = vp.ParamCount
-		pending = append(pending, pendingItem{idx: i, fp: fp, vp: vp, optVP: optVP, info: info})
+		pending = append(pending, pendingItem{idx: i, fp: fp, vp: vp, optVP: optVP, info: info, genNS: genNS, emitNS: emitNS})
 		codeItems = append(codeItems, batchCodeItem{code: raw, noNullCode: noNullRaw})
 	}
 
@@ -1309,6 +1366,7 @@ func (c *CodeCache) CompileBatch(progs ...*Program) ([]*CompiledProgram, error) 
 
 	for j, pi := range pending {
 		mi := mapped[j]
+		tChk := time.Now()
 		entry := &execEntry{
 			vp:            pi.optVP,
 			origVP:        pi.vp,
@@ -1320,12 +1378,14 @@ func (c *CodeCache) CompileBatch(progs ...*Program) ([]*CompiledProgram, error) 
 		entry.refs.Store(1)
 		probe := &CompiledProgram{entry: entry, vp: pi.optVP, info: pi.info}
 		if err := probe.VerifyAgainstOracleFast(pi.vp); err != nil {
+			emitNS := pi.emitNS + time.Since(tChk).Nanoseconds()
 			entry.dropRef()
 			fb := baseCompileInfo(pi.vp)
 			fb.SIMDRejectReason = "oracle self-check mismatch; failed closed to interpreter"
-			out[pi.idx] = &CompiledProgram{vp: pi.vp, info: fb}
+			out[pi.idx] = &CompiledProgram{vp: pi.vp, info: fb, stats: compileStatsFromInfo(fb, pi.genNS, emitNS, false)}
 			continue
 		}
+		entry.stats = compileStatsFromInfo(pi.info, pi.genNS, pi.emitNS+time.Since(tChk).Nanoseconds(), false)
 
 		sh := c.shardFor(pi.fp)
 		sh.mu.Lock()
@@ -1345,7 +1405,7 @@ func (c *CodeCache) CompileBatch(progs ...*Program) ([]*CompiledProgram, error) 
 		if existing := sh.lookupLocked(pi.fp, &pi.vp.Program); existing != nil {
 			entry.dropRef()
 			existing.accessed.Store(1)
-			out[pi.idx] = existing.newHandle()
+			out[pi.idx] = existing.newHandleHit()
 			sh.mu.Unlock()
 			continue
 		}

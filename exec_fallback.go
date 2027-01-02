@@ -2,7 +2,10 @@
 
 package exprjit
 
-import "sync/atomic"
+import (
+	"sync/atomic"
+	"time"
+)
 
 // NativeJITSupported reports whether native execution is compiled in on this platform.
 func NativeJITSupported() bool { return false }
@@ -10,6 +13,7 @@ func NativeJITSupported() bool { return false }
 // CompiledProgram is an executable handle (runs 4x-unrolled pure-Go fallback or EvalInterpreted).
 type CompiledProgram struct {
 	vp       *VerifiedProgram
+	stats    CompileStats
 	released atomic.Bool
 }
 
@@ -76,11 +80,23 @@ func (c *CodeCache) Compile(p *Program) (*CompiledProgram, error) {
 	if c == nil || c.closed.Load() {
 		return nil, ErrCacheClosed
 	}
+	t0 := time.Now()
 	vp, err := VerifyIR(p)
+	genNS := time.Since(t0).Nanoseconds()
 	if err != nil {
 		return nil, err
 	}
-	return &CompiledProgram{vp: vp}, nil
+	return &CompiledProgram{vp: vp, stats: compileStatsFromInfo(baseCompileInfo(vp), genNS, 0, false)}, nil
+}
+
+// CompileWithStats verifies p and returns a pure-Go fallback handle with
+// CompileStats telemetry (Backend="scalar", Funcs=0, CodeBytes=0).
+func (c *CodeCache) CompileWithStats(p *Program) (*CompiledProgram, CompileStats, error) {
+	cp, err := c.Compile(p)
+	if err != nil {
+		return nil, CompileStats{}, err
+	}
+	return cp, cp.CompileStats(), nil
 }
 
 func (c *CodeCache) compileVerified(vp *VerifiedProgram) (*CompiledProgram, error) {
@@ -90,7 +106,15 @@ func (c *CodeCache) compileVerified(vp *VerifiedProgram) (*CompiledProgram, erro
 	if vp == nil {
 		return nil, ErrInvalidIR
 	}
-	return &CompiledProgram{vp: vp}, nil
+	return &CompiledProgram{vp: vp, stats: compileStatsFromInfo(baseCompileInfo(vp), 0, 0, false)}, nil
+}
+
+// CompileStats returns JIT compilation timing and backend telemetry for cp.
+func (cp *CompiledProgram) CompileStats() CompileStats {
+	if cp == nil {
+		return CompileStats{Backend: "scalar"}
+	}
+	return cp.stats
 }
 
 // Eval executes p using the fast pure-Go fallback path with 0 B/op warm.
@@ -187,7 +211,7 @@ func (cp *CompiledProgram) Eval(in *EvalInput, res *EvalResult) error {
 func (cp *CompiledProgram) IsNative() bool { return false }
 
 func (cp *CompiledProgram) cloneFallback() *CompiledProgram {
-	return &CompiledProgram{vp: cp.vp}
+	return &CompiledProgram{vp: cp.vp, stats: cp.stats}
 }
 
 // Release marks cp released so subsequent Eval calls return ErrCacheClosed.

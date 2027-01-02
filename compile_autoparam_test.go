@@ -527,7 +527,7 @@ func TestFastCompilerCollisionSafety(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Compile pGt failed: %v", err)
 	}
-	fpLt, _, _ := fastTemplateHash(&pLt, nil)
+	fpLt, _, _, _ := fastTemplateHash(&pLt, nil)
 	setLt := fpLt & (fastCacheSets - 1)
 
 	// Poison L1 way 0 with matching fingerprint but WRONG template (pGt).
@@ -626,7 +626,7 @@ func TestFastCompilerSetAssociativeNoThrash(t *testing.T) {
 	found := false
 	for id := range 1 << 14 {
 		p := makeDistinctTemplate(id)
-		fp, _, _ := fastTemplateHash(&p, nil)
+		fp, _, _, _ := fastTemplateHash(&p, nil)
 		setIdx := fp & (fastCacheSets - 1)
 		if prev, ok := seen[setIdx]; ok {
 			pA, pB = prev, p
