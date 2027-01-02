@@ -107,6 +107,16 @@ func (e *Engine) Compile(p *Program) (*CompiledProgram, error) {
 	return e.cache.Compile(p)
 }
 
+// CompileWithStats compiles p through the Engine's shared CodeCache and returns
+// PostgreSQL-style JIT timing and backend telemetry. On warm cache hits, GenNS
+// and EmitNS are 0, CacheHit is true, and no clock syscall is performed.
+func (e *Engine) CompileWithStats(p *Program) (*CompiledProgram, CompileStats, error) {
+	if e == nil || e.closed.Load() {
+		return nil, CompileStats{}, ErrCacheClosed
+	}
+	return e.cache.CompileWithStats(p)
+}
+
 func wireSpecsFingerprint(specs []WireColSpec) uint64 {
 	var d xxhash.Digest
 	d.Reset()

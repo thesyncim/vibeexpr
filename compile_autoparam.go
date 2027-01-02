@@ -87,8 +87,7 @@ func LiftLiteralsToParams(p *Program, dstNodes []Node) (tmpl Program, bound Boun
 		return tmpl, bound, false
 	}
 
-	usedMask := collectUsedParamMask(p.Nodes)
-	baseMask, bases := collectLiftableCompressedBase(p.Nodes)
+	usedMask, baseMask, bases := collectAutoParamMasks(p.Nodes)
 	if baseMask != 0 {
 		bound.CompressedBaseMask = baseMask
 		bound.CompressedBase = bases
@@ -153,61 +152,52 @@ func LiftLiteralsToParams(p *Program, dstNodes []Node) (tmpl Program, bound Boun
 	return tmpl, bound, lifted
 }
 
-func collectLiftableCompressedBase(nodes []Node) (liftMask uint32, bases [MaxCols]int64) {
+func collectAutoParamMasks(nodes []Node) (usedMask uint16, baseMask uint32, bases [MaxCols]int64) {
 	var seen uint32
 	var conflict uint32
 	for i := range nodes {
 		n := &nodes[i]
-		if n.Op != OpColRefFOR && n.Op != OpColRefALP {
-			continue
-		}
-		c := n.Col
-		if c >= MaxCols {
-			continue
-		}
-		bit := uint32(1) << uint(c)
-		if (seen & bit) == 0 {
-			seen |= bit
-			bases[c] = n.Imm
-		} else if bases[c] != n.Imm {
-			conflict |= bit
+		switch n.Op {
+		case OpParamI64, OpParamF64:
+			if slot := n.Imm; slot >= 0 && slot < MaxParams {
+				usedMask |= uint16(1) << uint(slot)
+			}
+		case OpColRefFOR, OpColRefALP:
+			c := n.Col
+			if c >= MaxCols {
+				continue
+			}
+			bit := uint32(1) << uint(c)
+			if (seen & bit) == 0 {
+				seen |= bit
+				bases[c] = n.Imm
+			} else if bases[c] != n.Imm {
+				conflict |= bit
+			}
 		}
 	}
-	liftMask = seen &^ conflict
-	rem := liftMask
+	baseMask = seen &^ conflict
+	rem := baseMask
 	for rem != 0 {
 		c := bits.TrailingZeros32(rem)
 		bit := uint32(1) << uint(c)
 		rem &^= bit
 		if bases[c] == 0 {
-			liftMask &^= bit
+			baseMask &^= bit
 		}
 	}
-	return liftMask, bases
-}
-
-func collectUsedParamMask(nodes []Node) uint16 {
-	var used uint16
-	for i := range nodes {
-		op := nodes[i].Op
-		if op == OpParamI64 || op == OpParamF64 {
-			if slot := nodes[i].Imm; slot >= 0 && slot < MaxParams {
-				used |= uint16(1) << uint(slot)
-			}
-		}
-	}
-	return used
+	return usedMask, baseMask, bases
 }
 
 // fastTemplateHash computes the structural hash of p after literal lifting,
-// returns the caller-declared parameter mask, and populates bound without
-// materializing a temporary Node slice.
-func fastTemplateHash(p *Program, bound *BoundParams) (fp uint64, usedMask uint16, lifted bool) {
+// returns the caller-declared parameter mask and liftable compressed-base mask,
+// and populates bound without materializing a temporary Node slice.
+func fastTemplateHash(p *Program, bound *BoundParams) (fp uint64, usedMask uint16, baseMask uint32, lifted bool) {
 	if p == nil || len(p.Nodes) == 0 {
-		return 0, 0, false
+		return 0, 0, 0, false
 	}
-	usedMask = collectUsedParamMask(p.Nodes)
-	baseMask, bases := collectLiftableCompressedBase(p.Nodes)
+	var bases [MaxCols]int64
+	usedMask, baseMask, bases = collectAutoParamMasks(p.Nodes)
 	freeMask := ^usedMask
 
 	const prime = 0x9e3779b97f4a7c15
@@ -274,12 +264,12 @@ func fastTemplateHash(p *Program, bound *BoundParams) (fp uint64, usedMask uint1
 	for i := range p.Aggs {
 		h = h*prime ^ (uint64(p.Aggs[i].Op) | uint64(uint32(p.Aggs[i].ValueNode))<<8)
 	}
-	return mixExecFP(h), usedMask, lifted
+	return mixExecFP(h), usedMask, baseMask, lifted
 }
 
 // templateEqual reports whether lifting p produces a Program structurally
 // identical to tmpl (matching Program.Equal with zero allocations).
-func templateEqual(p, tmpl *Program, usedMask uint16) bool {
+func templateEqual(p, tmpl *Program, usedMask uint16, baseMask uint32) bool {
 	if p == nil || tmpl == nil {
 		return false
 	}
@@ -297,7 +287,6 @@ func templateEqual(p, tmpl *Program, usedMask uint16) bool {
 		return false
 	}
 	freeMask := ^usedMask
-	baseMask, _ := collectLiftableCompressedBase(p.Nodes)
 	for i := range p.Nodes {
 		want := p.Nodes[i]
 		if (want.Op == OpConstI64 || want.Op == OpF64Const) && freeMask != 0 {
@@ -330,12 +319,12 @@ func (fc *FastCompiler) Eval(p *Program, in *EvalInput, res *EvalResult) error {
 	return err
 }
 
-func (fc *FastCompiler) lookupL1(setIdx, fp uint64, p *Program, usedMask uint16) *fastCacheSlot {
+func (fc *FastCompiler) lookupL1(setIdx, fp uint64, p *Program, usedMask uint16, baseMask uint32) *fastCacheSlot {
 	set := &fc.sets[setIdx]
-	if sl := set[0].Load(); sl != nil && sl.fp == fp && templateEqual(p, &sl.tmpl, usedMask) {
+	if sl := set[0].Load(); sl != nil && sl.fp == fp && templateEqual(p, &sl.tmpl, usedMask, baseMask) {
 		return sl
 	}
-	if sl := set[1].Load(); sl != nil && sl.fp == fp && templateEqual(p, &sl.tmpl, usedMask) {
+	if sl := set[1].Load(); sl != nil && sl.fp == fp && templateEqual(p, &sl.tmpl, usedMask, baseMask) {
 		return sl
 	}
 	return nil
@@ -349,9 +338,9 @@ func (fc *FastCompiler) evalTracked(p *Program, in *EvalInput, res *EvalResult) 
 		return false, ErrBounds
 	}
 	var plan FastCompiledPlan
-	fp, usedMask, lifted := fastTemplateHash(p, &plan.bound)
+	fp, usedMask, baseMask, lifted := fastTemplateHash(p, &plan.bound)
 	setIdx := fp & (fastCacheSets - 1)
-	if sl := fc.lookupL1(setIdx, fp, p, usedMask); sl != nil {
+	if sl := fc.lookupL1(setIdx, fp, p, usedMask, baseMask); sl != nil {
 		fc.hits.Add(1)
 		if lifted {
 			fc.liftedCount.Add(1)
@@ -360,7 +349,7 @@ func (fc *FastCompiler) evalTracked(p *Program, in *EvalInput, res *EvalResult) 
 		plan.lifted = lifted
 		return true, plan.Eval(in, res)
 	}
-	if err = fc.compileMissInto(p, fp, setIdx, &plan); err != nil {
+	if _, err = fc.compileMissInto(p, fp, setIdx, &plan); err != nil {
 		return false, err
 	}
 	return false, plan.Eval(in, res)
@@ -373,41 +362,52 @@ func (fc *FastCompiler) evalTracked(p *Program, in *EvalInput, res *EvalResult) 
 // oracle self-check) and published atomically.
 func (fc *FastCompiler) Compile(p *Program) (res *FastCompiledPlan, err error) {
 	var plan FastCompiledPlan
-	if err = fc.compileInto(p, &plan); err == nil {
+	if _, err = fc.compileInto(p, &plan); err == nil {
 		res = &plan
 	}
 	return
 }
 
-func (fc *FastCompiler) compileInto(p *Program, dst *FastCompiledPlan) error {
+// CompileWithStats compiles p through the literal-lifting L1 cache and returns
+// PostgreSQL-style JIT timing and backend telemetry. On warm L1 hits, GenNS and
+// EmitNS are 0, CacheHit is true, and no clock syscall or mutex executes.
+func (fc *FastCompiler) CompileWithStats(p *Program) (res *FastCompiledPlan, stats CompileStats, err error) {
+	var plan FastCompiledPlan
+	if stats, err = fc.compileInto(p, &plan); err == nil {
+		res = &plan
+	}
+	return
+}
+
+func (fc *FastCompiler) compileInto(p *Program, dst *FastCompiledPlan) (CompileStats, error) {
 	if fc == nil || fc.closed.Load() {
-		return ErrCacheClosed
+		return CompileStats{}, ErrCacheClosed
 	}
 	if p == nil {
-		return ErrInvalidIR
+		return CompileStats{}, ErrInvalidIR
 	}
-	fp, usedMask, lifted := fastTemplateHash(p, &dst.bound)
+	fp, usedMask, baseMask, lifted := fastTemplateHash(p, &dst.bound)
 	setIdx := fp & (fastCacheSets - 1)
-	if sl := fc.lookupL1(setIdx, fp, p, usedMask); sl != nil {
+	if sl := fc.lookupL1(setIdx, fp, p, usedMask, baseMask); sl != nil {
 		fc.hits.Add(1)
 		if lifted {
 			fc.liftedCount.Add(1)
 		}
 		dst.cp = sl.cp
 		dst.lifted = lifted
-		return nil
+		return sl.cp.CompileStats().asHit(), nil
 	}
 	return fc.compileMissInto(p, fp, setIdx, dst)
 }
 
-func (fc *FastCompiler) compileMissInto(p *Program, fp, setIdx uint64, dst *FastCompiledPlan) error {
+func (fc *FastCompiler) compileMissInto(p *Program, fp, setIdx uint64, dst *FastCompiledPlan) (CompileStats, error) {
 	var nodes [MaxOps]Node
 	tmpl, bound, lifted := LiftLiteralsToParams(p, nodes[:0])
 
 	fc.missMu.Lock()
 	defer fc.missMu.Unlock()
 	if fc.closed.Load() {
-		return ErrCacheClosed
+		return CompileStats{}, ErrCacheClosed
 	}
 	set := &fc.sets[setIdx]
 	for w := range fastCacheWays {
@@ -419,13 +419,13 @@ func (fc *FastCompiler) compileMissInto(p *Program, fp, setIdx uint64, dst *Fast
 			dst.cp = sl.cp
 			dst.bound = bound
 			dst.lifted = lifted
-			return nil
+			return sl.cp.CompileStats().asHit(), nil
 		}
 	}
 	fc.misses.Add(1)
 	cp, err := fc.cache.Compile(&tmpl)
 	if err != nil {
-		return err
+		return CompileStats{}, err
 	}
 	sl := &fastCacheSlot{
 		fp:   fp,
@@ -454,7 +454,7 @@ func (fc *FastCompiler) compileMissInto(p *Program, fp, setIdx uint64, dst *Fast
 	dst.cp = cp
 	dst.bound = bound
 	dst.lifted = lifted
-	return nil
+	return cp.CompileStats(), nil
 }
 
 // Stats returns a snapshot of L1 hit/miss and literal-lifting counters.

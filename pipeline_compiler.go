@@ -295,6 +295,14 @@ func (cp *CompiledPipeline) Info() CompileInfo {
 	return info
 }
 
+// CompileStats returns JIT compilation timing and backend telemetry for cp.
+func (cp *CompiledPipeline) CompileStats() CompileStats {
+	if cp == nil || cp.compiled == nil {
+		return CompileStats{Backend: "scalar"}
+	}
+	return cp.compiled.CompileStats()
+}
+
 // Explain returns a formatted multi-line summary of the selected pipeline plan.
 func (cp *CompiledPipeline) Explain() string {
 	return cp.Info().Format()
